@@ -141,6 +141,36 @@ services:
       
       # Tell Traefik which port the container uses internally
       - "traefik.http.services.whoami.loadbalancer.server.port=80"
+      
+  # 6. Stremio Server
+  stremio-server:
+    image: stremio/server:latest
+    container_name: stremio-server
+    restart: unless-stopped
+    environment:
+      - NO_CORS=1
+    volumes:
+      - ./stremio:/root/.stremio-server
+    networks:
+      - proxy
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.stremio.rule=Host(`${DOMAIN}`) && PathPrefix(`/stremio`)"
+      - "traefik.http.routers.stremio.entrypoints=websecure"
+      - "traefik.http.routers.stremio.tls.certresolver=myresolver"
+      
+      # 1. The StripPrefix Middleware (Removes /stremio before sending to container)
+      - "traefik.http.middlewares.stremio-strip.stripprefix.prefixes=/stremio"
+      
+      # 2. Add the strip middleware to your standard security chain
+      - "traefik.http.routers.stremio.middlewares=crowdsec,ratelimit,sec-headers,auth,stremio-strip"
+      
+      # Stremio internal port
+      - "traefik.http.services.stremio.loadbalancer.server.port=11470"
 networks:
   proxy:
     name: proxy_network
