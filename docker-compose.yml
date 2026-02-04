@@ -1,0 +1,101 @@
+services:
+  # 1. The Socket Proxy
+  socket-proxy:
+    image: tecnativa/docker-socket-proxy
+    container_name: docker-socket-proxy
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    environment:
+      - CONTAINERS=1
+    networks:
+      - traefik-internal
+
+  # 2. Traefik (The Gateway)
+  traefik:
+    image: traefik:v3.6
+    container_name: traefik
+    restart: unless-stopped
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+    environment:
+      - DOCKER_API_VERSION=1.44
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - 80:80
+      - 443:443
+    networks:
+      - proxy
+      - traefik-internal
+    volumes:
+      - ./traefik/acme.json:/acme.json
+      - ./traefik/logs:/var/log/traefik
+    command:
+      - --api.dashboard=true
+      - --providers.docker=true
+      - --providers.docker.endpoint=tcp://socket-proxy:2375
+      - --providers.docker.exposedbydefault=false
+      - --entrypoints.web.address=:80
+      - --entrypoints.websecure.address=:443
+      - --entrypoints.web.http.redirections.entryPoint.to=websecure
+      - --entrypoints.web.http.redirections.entryPoint.scheme=https
+
+      # --- HTTP CHALLENGE (Required for free No-IP) ---
+      - --certificatesresolvers.myresolver.acme.httpchallenge=true
+      - --certificatesresolvers.myresolver.acme.httpchallenge.entrypoint=web
+      - --certificatesresolvers.myresolver.acme.email=${EMAIL}
+      - --certificatesresolvers.myresolver.acme.storage=/acme.json
+
+      - --accesslog=true
+      - --accesslog.filepath=/var/log/traefik/access.log
+      - --experimental.plugins.bouncer.modulename=github.com/maxlerebourg/crowdsec-bouncer-traefik-plugin
+      - --experimental.plugins.bouncer.version=v1.3.3
+    labels:
+      - "traefik.enable=true"
+      # Match your EXACT No-IP hostname here:
+      - "traefik.http.routers.api.rule=Host(`${DOMAIN}`)"
+      - "traefik.http.routers.api.service=api@internal"
+      - "traefik.http.routers.api.entrypoints=websecure"
+      - "traefik.http.routers.api.tls.certresolver=myresolver"
+
+      # Security layers
+      - "traefik.http.middlewares.auth.basicauth.users=armona:$$apr1$$REDACTED"
+      - "traefik.http.middlewares.crowdsec.plugin.bouncer.enabled=true"
+      - "traefik.http.middlewares.crowdsec.plugin.bouncer.crowdsecLapiHost=crowdsec:8080"
+      - "traefik.http.middlewares.crowdsec.plugin.bouncer.crowdsecLapiKey=${CROWDSEC_API_KEY}"
+
+      # Chaining them together
+      - "traefik.http.routers.api.middlewares=auth,crowdsec"
+
+  # 3. CrowdSec
+  crowdsec:
+    image: crowdsecurity/crowdsec
+    container_name: crowdsec
+    restart: unless-stopped
+    environment:
+      - COLLECTIONS=crowdsecurity/traefik crowdsecurity/http-cve
+    volumes:
+      - ./traefik/logs:/var/log/traefik:ro
+      - ./crowdsec/data:/var/lib/crowdsec/data
+      - ./crowdsec/config:/etc/crowdsec
+    networks:
+      - proxy
+
+  # 4. No-IP (IP Updater Service)
+  no-ip:
+    image: coppit/no-ip
+    container_name: no-ip
+    restart: unless-stopped
+    environment:
+      - USERNAME=${NOIP_USERNAME}
+      - PASSWORD=${NOIP_PASSWORD}
+      - HOSTNAMES=${DOMAIN}
+      - INTERVAL=30
+
+networks:
+  proxy:
+    name: proxy_network
+  traefik-internal:
+    internal: true
