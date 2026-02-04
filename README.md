@@ -1,30 +1,111 @@
-Guide for setup
 
-## Wifi setup
+# Homelab Setup Guide
 
-- Static IP: Get dhcp reservation on router: LAN -> Enlace DHCP
-- Port forwarding: Set up TWO rules (80 and 443) as follows:
-Rule 2: HTTPS (For your secure apps)
-Dirección IP del host WAN: Leave this Empty or set to 0.0.0.0.
+## 1. Network & WiFi Setup
 
-Puerto WAN: 443
+Before the software can work, your router must know exactly where to send incoming "knocks" from the internet.
 
-Puerto de host LAN: 443
+* **Static IP (DHCP Reservation):**
+    * Navigate to your router settings: `LAN -> Enlace DHCP` (DHCP Binding).
+    * Assign the IP **192.168.1.100** to your server's MAC address. This ensures your server never "moves" if the power goes out.
 
-Dirección IP del host LAN: 192.168.1.100
 
-Protocolo: TCP
+* **Port Forwarding:**
+Set up **two** rules to allow traffic through the firewall:
+    1. **HTTP (Port 80):** Required for Let's Encrypt to verify you own the domain.
+    * WAN Port: `80` | LAN Host IP: `192.168.1.100` | LAN Port: `80` | Protocol: `TCP`
 
-## ISP Config
 
-Pay 1$ for CGNat deactivation.
+    2. **HTTPS (Port 443):** For all your secure encrypted traffic.
+    * WAN Port: `443` | LAN Host IP: `192.168.1.100` | LAN Port: `443` | Protocol: `TCP`
 
-## DynDNS setup
 
-Set up no-ip
-Add them to .env file.
 
-## Compose setup
 
+
+## 2. ISP Configuration
+
+Most home connections in Spain (Digi, Orange, etc.) use **CGNAT**, which makes your home invisible to the internet.
+
+* **The Fix:** Contact your ISP and request to be removed from CGNAT.
+* **Verification:** Compare the "WAN IP" in your router with the result of `curl ifconfig.me`. They **must match** for this setup to work.
+
+## 3. DynDNS Setup (No-IP)
+
+Since your home IP changes periodically, No-IP acts as a "pointer."
+
+1. Create a free account at [No-IP](https://www.no-ip.com/).
+2. Create a hostname (e.g., `example.ddns.net`).
+3. Configure the ddns on the wifi router.
+4. Add your credentials to your `.env` file:
+```bash
+DOMAIN=example.ddns.net
+NOIP_USERNAME=your-email@example.com
+NOIP_PASSWORD=your-password
+CROWDSEC_API_KEY= (Generate this in step 4)
+
+```
+
+
+
+## 4. Compose & Security Initialization
+
+Traefik is very strict about security. If the certificate file is "too readable," it will refuse to start.
+
+```bash
+# Create the log and acme files
+mkdir -p ./traefik/logs ./crowdsec/data ./crowdsec/config
+touch ./traefik/acme.json
+
+# Lock down permissions (Owner Read/Write only)
 chmod 600 ./traefik/acme.json
 
+# Launch the stack
+sudo docker compose up -d
+
+# Generate your CrowdSec API Key (Wait 30s for startup first)
+sudo docker exec crowdsec cscli bouncers add traefik-bouncer
+
+```
+
+*Take the output key from the last command and paste it into your `.env` as `CROWDSEC_API_KEY`, then run `sudo docker compose up -d` again to apply.*
+
+---
+
+# Understanding the Architecture
+
+Your `docker-compose.yml` is divided into four functional "layers" that work together:
+
+### **Layer 1: The Shield (Socket Proxy)**
+
+The **Docker Socket** is the "brain" of your computer. Usually, Traefik needs to talk to it to see your containers.
+
+* **Its Job:** It sits between Traefik and your Docker engine. It filters Traefik's requests, allowing it to see container names but **blocking** it from being able to delete containers or shut down your host.
+
+### **Layer 2: The Gateway (Traefik)**
+
+This is your traffic controller.
+
+* **Entrypoints:** It listens on 80 (HTTP) and automatically upgrades everyone to 443 (HTTPS).
+* **ACME Resolver:** It automatically talks to Let's Encrypt to get your SSL padlocks.
+* **Middleware Chain:** This is your security "filter." Every request must pass through:
+1. **CrowdSec:** Is this IP on a global blacklist of hackers?
+2. **RateLimit:** Is this user sending too many requests too fast?
+3. **Sec-Headers:** Forces the browser to use maximum security settings.
+4. **Basic Auth:** Asks for your `armona` username and password.
+
+
+
+### **Layer 3: The Brain (CrowdSec)**
+
+Think of this as a digital security guard that reads your logs.
+
+* **Its Job:** It watches `access.log`. If it sees someone trying to guess your password or scanning for vulnerabilities, it tells Traefik to instantly "ban" that IP address.
+
+### **Layer 4: The Identity (No-IP)**
+
+* **Its Job:** This small container wakes up every 30 minutes, checks your home's current public IP, and tells No-IP's servers: *"Hey, if anyone looks for `example.ddns.net`, send them to this IP address."*
+
+---
+
+**Everything is now ready. Would you like me to show you how to add a simple "Hello World" service to test the routing?**

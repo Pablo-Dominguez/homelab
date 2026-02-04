@@ -122,6 +122,25 @@ services:
         limits:
           memory: 32M
 
+  # 5. Test Service (WhoAmI)
+  whoami:
+    image: traefik/whoami
+    container_name: whoami
+    restart: unless-stopped
+    networks:
+      - proxy  # Must be on the same network as Traefik
+    labels:
+      - "traefik.enable=true"
+      # This creates: whoami.yourdomain.ddns.net
+      - "traefik.http.routers.whoami.rule=Host(`${DOMAIN}`) && PathPrefix(`/whoami`)"
+      - "traefik.http.routers.whoami.entrypoints=websecure"
+      - "traefik.http.routers.whoami.tls.certresolver=myresolver"
+      
+      # Use the same security chain we built earlier
+      - "traefik.http.routers.whoami.middlewares=crowdsec,ratelimit,sec-headers,auth"
+      
+      # Tell Traefik which port the container uses internally
+      - "traefik.http.services.whoami.loadbalancer.server.port=80"
 networks:
   proxy:
     name: proxy_network
