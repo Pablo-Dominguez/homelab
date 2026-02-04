@@ -1,5 +1,5 @@
 services:
-  # 1. The Socket Proxy
+  # 1. The Socket Proxy (Security for your Docker engine)
   socket-proxy:
     image: tecnativa/docker-socket-proxy
     container_name: docker-socket-proxy
@@ -10,6 +10,10 @@ services:
       - CONTAINERS=1
     networks:
       - traefik-internal
+    deploy:
+      resources:
+        limits:
+          memory: 64M
 
   # 2. Traefik (The Gateway)
   traefik:
@@ -41,35 +45,51 @@ services:
       - --entrypoints.websecure.address=:443
       - --entrypoints.web.http.redirections.entryPoint.to=websecure
       - --entrypoints.web.http.redirections.entryPoint.scheme=https
-
-      # --- HTTP CHALLENGE (Required for free No-IP) ---
+      # ACME Resolver
       - --certificatesresolvers.myresolver.acme.httpchallenge=true
       - --certificatesresolvers.myresolver.acme.httpchallenge.entrypoint=web
       - --certificatesresolvers.myresolver.acme.email=${EMAIL}
       - --certificatesresolvers.myresolver.acme.storage=/acme.json
-
+      # Logging
       - --accesslog=true
       - --accesslog.filepath=/var/log/traefik/access.log
+      # CrowdSec Plugin
       - --experimental.plugins.bouncer.modulename=github.com/maxlerebourg/crowdsec-bouncer-traefik-plugin
       - --experimental.plugins.bouncer.version=v1.3.3
+    deploy:
+      resources:
+        limits:
+          memory: 256M
     labels:
       - "traefik.enable=true"
-      # Match your EXACT No-IP hostname here:
       - "traefik.http.routers.api.rule=Host(`${DOMAIN}`)"
       - "traefik.http.routers.api.service=api@internal"
       - "traefik.http.routers.api.entrypoints=websecure"
       - "traefik.http.routers.api.tls.certresolver=myresolver"
 
-      # Security layers
+      # MIDDLEWARE 1: Basic Auth
       - "traefik.http.middlewares.auth.basicauth.users=armona:$$apr1$$REDACTED"
+
+      # MIDDLEWARE 2: CrowdSec
       - "traefik.http.middlewares.crowdsec.plugin.bouncer.enabled=true"
       - "traefik.http.middlewares.crowdsec.plugin.bouncer.crowdsecLapiHost=crowdsec:8080"
       - "traefik.http.middlewares.crowdsec.plugin.bouncer.crowdsecLapiKey=${CROWDSEC_API_KEY}"
 
-      # Chaining them together
-      - "traefik.http.routers.api.middlewares=auth,crowdsec"
+      # MIDDLEWARE 3: Security Headers (HSTS, No-Sniff, Frame-Deny)
+      - "traefik.http.middlewares.sec-headers.headers.browserXssFilter=true"
+      - "traefik.http.middlewares.sec-headers.headers.contentTypeNosniff=true"
+      - "traefik.http.middlewares.sec-headers.headers.forceSTSHeader=true"
+      - "traefik.http.middlewares.sec-headers.headers.stsSeconds=31536000"
+      - "traefik.http.middlewares.sec-headers.headers.frameDeny=true"
 
-  # 3. CrowdSec
+      # MIDDLEWARE 4: Rate Limiting (DDoS Protection)
+      - "traefik.http.middlewares.ratelimit.ratelimit.average=20"
+      - "traefik.http.middlewares.ratelimit.ratelimit.burst=50"
+
+      # THE CHAIN: Apply all security layers in order
+      - "traefik.http.routers.api.middlewares=crowdsec,ratelimit,sec-headers,auth"
+
+  # 3. CrowdSec (The Brains/IDS)
   crowdsec:
     image: crowdsecurity/crowdsec
     container_name: crowdsec
@@ -82,6 +102,10 @@ services:
       - ./crowdsec/config:/etc/crowdsec
     networks:
       - proxy
+    deploy:
+      resources:
+        limits:
+          memory: 256M
 
   # 4. No-IP (IP Updater Service)
   no-ip:
@@ -93,6 +117,10 @@ services:
       - PASSWORD=${NOIP_PASSWORD}
       - HOSTNAMES=${DOMAIN}
       - INTERVAL=30
+    deploy:
+      resources:
+        limits:
+          memory: 32M
 
 networks:
   proxy:
