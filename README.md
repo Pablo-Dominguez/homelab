@@ -116,3 +116,15 @@ Think of this as a digital security guard that reads your logs.
 ---
 
 **Everything is now ready. Would you like me to show you how to add a simple "Hello World" service to test the routing?**
+
+# Applications specific configurations
+
+## Stremio
+
+- We need to use `image: tsaridas/stremio-docker:latest`.
+- We need to add the following lines to `stremio-data/server-settings.json`:
+```json
+  "baseUrl": "https://stremio.example.duckdns.org",
+  "remoteHttps": "stremio.example.duckdns.org",
+  "cors": true,
+``` 

@@ -159,33 +159,43 @@ services:
       - TOKEN=${DUCKDNS_TOKEN}     # Get this from duckdns.org
   # 7. Stremio Service
   stremio-server:
-    # CHANGE THIS IMAGE:
-    image: tsaridas/stremio-docker:latest
+    image: stremio/server:latest
     container_name: stremio-server
-    restart: unless-stopped
+    user: "0:0"
+    privileged: true
+    # Replace '122' with the number you got from the command above
+    group_add:
+      - "122"
     environment:
       - NO_CORS=1
-      # This image actually listens to this variable!
-      - SERVER_URL=https://stremio.example.duckdns.org
-      # We don't need STREMIO_HTTPS=1 here because SERVER_URL handles the protocol
+      # Tell ffmpeg to use the AMD VA-API driver
+      - LIBVA_DRIVER_NAME=radeonsi
+      # Add these two:
+      - DRI_NAME=renderD128
+      - XDG_RUNTIME_DIR=/tmp
     networks:
       - proxy
     volumes:
-      # Map the data so you don't lose settings/cache
       - ./stremio-data:/root/.stremio-server
+    devices:
+      - /dev/dri:/dev/dri
+      - /dev/kfd:/dev/kfd # Crucial for AMD compute/acceleration
+
     labels:
       - "traefik.enable=true"
       - "traefik.http.routers.stremio.rule=Host(`stremio.example.duckdns.org`)"
       - "traefik.http.routers.stremio.entrypoints=websecure"
       - "traefik.http.routers.stremio.tls.certresolver=letsencrypt"
+      - "traefik.http.services.stremio.loadbalancer.server.port=11470"
 
-      # Keep the Standard CORS Headers (The new image handles the heavy lifting, but this helps)
-      - "traefik.http.middlewares.stremio-cors.headers.customResponseHeaders.Access-Control-Allow-Origin=*"
-      - "traefik.http.middlewares.stremio-cors.headers.customResponseHeaders.Access-Control-Allow-Methods=GET,POST,OPTIONS"
-      - "traefik.http.middlewares.stremio-cors.headers.customResponseHeaders.Access-Control-Allow-Headers=*"
-
-      - "traefik.http.routers.stremio.middlewares=stremio-cors"
-      - "traefik.http.services.stremio.loadbalancer.server.port=8080" # NOTE: This image listens on 8080 by default!
+      # Headers (Keep all of them)
+      - "traefik.http.middlewares.stremio-headers.headers.customResponseHeaders.Access-Control-Allow-Origin=*"
+      - "traefik.http.middlewares.stremio-headers.headers.customResponseHeaders.Access-Control-Allow-Methods=GET,POST,OPTIONS"
+      - "traefik.http.middlewares.stremio-headers.headers.customResponseHeaders.Access-Control-Allow-Headers=Content-Type,Range"
+      - "traefik.http.middlewares.stremio-headers.headers.customResponseHeaders.Access-Control-Expose-Headers=Content-Length,Content-Range"
+      - "traefik.http.middlewares.stremio-headers.headers.customRequestHeaders.X-Forwarded-Proto=https"
+      - "traefik.http.middlewares.stremio-headers.headers.customRequestHeaders.X-Forwarded-Ssl=on"
+      - "traefik.http.routers.stremio.middlewares=stremio-headers"
 networks:
   proxy:
     name: proxy_network
