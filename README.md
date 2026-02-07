@@ -55,10 +55,10 @@ Traefik is very strict about security. If the certificate file is "too readable,
 ```bash
 # Create the log and acme files
 mkdir -p ./traefik/logs ./crowdsec/data ./crowdsec/config
-touch ./traefik/acme.json
+sudo touch ./traefik/acme.json
 
 # Lock down permissions (Owner Read/Write only)
-chmod 600 ./traefik/acme.json
+sudo chmod 600 ./traefik/acme.json
 
 # Launch the stack
 sudo docker compose up -d
@@ -66,7 +66,14 @@ sudo docker compose up -d
 # Generate your CrowdSec API Key (Wait 30s for startup first)
 sudo docker exec crowdsec cscli bouncers add traefik-bouncer
 
+# Generate traefik key with
+echo $(htpasswd -nb NEW_USER NEW_PASSWORD) | sed -e s/\\$/\\$\\$/g
+
+# Add it to the YAML (replace hash)
+- "traefik.http.middlewares.auth.basicauth.users=NEW_USER:$$apr1$$REDACTED"
 ```
+
+To see the logs, run `tail -f ./traefik/logs/access.log`.
 
 *Take the output key from the last command and paste it into your `.env` as `CROWDSEC_API_KEY`, then run `sudo docker compose up -d` again to apply.*
 

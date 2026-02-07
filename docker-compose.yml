@@ -34,6 +34,9 @@ services:
       - proxy
       - traefik-internal
     volumes:
+      # Note: We map to /data/acme.json to match the reference style,
+      # but sticking to your existing /acme.json is fine too.
+      # Let's keep your path to avoid confusion:
       - ./traefik/acme.json:/acme.json
       - ./traefik/logs:/var/log/traefik
     command:
@@ -43,16 +46,23 @@ services:
       - --providers.docker.exposedbydefault=false
       - --entrypoints.web.address=:80
       - --entrypoints.websecure.address=:443
+
+      # HTTP -> HTTPS Redirect
       - --entrypoints.web.http.redirections.entryPoint.to=websecure
       - --entrypoints.web.http.redirections.entryPoint.scheme=https
-      # ACME Resolver
-      - --certificatesresolvers.myresolver.acme.httpchallenge=true
-      - --certificatesresolvers.myresolver.acme.httpchallenge.entrypoint=web
-      - --certificatesresolvers.myresolver.acme.email=${EMAIL}
-      - --certificatesresolvers.myresolver.acme.storage=/acme.json
+
+      # --- CHANGED: Let's Encrypt Resolver (Matches your reference) ---
+      # We renamed 'myresolver' to 'letsencrypt'
+      # --- Use HTTP Challenge instead of TLS ---
+      - --certificatesresolvers.letsencrypt.acme.httpchallenge=true
+      - --certificatesresolvers.letsencrypt.acme.httpchallenge.entrypoint=web
+      - --certificatesresolvers.letsencrypt.acme.email=${EMAIL}
+      - --certificatesresolvers.letsencrypt.acme.storage=/acme.json
+
       # Logging
       - --accesslog=true
       - --accesslog.filepath=/var/log/traefik/access.log
+
       # CrowdSec Plugin
       - --experimental.plugins.bouncer.modulename=github.com/maxlerebourg/crowdsec-bouncer-traefik-plugin
       - --experimental.plugins.bouncer.version=v1.3.3
@@ -62,31 +72,29 @@ services:
           memory: 256M
     labels:
       - "traefik.enable=true"
-      - "traefik.http.routers.api.rule=Host(`${DOMAIN}`)"
+      - "traefik.http.routers.api.rule=Host(`${DOMAIN}`) && (PathPrefix(`/dashboard`) || PathPrefix(`/api`))"
       - "traefik.http.routers.api.service=api@internal"
       - "traefik.http.routers.api.entrypoints=websecure"
-      - "traefik.http.routers.api.tls.certresolver=myresolver"
 
-      # MIDDLEWARE 1: Basic Auth
-      - "traefik.http.middlewares.auth.basicauth.users=armona:$$apr1$$REDACTED"
+      # --- CHANGED: Use the new resolver name ---
+      - "traefik.http.routers.api.tls.certresolver=letsencrypt"
 
-      # MIDDLEWARE 2: CrowdSec
+      # Middlewares (Auth, CrowdSec, Headers, etc)
+      - "traefik.http.middlewares.auth.basicauth.users=client1:$$apr1$$REDACTED"
+
       - "traefik.http.middlewares.crowdsec.plugin.bouncer.enabled=true"
       - "traefik.http.middlewares.crowdsec.plugin.bouncer.crowdsecLapiHost=crowdsec:8080"
       - "traefik.http.middlewares.crowdsec.plugin.bouncer.crowdsecLapiKey=${CROWDSEC_API_KEY}"
 
-      # MIDDLEWARE 3: Security Headers (HSTS, No-Sniff, Frame-Deny)
       - "traefik.http.middlewares.sec-headers.headers.browserXssFilter=true"
       - "traefik.http.middlewares.sec-headers.headers.contentTypeNosniff=true"
       - "traefik.http.middlewares.sec-headers.headers.forceSTSHeader=true"
       - "traefik.http.middlewares.sec-headers.headers.stsSeconds=31536000"
       - "traefik.http.middlewares.sec-headers.headers.frameDeny=true"
 
-      # MIDDLEWARE 4: Rate Limiting (DDoS Protection)
       - "traefik.http.middlewares.ratelimit.ratelimit.average=20"
       - "traefik.http.middlewares.ratelimit.ratelimit.burst=50"
 
-      # THE CHAIN: Apply all security layers in order
       - "traefik.http.routers.api.middlewares=crowdsec,ratelimit,sec-headers,auth"
 
   # 3. CrowdSec (The Brains/IDS)
@@ -134,43 +142,50 @@ services:
       # This creates: whoami.yourdomain.ddns.net
       - "traefik.http.routers.whoami.rule=Host(`${DOMAIN}`) && PathPrefix(`/whoami`)"
       - "traefik.http.routers.whoami.entrypoints=websecure"
-      - "traefik.http.routers.whoami.tls.certresolver=myresolver"
+      - "traefik.http.routers.whoami.tls.certresolver=letsencrypt"
       
       # Use the same security chain we built earlier
       - "traefik.http.routers.whoami.middlewares=crowdsec,ratelimit,sec-headers,auth"
       
       # Tell Traefik which port the container uses internally
       - "traefik.http.services.whoami.loadbalancer.server.port=80"
-      
-  # 6. Stremio Server
+  # 6. DuckDNS middle service
+  duckdns:
+    image: linuxserver/duckdns
+    container_name: duckdns
+    restart: unless-stopped
+    environment:
+      - SUBDOMAINS=stremio.example # Pick a unique name
+      - TOKEN=${DUCKDNS_TOKEN}     # Get this from duckdns.org
+  # 7. Stremio Service
   stremio-server:
-    image: stremio/server:latest
+    # CHANGE THIS IMAGE:
+    image: tsaridas/stremio-docker:latest
     container_name: stremio-server
     restart: unless-stopped
     environment:
       - NO_CORS=1
-    volumes:
-      - ./stremio:/root/.stremio-server
+      # This image actually listens to this variable!
+      - SERVER_URL=https://stremio.example.duckdns.org
+      # We don't need STREMIO_HTTPS=1 here because SERVER_URL handles the protocol
     networks:
       - proxy
-    deploy:
-      resources:
-        limits:
-          memory: 512M
+    volumes:
+      # Map the data so you don't lose settings/cache
+      - ./stremio-data:/root/.stremio-server
     labels:
       - "traefik.enable=true"
-      - "traefik.http.routers.stremio.rule=Host(`${DOMAIN}`) && PathPrefix(`/stremio`)"
+      - "traefik.http.routers.stremio.rule=Host(`stremio.example.duckdns.org`)"
       - "traefik.http.routers.stremio.entrypoints=websecure"
-      - "traefik.http.routers.stremio.tls.certresolver=myresolver"
-      
-      # 1. The StripPrefix Middleware (Removes /stremio before sending to container)
-      - "traefik.http.middlewares.stremio-strip.stripprefix.prefixes=/stremio"
-      
-      # 2. Add the strip middleware to your standard security chain
-      - "traefik.http.routers.stremio.middlewares=crowdsec,ratelimit,sec-headers,auth,stremio-strip"
-      
-      # Stremio internal port
-      - "traefik.http.services.stremio.loadbalancer.server.port=11470"
+      - "traefik.http.routers.stremio.tls.certresolver=letsencrypt"
+
+      # Keep the Standard CORS Headers (The new image handles the heavy lifting, but this helps)
+      - "traefik.http.middlewares.stremio-cors.headers.customResponseHeaders.Access-Control-Allow-Origin=*"
+      - "traefik.http.middlewares.stremio-cors.headers.customResponseHeaders.Access-Control-Allow-Methods=GET,POST,OPTIONS"
+      - "traefik.http.middlewares.stremio-cors.headers.customResponseHeaders.Access-Control-Allow-Headers=*"
+
+      - "traefik.http.routers.stremio.middlewares=stremio-cors"
+      - "traefik.http.services.stremio.loadbalancer.server.port=8080" # NOTE: This image listens on 8080 by default!
 networks:
   proxy:
     name: proxy_network
