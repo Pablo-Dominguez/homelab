@@ -7,9 +7,9 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     environment:
-      - CONTAINERS=1
+      CONTAINERS: 1
     networks:
-      - traefik-internal
+      - docker-socket
     deploy:
       resources:
         limits:
@@ -20,19 +20,16 @@ services:
     image: traefik:v3.6
     container_name: traefik
     restart: unless-stopped
-    dns:
-      - 1.1.1.1
-      - 8.8.8.8
     environment:
-      - DOCKER_API_VERSION=1.44
+      - DOCKER_API_VERSION=1.51 # Latest version supported by docker-socket-proxy
     security_opt:
-      - no-new-privileges:true
+      - no-new-privileges=true
     ports:
       - 80:80
       - 443:443
     networks:
       - proxy
-      - traefik-internal
+      - docker-socket
     volumes:
       # Note: We map to /data/acme.json to match the reference style,
       # but sticking to your existing /acme.json is fine too.
@@ -72,7 +69,7 @@ services:
           memory: 256M
     labels:
       - "traefik.enable=true"
-      - "traefik.http.routers.api.rule=Host(`${DOMAIN}`) && (PathPrefix(`/dashboard`) || PathPrefix(`/api`))"
+      - "traefik.http.routers.api.rule=Host(`${DOMAIN:?Domain not set}`) && (PathPrefix(`/dashboard`) || PathPrefix(`/api`))"
       - "traefik.http.routers.api.service=api@internal"
       - "traefik.http.routers.api.entrypoints=websecure"
 
@@ -80,11 +77,11 @@ services:
       - "traefik.http.routers.api.tls.certresolver=letsencrypt"
 
       # Middlewares (Auth, CrowdSec, Headers, etc)
-      - "traefik.http.middlewares.auth.basicauth.users=client1:$$apr1$$REDACTED"
+      - "traefik.http.middlewares.auth.basicauth.users=${TRAEFIK_BASIC_AUTH_USERS?Traefik basic auth users not set}"
 
       - "traefik.http.middlewares.crowdsec.plugin.bouncer.enabled=true"
       - "traefik.http.middlewares.crowdsec.plugin.bouncer.crowdsecLapiHost=crowdsec:8080"
-      - "traefik.http.middlewares.crowdsec.plugin.bouncer.crowdsecLapiKey=${CROWDSEC_API_KEY}"
+      - "traefik.http.middlewares.crowdsec.plugin.bouncer.crowdsecLapiKey=${CROWDSEC_API_KEY:?CrowdSec API key not set}"
 
       - "traefik.http.middlewares.sec-headers.headers.browserXssFilter=true"
       - "traefik.http.middlewares.sec-headers.headers.contentTypeNosniff=true"
@@ -121,10 +118,10 @@ services:
     container_name: no-ip
     restart: unless-stopped
     environment:
-      - USERNAME=${NOIP_USERNAME}
-      - PASSWORD=${NOIP_PASSWORD}
-      - HOSTNAMES=${DOMAIN}
-      - INTERVAL=30
+      USERNAME: "${NOIP_USERNAME:?NoIP username not set}"
+      PASSWORD: "${NOIP_PASSWORD:?NoIP password not set}"
+      HOSTNAMES: "${DOMAIN:?Domain not set}"
+      INTERVAL: 30
     deploy:
       resources:
         limits:
@@ -140,7 +137,7 @@ services:
     labels:
       - "traefik.enable=true"
       # This creates: whoami.yourdomain.ddns.net
-      - "traefik.http.routers.whoami.rule=Host(`${DOMAIN}`) && PathPrefix(`/whoami`)"
+      - "traefik.http.routers.whoami.rule=Host(`${DOMAIN:?Domain not set}`) && PathPrefix(`/whoami`)"
       - "traefik.http.routers.whoami.entrypoints=websecure"
       - "traefik.http.routers.whoami.tls.certresolver=letsencrypt"
       
@@ -155,10 +152,10 @@ services:
     container_name: duckdns
     restart: unless-stopped
     environment:
-      - SUBDOMAINS=stremio.example # Pick a unique name
-      - TOKEN=${DUCKDNS_TOKEN}     # Get this from duckdns.org
+      SUBDOMAINS: "${DUCKDNS_SUBDOMAINS:?DuckDNS subdomains not set}" # Pick a unique name
+      TOKEN: "${DUCKDNS_TOKEN:?DuckDNS token not set}"     # Get this from duckdns.org
   # 7. Stremio Service
-  stremio-server:
+  stremio:
     # BUILD YOUR CUSTOM IMAGE
     build: .
     image: my-stremio-amd:latest
@@ -172,58 +169,33 @@ services:
 
     # ENVIRONMENT VARIABLES
     environment:
-      - NO_CORS=1
-      - AUTO_SERVER_URL=1
-      - LIBVA_DRIVER_NAME=radeonsi
-      - DRI_NAME=renderD128
+      NO_CORS: 1
+      AUTO_SERVER_URL: 1
+      LIBVA_DRIVER_NAME: radeonsi
+      DRI_NAME: renderD128
       # ADD THIS LINE:
-      - XDG_RUNTIME_DIR=/tmp
+      XDG_RUNTIME_DIR: /tmp
 
     # NETWORK
-    networks:
-      - proxy
-    ports:
-      - "11470:11470"
+    # Connect through the gluetun service in this Compose file.
+    # All ports need to be accessed through that service
+    network_mode: "service:gluetun"
 
     # STORAGE
     volumes:
       - ./stremio-data:/root/.stremio-server
 
-    # TRAEFIK LABELS (Port 8080 for this image)
-    labels:
-      - "traefik.enable=true"
-      - "traefik.http.routers.stremio.rule=Host(`stremio.example.duckdns.org`)"
-      - "traefik.http.routers.stremio.entrypoints=websecure"
-      - "traefik.http.routers.stremio.tls.certresolver=letsencrypt"
-      - "traefik.http.services.stremio.loadbalancer.server.port=11470"
-
-      # --- NEW TIMEOUT FIXES ---
-      # Increase timeout to 120 seconds (plenty of time for GPU start)
-      - "traefik.http.middlewares.stremio-timeouts.circuitbreaker.expression=ResponseLatency > 120000"
-
-      # Headers (Keep your existing ones)
-      - "traefik.http.middlewares.stremio-headers.headers.customResponseHeaders.Access-Control-Allow-Origin=*"
-      - "traefik.http.middlewares.stremio-headers.headers.customResponseHeaders.Access-Control-Allow-Methods=GET,POST,OPTIONS"
-      - "traefik.http.middlewares.stremio-headers.headers.customResponseHeaders.Access-Control-Allow-Headers=Content-Type,Range"
-      - "traefik.http.middlewares.stremio-headers.headers.customResponseHeaders.Access-Control-Expose-Headers=Content-Length,Content-Range"
-      - "traefik.http.middlewares.stremio-headers.headers.customRequestHeaders.X-Forwarded-Proto=https"
-      - "traefik.http.middlewares.stremio-headers.headers.customRequestHeaders.X-Forwarded-Ssl=on"
-
-      # Chain the middlewares (Headers + Timeouts if you added circuit breaker,
-      # but standard Traefik timeout config is usually global.
-      # EASIER FIX BELOW FOR COMPOSE)
-      - "traefik.http.routers.stremio.middlewares=stremio-headers"
   # 8. Wireguard
   wg-easy:
     image: ghcr.io/wg-easy/wg-easy
     container_name: wg-easy
     environment:
       # ⚠️ IMPORTANT: This must be your PUBLIC domain so the VPN knows where to connect
-      - WG_HOST=stremio.example.duckdns.org
-      - PASSWORD_HASH=$$2y$$REDACTED  # Change this to something simple
-      - WG_PORT=51820
-      - WG_DEFAULT_ADDRESS=10.8.0.x
-      - WG_DEFAULT_DNS=1.1.1.1,8.8.8.8
+      WG_HOST: "${DOMAIN:?Domain not set}"
+      PASSWORD_HASH: "${WG_PASSWORD_HASH:?Wireguard password hash not set}"  # Change this to something simple
+      WG_PORT: 51820
+      WG_DEFAULT_ADDRESS: "10.8.0.x"
+      WG_DEFAULT_DNS: "1.1.1.1,8.8.8.8"
     volumes:
       - ./wireguard:/etc/wireguard
     ports:
@@ -240,36 +212,58 @@ services:
   gluetun:
     image: qmcgaw/gluetun:latest
     container_name: gluetun
-    cap_add:
-      - NET_ADMIN
+    networks:
+      - gluetun
     devices:
       - /dev/net/tun:/dev/net/tun
     ports:
       - "7000:7000"
+      - "11470:11470" # Stremio
     environment:
-      - VPN_SERVICE_PROVIDER=custom
-      - VPN_TYPE=wireguard
-      - VPN_ENDPOINT_IP=162.159.193.5
-      - VPN_ENDPOINT_PORT=2408
-      - WIREGUARD_PRIVATE_KEY=QBWjOE0k/Ppf4zxJzmiuALMyQGlSKXseCJVBTFzDEHw=
-      - WIREGUARD_ADDRESSES=172.16.0.2/32
-      - WIREGUARD_PUBLIC_KEY=<REDACTED_WG_PUBLIC_KEY>
-      - WIREGUARD_MTU=1280
-      - FIREWALL_OUTBOUND_SUBNETS=172.16.0.0/12,192.168.0.0/16 # Allows local talk
-      - FIREWALL_VPN_INPUT_PORTS=7000
+      VPN_SERVICE_PROVIDER: custom
+      VPN_TYPE: wireguard
+      VPN_ENDPOINT_IP: 162.159.193.5
+      VPN_ENDPOINT_PORT: 2408
+      WIREGUARD_PRIVATE_KEY: "${GLUETUN_WG_PRIVATE_KEY:?GlueTUN Wireguard private key not set}"
+      WIREGUARD_ADDRESSES: 172.16.0.2/32
+      WIREGUARD_PUBLIC_KEY: "${GLUETUN_WG_PUBLIC_KEY:?GlueTUN Wireguard public key not set}"
+      WIREGUARD_MTU: 1280
+      FIREWALL_OUTBOUND_SUBNETS: "172.16.0.0/12,192.168.0.0/16" # Allows local talk
+      FIREWALL_VPN_INPUT_PORTS: 7000
       # --- ADD THESE STABILITY LINES ---
-      - WIREGUARD_PERSISTENT_KEEPALIVE_INTERVAL=20s # Keeps the tunnel "warm"
-      - HEALTH_VPN_DURATION_INITIAL=120s           # Gives it 2 mins to start before checking
-      - HEALTH_SUCCESS_WAIT_DURATION=60s           # Wait longer between checks
-      - DNS_ADDRESS=1.1.1.1
-      - DOT=off
+      WIREGUARD_PERSISTENT_KEEPALIVE_INTERVAL: 20s # Keeps the tunnel "warm"
+      HEALTH_VPN_DURATION_INITIAL: 120s           # Gives it 2 mins to start before checking
+      HEALTH_SUCCESS_WAIT_DURATION: 60s           # Wait longer between checks
+      DNS_ADDRESS: 1.1.1.1
+      DOT: off
     restart: always
     labels:
       - "traefik.enable=true"
-      - "traefik.http.routers.knightcrawler.rule=Host(`stremio.example.duckdns.org`)"
+      - "traefik.http.routers.knightcrawler.rule=Host(${DOMAIN:?Domain not set})"
       - "traefik.http.routers.knightcrawler.entrypoints=websecure"
       - "traefik.http.routers.knightcrawler.tls.certresolver=letsencrypt"
       - "traefik.http.services.knightcrawler.loadbalancer.server.port=7000"
+
+      # STREMIO CONFIG
+      - "traefik.http.routers.stremio.rule=Host(`${STREMIO_DOMAIN:?Domain not set}`)"
+      - "traefik.http.routers.stremio.entrypoints=websecure"
+      - "traefik.http.routers.stremio.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.stremio.service=stremio"
+      - "traefik.http.services.stremio.loadbalancer.server.port=11470"
+      # --- NEW TIMEOUT FIXES ---
+      # Increase timeout to 120 seconds (plenty of time for GPU start)
+      - "traefik.http.middlewares.stremio-timeouts.circuitbreaker.expression=ResponseLatency > 120000"
+      # Headers (Keep your existing ones)
+      - "traefik.http.middlewares.stremio-headers.headers.customResponseHeaders.Access-Control-Allow-Origin=*"
+      - "traefik.http.middlewares.stremio-headers.headers.customResponseHeaders.Access-Control-Allow-Methods=GET,POST,OPTIONS"
+      - "traefik.http.middlewares.stremio-headers.headers.customResponseHeaders.Access-Control-Allow-Headers=Content-Type,Range"
+      - "traefik.http.middlewares.stremio-headers.headers.customResponseHeaders.Access-Control-Expose-Headers=Content-Length,Content-Range"
+      - "traefik.http.middlewares.stremio-headers.headers.customRequestHeaders.X-Forwarded-Proto=https"
+      - "traefik.http.middlewares.stremio-headers.headers.customRequestHeaders.X-Forwarded-Ssl=on"
+      # Chain the middlewares (Headers + Timeouts if you added circuit breaker,
+      # but standard Traefik timeout config is usually global.
+      # EASIER FIX BELOW FOR COMPOSE)
+      - "traefik.http.routers.stremio.middlewares=stremio-headers"
 
   mongo:
     image: mongo:latest
@@ -297,21 +291,21 @@ services:
     restart: always
     network_mode: "service:gluetun"
     environment:
-      - PORT=7000
-      - NODE_ENV=production
+      PORT: 7000
+      NODE_ENV: production
       # Cover all bases for Redis
-      - REDIS_HOST=127.0.0.1
-      - REDIS_PORT=6379
-      - REDIS_URI=redis://127.0.0.1:6379
-      - REDIS_URL=redis://127.0.0.1:6379
+      REDIS_HOST: 127.0.0.1
+      REDIS_PORT: 6379
+      REDIS_URI: redis://127.0.0.1:6379
+      REDIS_URL: redis://127.0.0.1:6379
       # Cover all bases for MongoDB
-      - MONGO_HOST=127.0.0.1
-      - MONGO_PORT=27017
-      - MONGO_URI=mongodb://127.0.0.1:27017/knightcrawler?directConnection=true
-      - MONGODB_URI=mongodb://127.0.0.1:27017/knightcrawler?directConnection=true
+      MONGO_HOST: 127.0.0.1
+      MONGO_PORT: 27017
+      MONGO_URI: mongodb://127.0.0.1:27017/knightcrawler?directConnection=true
+      MONGODB_URI: mongodb://127.0.0.1:27017/knightcrawler?directConnection=true
       # Scraper settings
-      - PROXY_TRACKERS=true
-      - IP_ROTATION=false
+      PROXY_TRACKERS: true
+      IP_ROTATION: false
     depends_on:
       redis:
         condition: service_started
@@ -336,5 +330,5 @@ services:
 networks:
   proxy:
     name: proxy_network
-  traefik-internal:
+  docker-socket:
     internal: true
