@@ -128,3 +128,10 @@ Think of this as a digital security guard that reads your logs.
   "remoteHttps": "stremio.example.duckdns.org",
   "cors": true,
 ``` 
+
+- Beware of firewall blocking: `sudo ufw allow 11470/tcp && sudo ufw reload`.
+
+
+## Wireguard
+
+- Generate password hash with [this link](https://github.com/wg-easy/wg-easy/blob/v14/How_to_generate_an_bcrypt_hash.md)

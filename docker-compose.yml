@@ -159,28 +159,37 @@ services:
       - TOKEN=${DUCKDNS_TOKEN}     # Get this from duckdns.org
   # 7. Stremio Service
   stremio-server:
-    image: stremio/server:latest
+    # BUILD YOUR CUSTOM IMAGE
+    build: .
+    image: my-stremio-amd:latest
     container_name: stremio-server
-    user: "0:0"
-    privileged: true
-    # Replace '122' with the number you got from the command above
-    group_add:
-      - "122"
-    environment:
-      - NO_CORS=1
-      # Tell ffmpeg to use the AMD VA-API driver
-      - LIBVA_DRIVER_NAME=radeonsi
-      # Add these two:
-      - DRI_NAME=renderD128
-      - XDG_RUNTIME_DIR=/tmp
-    networks:
-      - proxy
-    volumes:
-      - ./stremio-data:/root/.stremio-server
+    restart: unless-stopped
+
+    # HARDWARE ACCESS
     devices:
       - /dev/dri:/dev/dri
-      - /dev/kfd:/dev/kfd # Crucial for AMD compute/acceleration
+      - /dev/kfd:/dev/kfd
 
+    # ENVIRONMENT VARIABLES
+    environment:
+      - NO_CORS=1
+      - AUTO_SERVER_URL=1
+      - LIBVA_DRIVER_NAME=radeonsi
+      - DRI_NAME=renderD128
+      # ADD THIS LINE:
+      - XDG_RUNTIME_DIR=/tmp
+
+    # NETWORK
+    networks:
+      - proxy
+    ports:
+      - "11470:11470"
+
+    # STORAGE
+    volumes:
+      - ./stremio-data:/root/.stremio-server
+
+    # TRAEFIK LABELS (Port 8080 for this image)
     labels:
       - "traefik.enable=true"
       - "traefik.http.routers.stremio.rule=Host(`stremio.example.duckdns.org`)"
@@ -188,14 +197,142 @@ services:
       - "traefik.http.routers.stremio.tls.certresolver=letsencrypt"
       - "traefik.http.services.stremio.loadbalancer.server.port=11470"
 
-      # Headers (Keep all of them)
+      # --- NEW TIMEOUT FIXES ---
+      # Increase timeout to 120 seconds (plenty of time for GPU start)
+      - "traefik.http.middlewares.stremio-timeouts.circuitbreaker.expression=ResponseLatency > 120000"
+
+      # Headers (Keep your existing ones)
       - "traefik.http.middlewares.stremio-headers.headers.customResponseHeaders.Access-Control-Allow-Origin=*"
       - "traefik.http.middlewares.stremio-headers.headers.customResponseHeaders.Access-Control-Allow-Methods=GET,POST,OPTIONS"
       - "traefik.http.middlewares.stremio-headers.headers.customResponseHeaders.Access-Control-Allow-Headers=Content-Type,Range"
       - "traefik.http.middlewares.stremio-headers.headers.customResponseHeaders.Access-Control-Expose-Headers=Content-Length,Content-Range"
       - "traefik.http.middlewares.stremio-headers.headers.customRequestHeaders.X-Forwarded-Proto=https"
       - "traefik.http.middlewares.stremio-headers.headers.customRequestHeaders.X-Forwarded-Ssl=on"
+
+      # Chain the middlewares (Headers + Timeouts if you added circuit breaker,
+      # but standard Traefik timeout config is usually global.
+      # EASIER FIX BELOW FOR COMPOSE)
       - "traefik.http.routers.stremio.middlewares=stremio-headers"
+  # 8. Wireguard
+  wg-easy:
+    image: ghcr.io/wg-easy/wg-easy
+    container_name: wg-easy
+    environment:
+      # ⚠️ IMPORTANT: This must be your PUBLIC domain so the VPN knows where to connect
+      - WG_HOST=stremio.example.duckdns.org
+      - PASSWORD_HASH=$$2y$$REDACTED  # Change this to something simple
+      - WG_PORT=51820
+      - WG_DEFAULT_ADDRESS=10.8.0.x
+      - WG_DEFAULT_DNS=1.1.1.1,8.8.8.8
+    volumes:
+      - ./wireguard:/etc/wireguard
+    ports:
+      - "51820:51820/udp"   # The VPN Tunnel (Must be open on Router)
+      - "51821:51821/tcp"   # The Admin Web UI (For local setup only)
+    restart: unless-stopped
+    cap_add:
+      - NET_ADMIN
+      - SYS_MODULE
+    sysctls:
+      - net.ipv4.ip_forward=1
+      - net.ipv4.conf.all.src_valid_mark=1
+  # 9. The "Secret Exit" (Free VPN via Gluetun)
+  gluetun:
+    image: qmcgaw/gluetun:latest
+    container_name: gluetun
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    ports:
+      - "7000:7000"
+    environment:
+      - VPN_SERVICE_PROVIDER=custom
+      - VPN_TYPE=wireguard
+      - VPN_ENDPOINT_IP=162.159.193.5
+      - VPN_ENDPOINT_PORT=2408
+      - WIREGUARD_PRIVATE_KEY=QBWjOE0k/Ppf4zxJzmiuALMyQGlSKXseCJVBTFzDEHw=
+      - WIREGUARD_ADDRESSES=172.16.0.2/32
+      - WIREGUARD_PUBLIC_KEY=<REDACTED_WG_PUBLIC_KEY>
+      - WIREGUARD_MTU=1280
+      - FIREWALL_OUTBOUND_SUBNETS=172.16.0.0/12,192.168.0.0/16 # Allows local talk
+      - FIREWALL_VPN_INPUT_PORTS=7000
+      # --- ADD THESE STABILITY LINES ---
+      - WIREGUARD_PERSISTENT_KEEPALIVE_INTERVAL=20s # Keeps the tunnel "warm"
+      - HEALTH_VPN_DURATION_INITIAL=120s           # Gives it 2 mins to start before checking
+      - HEALTH_SUCCESS_WAIT_DURATION=60s           # Wait longer between checks
+      - DNS_ADDRESS=1.1.1.1
+      - DOT=off
+    restart: always
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.knightcrawler.rule=Host(`stremio.example.duckdns.org`)"
+      - "traefik.http.routers.knightcrawler.entrypoints=websecure"
+      - "traefik.http.routers.knightcrawler.tls.certresolver=letsencrypt"
+      - "traefik.http.services.knightcrawler.loadbalancer.server.port=7000"
+
+  mongo:
+    image: mongo:latest
+    container_name: mongo
+    restart: always
+    network_mode: "service:gluetun"
+    # Ensure Mongo doesn't hang on startup
+    command: mongod --bind_ip_all --directConnection
+    depends_on:
+      gluetun:
+        condition: service_healthy
+
+  redis:
+    image: redis:alpine
+    container_name: redis
+    restart: always
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+
+  knightcrawler:
+    image: gabisonfire/knightcrawler-addon:latest
+    container_name: knightcrawler
+    restart: always
+    network_mode: "service:gluetun"
+    environment:
+      - PORT=7000
+      - NODE_ENV=production
+      # Cover all bases for Redis
+      - REDIS_HOST=127.0.0.1
+      - REDIS_PORT=6379
+      - REDIS_URI=redis://127.0.0.1:6379
+      - REDIS_URL=redis://127.0.0.1:6379
+      # Cover all bases for MongoDB
+      - MONGO_HOST=127.0.0.1
+      - MONGO_PORT=27017
+      - MONGO_URI=mongodb://127.0.0.1:27017/knightcrawler?directConnection=true
+      - MONGODB_URI=mongodb://127.0.0.1:27017/knightcrawler?directConnection=true
+      # Scraper settings
+      - PROXY_TRACKERS=true
+      - IP_ROTATION=false
+    depends_on:
+      redis:
+        condition: service_started
+      gluetun:
+        condition: service_healthy
+      mongo:
+        condition: service_started
+  adguardhome:
+    image: adguard/adguardhome
+    container_name: adguardhome
+    restart: unless-stopped
+    # Switch BACK to bridge mode for a moment to force the port
+    networks:
+      - proxy
+    ports:
+      - "53:53/tcp"
+      - "53:53/udp"
+      - "3001:3000/tcp" # <--- Map LOCAL 3001 to CONTAINER 3000
+    volumes:
+      - ./adguard/work:/opt/adguardhome/work
+      - ./adguard/conf:/opt/adguardhome/conf
 networks:
   proxy:
     name: proxy_network
