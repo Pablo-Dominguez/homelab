@@ -224,20 +224,23 @@ services:
     environment:
       VPN_SERVICE_PROVIDER: custom
       VPN_TYPE: wireguard
-      VPN_ENDPOINT_IP: 162.159.193.5
-      VPN_ENDPOINT_PORT: 2408
-      WIREGUARD_PRIVATE_KEY: "${GLUETUN_WG_PRIVATE_KEY:?GlueTUN Wireguard private key not set}"
+      # --- FIX 1: Use correct variable names (Fixes warnings) ---
+      WIREGUARD_ENDPOINT_IP: 162.159.192.1
+      WIREGUARD_ENDPOINT_PORT: 2408
+      WIREGUARD_PRIVATE_KEY: ${GLUETUN_WG_PRIVATE_KEY:?Key not set}
+      WIREGUARD_PUBLIC_KEY: ${GLUETUN_WG_PUBLIC_KEY:?Key not set}
       WIREGUARD_ADDRESSES: 172.16.0.2/32
-      WIREGUARD_PUBLIC_KEY: "${GLUETUN_WG_PUBLIC_KEY:?GlueTUN Wireguard public key not set}"
-      WIREGUARD_MTU: 1280
-      FIREWALL_OUTBOUND_SUBNETS: "172.16.0.0/12,192.168.0.0/16" # Allows local talk
-      FIREWALL_VPN_INPUT_PORTS: 7000
-      # --- ADD THESE STABILITY LINES ---
-      WIREGUARD_PERSISTENT_KEEPALIVE_INTERVAL: 20s # Keeps the tunnel "warm"
-      HEALTH_VPN_DURATION_INITIAL: 120s           # Gives it 2 mins to start before checking
-      HEALTH_SUCCESS_WAIT_DURATION: 60s           # Wait longer between checks
+      WIREGUARD_MTU: 1240
+      WIREGUARD_PERSISTENT_KEEPALIVE_INTERVAL: 25s
+      
+      # --- FIX 2: The Critical Routing Fix ---
+      # We removed "172.16.0.0/12" and replaced it with your specific Docker subnet
+      # derived from your logs (172.23.x.x) and your Home LAN (192.168.x.x).
+      FIREWALL_OUTBOUND_SUBNETS: 172.20.0.0/14,192.168.0.0/16
+      
+      FIREWALL_VPN_INPUT_PORTS: 7000,11470
+      GLUETUN_FAMILY: ipv4
       DNS_ADDRESS: 1.1.1.1
-      DOT: off
     restart: always
     labels:
       - "traefik.enable=true"
