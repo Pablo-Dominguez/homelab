@@ -212,8 +212,10 @@ services:
   gluetun:
     image: qmcgaw/gluetun:latest
     container_name: gluetun
+    cap_add:
+      - NET_ADMIN
     networks:
-      - gluetun
+      - proxy
     devices:
       - /dev/net/tun:/dev/net/tun
     ports:
