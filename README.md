@@ -131,7 +131,32 @@ Think of this as a digital security guard that reads your logs.
 
 - Beware of firewall blocking: `sudo ufw allow 11470/tcp && sudo ufw reload`.
 
+- Maybe hide stremio from 5G. Not unsafe anyway.
+
 
 ## Wireguard
 
 - Generate password hash with [this link](https://github.com/wg-easy/wg-easy/blob/v14/How_to_generate_an_bcrypt_hash.md)
+
+## CrowdSec
+
+Acts as a bouncer so I don't get DDoSed
+
+## Gluetun
+
+Generate Gluetun keys for Cloudflare WARP with the following command:
+OR use cj service.
+
+```
+docker run -it --rm \
+  -v $(pwd)/warp:/warp \
+  neilpang/wgcf-docker \
+  sh -c "wgcf register --accept-tos && wgcf generate"
+```
+
+## Redis & Mongo
+
+They can be moved to an internal network, so they are not exposed to the whole internet. Create a sepparate network for these services, and add it to gluetun.
+
+Is knightcrawler the only service that needs redis? If so, move
+

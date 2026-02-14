@@ -1,5 +1,6 @@
 services:
   # 1. The Socket Proxy (Security for your Docker engine)
+  # Limits permits of whoever uses Docker.
   socket-proxy:
     image: tecnativa/docker-socket-proxy
     container_name: docker-socket-proxy
@@ -229,7 +230,7 @@ services:
       WIREGUARD_ENDPOINT_PORT: 2408
       WIREGUARD_PRIVATE_KEY: ${GLUETUN_WG_PRIVATE_KEY:?Key not set}
       WIREGUARD_PUBLIC_KEY: ${GLUETUN_WG_PUBLIC_KEY:?Key not set}
-      WIREGUARD_ADDRESSES: 172.16.0.2/32
+      WIREGUARD_ADDRESSES: 172.16.0.2/32,2606:4700:110:8458:967:ba7:ca2c:5530/128
       WIREGUARD_MTU: 1240
       WIREGUARD_PERSISTENT_KEEPALIVE_INTERVAL: 25s
       
