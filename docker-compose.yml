@@ -1,3 +1,4 @@
+
 services:
   # 1. The Socket Proxy (Security for your Docker engine)
   # Limits permits of whoever uses Docker.
@@ -22,7 +23,7 @@ services:
     container_name: traefik
     restart: unless-stopped
     environment:
-      - DOCKER_API_VERSION=1.51 # Latest version supported by docker-socket-proxy
+      - DOCKER_API_VERSION=1.50 # Latest version supported by docker-socket-proxy
     security_opt:
       - no-new-privileges=true
     ports:
@@ -230,14 +231,14 @@ services:
       WIREGUARD_ENDPOINT_PORT: 2408
       WIREGUARD_PRIVATE_KEY: ${GLUETUN_WG_PRIVATE_KEY:?Key not set}
       WIREGUARD_PUBLIC_KEY: ${GLUETUN_WG_PUBLIC_KEY:?Key not set}
-      WIREGUARD_ADDRESSES: 172.16.0.2/32,2606:4700:110:8458:967:ba7:ca2c:5530/128
+      WIREGUARD_ADDRESSES: 172.16.0.2/32 #,2606:4700:110:8458:967:ba7:ca2c:5530/128
       WIREGUARD_MTU: 1240
       WIREGUARD_PERSISTENT_KEEPALIVE_INTERVAL: 25s
       
       # --- FIX 2: The Critical Routing Fix ---
       # We removed "172.16.0.0/12" and replaced it with your specific Docker subnet
       # derived from your logs (172.23.x.x) and your Home LAN (192.168.x.x).
-      FIREWALL_OUTBOUND_SUBNETS: 172.20.0.0/14,192.168.0.0/16
+      FIREWALL_OUTBOUND_SUBNETS: 172.16.0.0/12,10.0.0.0/8,192.168.0.0/16
       
       FIREWALL_VPN_INPUT_PORTS: 7000,11470
       GLUETUN_FAMILY: ipv4
@@ -277,7 +278,7 @@ services:
     restart: always
     network_mode: "service:gluetun"
     # Ensure Mongo doesn't hang on startup
-    command: mongod --bind_ip_all --directConnection
+    command: mongod --bind_ip_all
     depends_on:
       gluetun:
         condition: service_healthy
