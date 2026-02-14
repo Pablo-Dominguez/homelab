@@ -160,3 +160,32 @@ They can be moved to an internal network, so they are not exposed to the whole i
 
 Is knightcrawler the only service that needs redis? If so, move
 
+# Moving stack to new server
+
+Requirements:
+- Main files: `docker-compose.yml` and `.env`.
+- Secondary files: credentials for VPN of wcfg or windscribe (cj)
+
+Steps:
+1. Clone repo. Include secret files.
+2. Set up ports:
+```bash
+# Web Traffic (HTTP)
+sudo ufw allow 80/tcp
+
+# Secure Web Traffic (HTTPS)
+sudo ufw allow 443/tcp
+
+# WireGuard VPN (UDP)
+sudo ufw allow 51820/udp
+```
+3. Most likely, port 53 is being used by `systemd-resolved`. Mask it with `sudo nano /etc/systemd/resolved.conf` and adding:
+```toml
+[Resolve]
+DNS=1.1.1.1 8.8.8.8
+DNSStudListener=no
+```
+Reload soft link with: `sudo ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf` and reload service with `sudo systemctl restart systemd-resolved` 
+4. Modify local IP of the wifi forwarded ports. 
+5. Move acme.json file from traefik
+5. `sudo docker compose up -d`
