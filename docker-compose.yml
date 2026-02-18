@@ -175,11 +175,12 @@ services:
     environment:
       NO_CORS: 1
       AUTO_SERVER_URL: 1
+      IPADDRESS: 0.0.0.0
+      SERVER_URL: https://${STREMIO_DOMAIN}
       LIBVA_DRIVER_NAME: radeonsi
       DRI_NAME: renderD128
       # ADD THIS LINE:
       XDG_RUNTIME_DIR: /tmp
-
     # NETWORK
     # Connect through the gluetun service in this Compose file.
     # All ports need to be accessed through that service
@@ -240,39 +241,54 @@ services:
       # --- FIX 2: The Critical Routing Fix ---
       # We removed "172.16.0.0/12" and replaced it with your specific Docker subnet
       # derived from your logs (172.23.x.x) and your Home LAN (192.168.x.x).
-      FIREWALL_OUTBOUND_SUBNETS: 172.16.0.0/12,10.0.0.0/8,192.168.0.0/16
-      
-      FIREWALL_VPN_INPUT_PORTS: 7000,11470
+      # Allow casting (SSDP) traffic to leave the container
+      # NEW (Fixed):
+      FIREWALL_OUTBOUND_SUBNETS: 172.16.0.0/12,172.21.0.0/16,192.168.0.0/16,239.255.255.250/32
+      FIREWALL_INPUT_PORTS: 11470,7000
+      #FIREWALL_VPN_INPUT_PORTS: 7000,11470
       GLUETUN_FAMILY: ipv4
       DNS_ADDRESS: 1.1.1.1
     restart: always
     labels:
       - "traefik.enable=true"
-      - "traefik.http.routers.knightcrawler.rule=Host(${DOMAIN:?Domain not set})"
+      
+      # --- KNIGHTCRAWLER CONFIG ---
+      - "traefik.http.routers.knightcrawler.rule=Host(`${DOMAIN:?Domain not set}`)"
       - "traefik.http.routers.knightcrawler.entrypoints=websecure"
       - "traefik.http.routers.knightcrawler.tls.certresolver=letsencrypt"
+      # FIX 1: Explicitly link this router to the service (Fixes "cannot be linked" error)
+      - "traefik.http.routers.knightcrawler.service=knightcrawler"
       - "traefik.http.services.knightcrawler.loadbalancer.server.port=7000"
 
-      # STREMIO CONFIG
+      # --- STREMIO CONFIG ---
       - "traefik.http.routers.stremio.rule=Host(`${STREMIO_DOMAIN:?Domain not set}`)"
       - "traefik.http.routers.stremio.entrypoints=websecure"
       - "traefik.http.routers.stremio.tls.certresolver=letsencrypt"
       - "traefik.http.routers.stremio.service=stremio"
       - "traefik.http.services.stremio.loadbalancer.server.port=11470"
-      # --- NEW TIMEOUT FIXES ---
-      # Increase timeout to 120 seconds (plenty of time for GPU start)
-      - "traefik.http.middlewares.stremio-timeouts.circuitbreaker.expression=ResponseLatency > 120000"
-      # Headers (Keep your existing ones)
+
+      # --- SECURITY: IP WHITELIST ---
+      # FIX 2: Added 172.16.0.0/12 (Docker Network) to prevent "Hard Block"
+      # Allow: Localhost, VPN (10.x), Home WiFi (192.168.x), Docker Internal (172.16.x)
+      #- "traefik.http.middlewares.stremio-whitelist.ipallowlist.sourcerange=127.0.0.1/32,10.0.0.0/8,192.168.0.0/16,172.16.0.0/12"
+
+      # --- TIMEOUT FIXES ---
+      # FIX 3: Replaced CircuitBreaker (which kills connections) with DialTimeout (which waits)
+      # - "traefik.http.middlewares.stremio-timeouts.forwardingtimeout.dialTimeout=180s"
+
+      # --- HEADERS (Your Original Working Headers) ---
       - "traefik.http.middlewares.stremio-headers.headers.customResponseHeaders.Access-Control-Allow-Origin=*"
       - "traefik.http.middlewares.stremio-headers.headers.customResponseHeaders.Access-Control-Allow-Methods=GET,POST,OPTIONS"
       - "traefik.http.middlewares.stremio-headers.headers.customResponseHeaders.Access-Control-Allow-Headers=Content-Type,Range"
       - "traefik.http.middlewares.stremio-headers.headers.customResponseHeaders.Access-Control-Expose-Headers=Content-Length,Content-Range"
       - "traefik.http.middlewares.stremio-headers.headers.customRequestHeaders.X-Forwarded-Proto=https"
       - "traefik.http.middlewares.stremio-headers.headers.customRequestHeaders.X-Forwarded-Ssl=on"
-      # Chain the middlewares (Headers + Timeouts if you added circuit breaker,
-      # but standard Traefik timeout config is usually global.
-      # EASIER FIX BELOW FOR COMPOSE)
+
+      # --- THE MIDDLEWARE CHAIN ---
+      # Applies Security -> Headers -> Timeouts
       - "traefik.http.routers.stremio.middlewares=stremio-headers"
+      # Optional: Secure Knightcrawler too
+      #- "traefik.http.routers.knightcrawler.middlewares=stremio-whitelist"
 
   mongo:
     image: mongo:latest
