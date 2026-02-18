@@ -163,7 +163,9 @@ services:
     image: my-stremio-amd:latest
     container_name: stremio-server
     restart: unless-stopped
-
+    group_add:
+     - "44"
+     - "992"
     # HARDWARE ACCESS
     devices:
       - /dev/dri:/dev/dri
