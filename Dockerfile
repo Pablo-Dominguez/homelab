@@ -2,26 +2,27 @@ FROM tsaridas/stremio-docker:latest
 
 USER root
 
-# Directly add the Edge Community repository (where libva-utils lives)
-# Then update and install the drivers
-RUN echo "http://dl-cdn.alpinelinux.org/alpine/edge/main" >> /etc/apk/repositories && \
-    echo "http://dl-cdn.alpinelinux.org/alpine/edge/community" >> /etc/apk/repositories 
+# 1. Force the repositories to a specific STABLE version (3.20)
+# This prevents the 'symbol not found' mismatch between apps and libraries
+RUN echo "https://dl-cdn.alpinelinux.org/alpine/v3.20/main" > /etc/apk/repositories && \
+    echo "https://dl-cdn.alpinelinux.org/alpine/v3.20/community" >> /etc/apk/repositories
 
-# 2. PERFORM FULL DISTRIBUTION UPGRADE (Critical Step)
-#    This updates libdrm, musl, and libgcc to match the new drivers.
+# 2. Upgrade the entire system first to fix the 'Relocating' errors
+# Then install the specific drivers and ffmpeg
 RUN apk update && \
-    apk upgrade --available --no-cache
-
-RUN apk update && \
-    # 2. Install Drivers and the Fresh FFmpeg
+    apk upgrade --available && \
     apk add --no-cache \
-    libva-utils \
     mesa-va-gallium \
-    mesa-vdpau-gallium \
     mesa-dri-gallium \
-    ffmpeg
+    libva-utils \
+    libva \
+    ffmpeg \
+    libhwy
 
-# 2. THE FIX: Force Stremio to listen on 0.0.0.0
-# Force AMD Driver variables
+# 3. Standard Stremio Hardware variables
 ENV LIBVA_DRIVER_NAME=radeonsi
 ENV DRI_NAME=renderD128
+ENV XDG_RUNTIME_DIR=/tmp
+
+# Clear Stremio's hardware probe cache
+RUN rm -rf /root/.stremio-server/stremio-cache
