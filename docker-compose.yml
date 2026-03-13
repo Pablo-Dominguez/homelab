@@ -50,7 +50,7 @@ services:
       - --entrypoints.web.http.redirections.entryPoint.to=websecure
       - --entrypoints.web.http.redirections.entryPoint.scheme=https
 
-      - --entrypoints.websecure.forwardedheaders.trustedips=127.0.0.1/32,172.16.0.0/12,104.28.0.0/14
+      - --entrypoints.websecure.forwardedheaders.trustedips=127.0.0.1/32,172.16.0.0/12,192.168.0.0/16
 
       # --- CHANGED: Let's Encrypt Resolver (Matches your reference) ---
       # We renamed 'myresolver' to 'letsencrypt'
@@ -177,7 +177,7 @@ services:
     # ENVIRONMENT VARIABLES
     environment:
       NO_CORS: 1
-      AUTO_SERVER_URL: 1
+      AUTO_SERVER_URL: 0
       IPADDRESS: 0.0.0.0
       SERVER_URL: https://${STREMIO_DOMAIN}
       LIBVA_DRIVER_NAME: radeonsi
@@ -246,18 +246,19 @@ services:
       # derived from your logs (172.23.x.x) and your Home LAN (192.168.x.x).
       # Allow casting (SSDP) traffic to leave the container
       # NEW (Fixed):
-      FIREWALL_OUTBOUND_SUBNETS: 172.16.0.0/12,172.21.0.0/16,192.168.0.0/16,239.255.255.250/32
+      FIREWALL_OUTBOUND_SUBNETS: 127.0.0.1/32,172.16.0.0/12,192.168.0.0/16,239.255.255.250/32
       FIREWALL_INPUT_PORTS: 11470,7000
       #FIREWALL_VPN_INPUT_PORTS: 7000,11470
       GLUETUN_FAMILY: ipv4
-      DNS_ADDRESS: 1.1.1.1
+      DNS_ADDRESS: 127.0.0.1
     restart: always
     labels:
       - "traefik.enable=true"
       
       # --- KNIGHTCRAWLER CONFIG ---
-      - "traefik.http.routers.knightcrawler.rule=Host(`${DOMAIN:?Domain not set}`)"
+      - "traefik.http.routers.knightcrawler.rule=Host(`${STREMIO_DOMAIN:?Domain not set}`)"
       - "traefik.http.routers.knightcrawler.entrypoints=websecure"
+      - "traefik.http.routers.knightcrawler.tls=true"
       - "traefik.http.routers.knightcrawler.tls.certresolver=letsencrypt"
       # FIX 1: Explicitly link this router to the service (Fixes "cannot be linked" error)
       - "traefik.http.routers.knightcrawler.service=knightcrawler"
@@ -266,12 +267,13 @@ services:
       # --- STREMIO CONFIG ---
       - "traefik.http.routers.stremio.rule=Host(`${STREMIO_DOMAIN:?Domain not set}`)"
       - "traefik.http.routers.stremio.entrypoints=websecure"
+      - "traefik.http.routers.stremio.tls=true"
       - "traefik.http.routers.stremio.tls.certresolver=letsencrypt"
       - "traefik.http.routers.stremio.service=stremio"
       - "traefik.http.services.stremio.loadbalancer.server.port=11470"
       # --- THE LOCK MIDDLEWARE ---
-      - "traefik.http.middlewares.stremio-lock.ipallowlist.sourcerange=10.8.0.0/24"
-      - "traefik.http.middlewares.stremio-lock.ipallowlist.ipstrategy.depth=1"
+      - "traefik.http.middlewares.stremio-lock.ipallowlist.sourcerange=10.8.0.0/24,192.168.0.0/16,172.16.0.0/12"
+      # - "traefik.http.middlewares.stremio-lock.ipallowlist.ipstrategy.remoteAddr=true"
 
       # --- SECURITY: IP WHITELIST ---
       # FIX 2: Added 172.16.0.0/12 (Docker Network) to prevent "Hard Block"
@@ -283,12 +285,14 @@ services:
       # - "traefik.http.middlewares.stremio-timeouts.forwardingtimeout.dialTimeout=180s"
 
       # --- HEADERS (Your Original Working Headers) ---
-      - "traefik.http.middlewares.stremio-headers.headers.customResponseHeaders.Access-Control-Allow-Origin=*"
-      - "traefik.http.middlewares.stremio-headers.headers.customResponseHeaders.Access-Control-Allow-Methods=GET,POST,OPTIONS"
-      - "traefik.http.middlewares.stremio-headers.headers.customResponseHeaders.Access-Control-Allow-Headers=Content-Type,Range"
-      - "traefik.http.middlewares.stremio-headers.headers.customResponseHeaders.Access-Control-Expose-Headers=Content-Length,Content-Range"
-      - "traefik.http.middlewares.stremio-headers.headers.customRequestHeaders.X-Forwarded-Proto=https"
-      - "traefik.http.middlewares.stremio-headers.headers.customRequestHeaders.X-Forwarded-Ssl=on"
+# --- NEW TRAEFIK v3 CORS HEADERS ---
+      - "traefik.http.middlewares.stremio-headers.headers.accessControlAllowMethods=GET,POST,OPTIONS"
+      - "traefik.http.middlewares.stremio-headers.headers.accessControlAllowOriginList=*"
+      - "traefik.http.middlewares.stremio-headers.headers.accessControlExposeHeaders=Content-Length,Content-Range"
+      - "traefik.http.middlewares.stremio-headers.headers.accessControlAllowHeaders=Content-Type,Range"
+      # This is crucial for video streaming range requests
+      - "traefik.http.middlewares.stremio-headers.headers.accessControlMaxAge=100"
+      - "traefik.http.middlewares.stremio-headers.headers.addVaryHeader=true"
 
       # --- THE MIDDLEWARE CHAIN ---
       # Applies Security -> Headers -> Timeouts
