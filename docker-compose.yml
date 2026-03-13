@@ -27,8 +27,14 @@ services:
     security_opt:
       - no-new-privileges=true
     ports:
-      - 80:80
-      - 443:443
+      - target: 80
+        published: 80
+        protocol: tcp
+        mode: host
+      - target: 443
+        published: 443
+        protocol: tcp
+        mode: host
     networks:
       - proxy
       - docker-socket
@@ -256,11 +262,11 @@ services:
       - "traefik.enable=true"
       
       # --- KNIGHTCRAWLER CONFIG ---
-      - "traefik.http.routers.knightcrawler.rule=Host(`${STREMIO_DOMAIN:?Domain not set}`)"
+      # FIX 1: Give Knightcrawler its own domain variable
+      - "traefik.http.routers.knightcrawler.rule=Host(`${KNIGHTCRAWLER_DOMAIN:?Domain not set}`)"
       - "traefik.http.routers.knightcrawler.entrypoints=websecure"
       - "traefik.http.routers.knightcrawler.tls=true"
       - "traefik.http.routers.knightcrawler.tls.certresolver=letsencrypt"
-      # FIX 1: Explicitly link this router to the service (Fixes "cannot be linked" error)
       - "traefik.http.routers.knightcrawler.service=knightcrawler"
       - "traefik.http.services.knightcrawler.loadbalancer.server.port=7000"
 
@@ -271,8 +277,10 @@ services:
       - "traefik.http.routers.stremio.tls.certresolver=letsencrypt"
       - "traefik.http.routers.stremio.service=stremio"
       - "traefik.http.services.stremio.loadbalancer.server.port=11470"
+      
       # --- THE LOCK MIDDLEWARE ---
-      - "traefik.http.middlewares.stremio-lock.ipallowlist.sourcerange=10.8.0.0/24,192.168.0.0/16,172.16.0.0/12"
+      # FIX 2: Remove the 172.16.0.0/12 subnet so 5G traffic gets blocked
+      - "traefik.http.middlewares.stremio-lock.ipallowlist.sourcerange=10.8.0.0/24,192.168.0.0/16"
       # - "traefik.http.middlewares.stremio-lock.ipallowlist.ipstrategy.remoteAddr=true"
 
       # --- SECURITY: IP WHITELIST ---
