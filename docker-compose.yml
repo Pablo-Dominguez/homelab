@@ -85,6 +85,7 @@ services:
       - "traefik.http.routers.api.entrypoints=websecure"
 
       # --- CHANGED: Use the new resolver name ---
+      - "traefik.http.routers.api.tls=true"
       - "traefik.http.routers.api.tls.certresolver=letsencrypt"
 
       # Middlewares (Auth, CrowdSec, Headers, etc)
@@ -103,7 +104,7 @@ services:
       - "traefik.http.middlewares.ratelimit.ratelimit.average=20"
       - "traefik.http.middlewares.ratelimit.ratelimit.burst=50"
 
-      - "traefik.http.routers.api.middlewares=crowdsec,ratelimit,sec-headers,auth"
+      - "traefik.http.routers.api.middlewares=crowdsec,ratelimit,sec-headers,auth" #
       # - "traefik.http.routers.api.middlewares=ratelimit,sec-headers"
 
   # 3. CrowdSec (The Brains/IDS)
@@ -309,7 +310,7 @@ services:
 
       # --- THE MIDDLEWARE CHAIN ---
       # Applies Security -> Headers -> Timeouts
-      - "traefik.http.routers.stremio.middlewares=stremio-lock,stremio-headers" #
+      - "traefik.http.routers.stremio.middlewares=stremio-lock" # ,stremio-headers
       # Optional: Secure Knightcrawler too
       - "traefik.http.routers.knightcrawler.middlewares=stremio-lock"
 
