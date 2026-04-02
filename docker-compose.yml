@@ -125,21 +125,6 @@ services:
         limits:
           memory: 256M
 
-  # 4. No-IP (IP Updater Service)
-  no-ip:
-    image: coppit/no-ip
-    container_name: no-ip
-    restart: unless-stopped
-    environment:
-      USERNAME: "${NOIP_USERNAME:?NoIP username not set}"
-      PASSWORD: "${NOIP_PASSWORD:?NoIP password not set}"
-      HOSTNAMES: "${DOMAIN:?Domain not set}"
-      INTERVAL: 30
-    deploy:
-      resources:
-        limits:
-          memory: 32M
-
   # 5. Test Service (WhoAmI)
   whoami:
     image: traefik/whoami
@@ -273,14 +258,14 @@ services:
       WIREGUARD_ENDPOINT_PORT: 443 # Usually 443 or 1194
       
       # Look at the "PublicKey = " line
-      WIREGUARD_PUBLIC_KEY: y+Kvlfz0z8DF17hVvEezMml3SH3OaB2l5l09DPdQNCk=
+      WIREGUARD_PUBLIC_KEY: ${WIREGUARD_PUBLIC_KEY}
       
       # Look at the "PresharedKey = " line
-      WIREGUARD_PRESHARED_KEY: WXRhFMLo7ddmLkUuFyYQ99+0QIK83+QZQnKPr0aAS/Q=
+      WIREGUARD_PRESHARED_KEY: ${WIREGUARD_PRESHARED_KEY}
       
       # --- 2. GET THESE FROM THE [Interface] SECTION ---
       # Look at the "PrivateKey = " line
-      WIREGUARD_PRIVATE_KEY: OHfDTKNNlCqJwRdECKcgvKFXaxSDy5dm9LZGviRvSV8=
+      WIREGUARD_PRIVATE_KEY: ${WIREGUARD_PRIVATE_KEY}
       
       # Look at the "Address = " line
       WIREGUARD_ADDRESSES: 100.84.63.126/32 
@@ -294,7 +279,7 @@ services:
     restart: always
     labels:
       - "traefik.enable=true"
-      - "traefik.docker.network=proxy"
+      - "traefik.docker.network=proxy_network"
       
       # ⚠️ I DELETED ALL THE OLD STREMIO-JACKETT LABELS HERE ⚠️
 
@@ -351,7 +336,7 @@ services:
       - DATABASE_PATH=/app/data/comet.db
       - INDEXER_MANAGER_TYPE=jackett  # or 'prowlarr'
       - INDEXER_MANAGER_URL=http://gluetun:9117
-      - INDEXER_MANAGER_API_KEY=qptuic5k7l0oi9nll3et1k3jabybb0n3
+      - INDEXER_MANAGER_API_KEY=${INDEXER_MANAGER_API_KEY}
       - INDEXER_MANAGER_INDEXERS=["1337x", "torrentgalaxyclone", "yts", "mejortorrent", "divxtotal"]
     volumes:
       - ./comet-data:/app/data
