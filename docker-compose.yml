@@ -186,8 +186,8 @@ services:
     environment:
       NO_CORS: 1
       AUTO_SERVER_URL: 0
-      IPADDRESS: 0.0.0.0
-      SERVER_URL: https://${STREMIO_DOMAIN}
+      # IPADDRESS: 0.0.0.0
+      SERVER_URL: https://${STREAMING_DOMAIN}
       LIBVA_DRIVER_NAME: radeonsi
       DRI_NAME: renderD128
       # ADD THIS LINE:
@@ -200,6 +200,28 @@ services:
     # STORAGE
     volumes:
       - ./stremio-data:/root/.stremio-server
+
+    labels:
+      - "traefik.enable=true"
+      
+      # 1. Router for the Web UI (What you see in the browser)
+      - "traefik.http.routers.stremio-web.rule=Host(`${STREMIO_DOMAIN:?Domain not set}`)"
+      - "traefik.http.routers.stremio-web.entrypoints=websecure" 
+      - "traefik.http.routers.stremio-web.tls.certresolver=letsencrypt" 
+      # ADD THIS LINE: Tell the web router to use the web service
+      - "traefik.http.routers.stremio-web.service=stremio-web"
+      - "traefik.http.services.stremio-web.loadbalancer.server.port=8080"
+      
+      # 2. Router for the Streaming API (The engine under the hood)
+      - "traefik.http.routers.stremio-api.rule=Host(`${STREAMING_DOMAIN:?Domain not set}`)"
+      - "traefik.http.routers.stremio-api.entrypoints=websecure"
+      - "traefik.http.routers.stremio-api.tls.certresolver=letsencrypt"
+      # ADD THIS LINE: Tell the API router to use the API service
+      - "traefik.http.routers.stremio-api.service=stremio-api"
+      - "traefik.http.services.stremio-api.loadbalancer.server.port=11470"
+    depends_on:
+      gluetun:
+        condition: service_healthy
 
   # 8. Wireguard
   wg-easy:
@@ -235,45 +257,48 @@ services:
     devices:
       - /dev/net/tun:/dev/net/tun
     ports:
-      - "7000:7000"
+      # --- UPDATED: REPLACED PORT 7000 WITH 9117 AND 3000 ---
       - "11470:11470" # Stremio
+      - "9117:9117"   # Jackett Dashboard
+      - "3000:3000"   # Stremio-Jackett Addon
+      - "8191:8191"   # FlareSolverr
     environment:
+      # DOT: off
       VPN_SERVICE_PROVIDER: custom
       VPN_TYPE: wireguard
-      # --- FIX 1: Use correct variable names (Fixes warnings) ---
-      WIREGUARD_ENDPOINT_IP: 162.159.192.1
-      WIREGUARD_ENDPOINT_PORT: 2408
-      WIREGUARD_PRIVATE_KEY: ${GLUETUN_WG_PRIVATE_KEY:?Key not set}
-      WIREGUARD_PUBLIC_KEY: ${GLUETUN_WG_PUBLIC_KEY:?Key not set}
-      WIREGUARD_ADDRESSES: 172.16.0.2/32 #,2606:4700:110:8458:967:ba7:ca2c:5530/128
+      # --- 1. GET THESE FROM THE [Peer] SECTION ---
+      # Look at the "Endpoint = " line in your .conf
+      # If it says "no-osl.windscribe.com:443"
+      WIREGUARD_ENDPOINT_IP: 146.70.170.212 # Do not include the :443 part
+      WIREGUARD_ENDPOINT_PORT: 443 # Usually 443 or 1194
+      
+      # Look at the "PublicKey = " line
+      WIREGUARD_PUBLIC_KEY: y+Kvlfz0z8DF17hVvEezMml3SH3OaB2l5l09DPdQNCk=
+      
+      # Look at the "PresharedKey = " line
+      WIREGUARD_PRESHARED_KEY: WXRhFMLo7ddmLkUuFyYQ99+0QIK83+QZQnKPr0aAS/Q=
+      
+      # --- 2. GET THESE FROM THE [Interface] SECTION ---
+      # Look at the "PrivateKey = " line
+      WIREGUARD_PRIVATE_KEY: OHfDTKNNlCqJwRdECKcgvKFXaxSDy5dm9LZGviRvSV8=
+      
+      # Look at the "Address = " line
+      WIREGUARD_ADDRESSES: 100.84.63.126/32 
+      
+      # --- 3. KEEP THESE EXACTLY AS THEY WERE ---
       WIREGUARD_MTU: 1240
       WIREGUARD_PERSISTENT_KEEPALIVE_INTERVAL: 25s
-      
-      # --- FIX 2: The Critical Routing Fix ---
-      # We removed "172.16.0.0/12" and replaced it with your specific Docker subnet
-      # derived from your logs (172.23.x.x) and your Home LAN (192.168.x.x).
-      # Allow casting (SSDP) traffic to leave the container
-      # NEW (Fixed):
       FIREWALL_OUTBOUND_SUBNETS: 127.0.0.1/32,172.16.0.0/12,192.168.0.0/16,239.255.255.250/32
-      FIREWALL_INPUT_PORTS: 11470,7000
-      #FIREWALL_VPN_INPUT_PORTS: 7000,11470
+      FIREWALL_INPUT_PORTS: 11470,9117,3000,8191
       GLUETUN_FAMILY: ipv4
-      DNS_ADDRESS: 127.0.0.1
     restart: always
     labels:
       - "traefik.enable=true"
-      - "traefik.docker.network=proxy" # <--- ADD THIS LINE
+      - "traefik.docker.network=proxy"
       
-      # --- KNIGHTCRAWLER CONFIG ---
-      # FIX 1: Give Knightcrawler its own domain variable
-      - "traefik.http.routers.knightcrawler.rule=Host(`${KNIGHTCRAWLER_DOMAIN:?Domain not set}`)"
-      - "traefik.http.routers.knightcrawler.entrypoints=websecure"
-      - "traefik.http.routers.knightcrawler.tls=true"
-      - "traefik.http.routers.knightcrawler.tls.certresolver=letsencrypt"
-      - "traefik.http.routers.knightcrawler.service=knightcrawler"
-      - "traefik.http.services.knightcrawler.loadbalancer.server.port=7000"
+      # ⚠️ I DELETED ALL THE OLD STREMIO-JACKETT LABELS HERE ⚠️
 
-      # --- STREMIO CONFIG ---
+      # --- STREMIO CONFIG (Remains Unchanged) ---
       - "traefik.http.routers.stremio.rule=Host(`${STREMIO_DOMAIN:?Domain not set}`)"
       - "traefik.http.routers.stremio.entrypoints=websecure"
       - "traefik.http.routers.stremio.tls=true"
@@ -281,87 +306,62 @@ services:
       - "traefik.http.routers.stremio.service=stremio"
       - "traefik.http.services.stremio.loadbalancer.server.port=11470"
       
-      # --- THE LOCK MIDDLEWARE ---
-      # Add 172.16.0.0/12 (Docker) and 127.0.0.1/32 (Localhost)
       - "traefik.http.middlewares.stremio-lock.ipallowlist.sourcerange=127.0.0.1/32,10.8.0.0/24,192.168.0.0/16,172.16.0.0/12"
-      
-      # UNCOMMENT THIS LINE to ensure Traefik checks the actual connection IP
-      # - "traefik.http.middlewares.stremio-lock.ipallowlist.ipstrategy.remoteAddr=true"
-      # - "traefik.http.middlewares.stremio-lock.ipallowlist.ipstrategy.remoteAddr=true"
 
-      # --- SECURITY: IP WHITELIST ---
-      # FIX 2: Added 172.16.0.0/12 (Docker Network) to prevent "Hard Block"
-      # Allow: Localhost, VPN (10.x), Home WiFi (192.168.x), Docker Internal (172.16.x)
-      #- "traefik.http.middlewares.stremio-whitelist.ipallowlist.sourcerange=127.0.0.1/32,10.0.0.0/8,192.168.0.0/16,172.16.0.0/12"
-
-      # --- TIMEOUT FIXES ---
-      # FIX 3: Replaced CircuitBreaker (which kills connections) with DialTimeout (which waits)
-      # - "traefik.http.middlewares.stremio-timeouts.forwardingtimeout.dialTimeout=180s"
-
-      # --- HEADERS (Your Original Working Headers) ---
-# --- NEW TRAEFIK v3 CORS HEADERS ---
+      # --- HEADERS (Remains Unchanged) ---
       - "traefik.http.middlewares.stremio-headers.headers.accessControlAllowMethods=GET,POST,OPTIONS"
       - "traefik.http.middlewares.stremio-headers.headers.accessControlAllowOriginList=*"
       - "traefik.http.middlewares.stremio-headers.headers.accessControlExposeHeaders=Content-Length,Content-Range"
       - "traefik.http.middlewares.stremio-headers.headers.accessControlAllowHeaders=Content-Type,Range"
-      # This is crucial for video streaming range requests
       - "traefik.http.middlewares.stremio-headers.headers.accessControlMaxAge=100"
       - "traefik.http.middlewares.stremio-headers.headers.addVaryHeader=true"
 
-      # --- THE MIDDLEWARE CHAIN ---
-      # Applies Security -> Headers -> Timeouts
-      - "traefik.http.routers.stremio.middlewares=stremio-lock" # ,stremio-headers
-      # Optional: Secure Knightcrawler too
-      - "traefik.http.routers.knightcrawler.middlewares=stremio-lock"
+      - "traefik.http.routers.stremio.middlewares=stremio-headers"
 
-  mongo:
-    image: mongo:latest
-    container_name: mongo
-    restart: always
-    network_mode: "service:gluetun"
-    # Ensure Mongo doesn't hang on startup
-    command: mongod --bind_ip_all
-    depends_on:
-      gluetun:
-        condition: service_healthy
-
-  redis:
-    image: redis:alpine
-    container_name: redis
-    restart: always
-    network_mode: "service:gluetun"
-    depends_on:
-      gluetun:
-        condition: service_healthy
-
-  knightcrawler:
-    image: gabisonfire/knightcrawler-addon:latest
-    container_name: knightcrawler
-    restart: always
+  # --- THE LIGHTWEIGHT DATABASE ---
+  flaresolverr:
+    image: ghcr.io/flaresolverr/flaresolverr:latest
+    container_name: flaresolverr
     network_mode: "service:gluetun"
     environment:
-      PORT: 7000
-      NODE_ENV: production
-      # Cover all bases for Redis
-      REDIS_HOST: 127.0.0.1
-      REDIS_PORT: 6379
-      REDIS_URI: redis://127.0.0.1:6379
-      REDIS_URL: redis://127.0.0.1:6379
-      # Cover all bases for MongoDB
-      MONGO_HOST: 127.0.0.1
-      MONGO_PORT: 27017
-      MONGO_URI: mongodb://127.0.0.1:27017/knightcrawler?directConnection=true
-      MONGODB_URI: mongodb://127.0.0.1:27017/knightcrawler?directConnection=true
-      # Scraper settings
-      PROXY_TRACKERS: true
-      IP_ROTATION: false
-    depends_on:
-      redis:
-        condition: service_started
-      gluetun:
-        condition: service_healthy
-      mongo:
-        condition: service_started
+      - LOG_LEVEL=info
+      - TZ=Etc/UTC
+    restart: unless-stopped
+  jackett:
+    image: lscr.io/linuxserver/jackett:latest
+    container_name: jackett
+    network_mode: "service:gluetun" # Routes traffic through your VPN
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Etc/UTC
+    volumes:
+      - ./jackett-data:/config
+    restart: unless-stopped
+
+  comet:
+    image: g0ldyy/comet:latest
+    container_name: comet
+    restart: unless-stopped
+    networks:
+      - proxy
+    environment:
+      - FASTAPI_HOST=0.0.0.0
+      - FASTAPI_PORT=3000
+      - DATABASE_PATH=/app/data/comet.db
+      - INDEXER_MANAGER_TYPE=jackett  # or 'prowlarr'
+      - INDEXER_MANAGER_URL=http://gluetun:9117
+      - INDEXER_MANAGER_API_KEY=qptuic5k7l0oi9nll3et1k3jabybb0n3
+      - INDEXER_MANAGER_INDEXERS=["1337x", "torrentgalaxyclone", "yts", "mejortorrent", "divxtotal"]
+    volumes:
+      - ./comet-data:/app/data
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.comet.rule=Host(`${STREMIO_JACKETT_DOMAIN:?Domain not set}`)"
+      - "traefik.http.routers.comet.entrypoints=websecure"
+      - "traefik.http.routers.comet.tls.certresolver=letsencrypt"
+      - "traefik.http.services.comet.loadbalancer.server.port=3000"
+
   adguardhome:
     image: adguard/adguardhome
     container_name: adguardhome
