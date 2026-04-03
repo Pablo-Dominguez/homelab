@@ -218,7 +218,7 @@ services:
       PASSWORD_HASH: "${WG_PASSWORD_HASH:?Wireguard password hash not set}"  # Change this to something simple
       WG_PORT: 51820
       WG_DEFAULT_ADDRESS: "10.8.0.x"
-      WG_DEFAULT_DNS: "192.168.1.100"
+      WG_DEFAULT_DNS: "${LOCAL_DNS_IP}"
     volumes:
       - ./wireguard:/etc/wireguard
     ports:
@@ -241,12 +241,14 @@ services:
       - proxy
     devices:
       - /dev/net/tun:/dev/net/tun
-    ports:
-      # --- UPDATED: REPLACED PORT 7000 WITH 9117 AND 3000 ---
-      - "11470:11470" # Stremio
-      - "9117:9117"   # Jackett Dashboard
-      - "3000:3000"   # Stremio-Jackett Addon
-      - "8191:8191"   # FlareSolverr
+    extra_hosts:
+      - "example.duckdns.org:192.168.1.100"
+    # ports:
+    #   # --- UPDATED: REPLACED PORT 7000 WITH 9117 AND 3000 ---
+    #   - "11470:11470" # Stremio
+    #   - "9117:9117"   # Jackett Dashboard
+    #   - "3000:3000"   # Stremio-Jackett Addon
+    #   - "8191:8191"   # FlareSolverr
     environment:
       # DOT: off
       VPN_SERVICE_PROVIDER: custom
@@ -254,21 +256,21 @@ services:
       # --- 1. GET THESE FROM THE [Peer] SECTION ---
       # Look at the "Endpoint = " line in your .conf
       # If it says "no-osl.windscribe.com:443"
-      WIREGUARD_ENDPOINT_IP: 146.70.170.212 # Do not include the :443 part
+      WIREGUARD_ENDPOINT_IP: ${WINDSCRIBE_ENDPOINT_IP} # Do not include the :443 part
       WIREGUARD_ENDPOINT_PORT: 443 # Usually 443 or 1194
       
       # Look at the "PublicKey = " line
-      WIREGUARD_PUBLIC_KEY: ${WIREGUARD_PUBLIC_KEY}
+      WIREGUARD_PUBLIC_KEY: ${WINDSCRIBE_PUBLIC_KEY}
       
       # Look at the "PresharedKey = " line
-      WIREGUARD_PRESHARED_KEY: ${WIREGUARD_PRESHARED_KEY}
+      WIREGUARD_PRESHARED_KEY: ${WINDSCRIBE_PRESHARED_KEY}
       
       # --- 2. GET THESE FROM THE [Interface] SECTION ---
       # Look at the "PrivateKey = " line
-      WIREGUARD_PRIVATE_KEY: ${WIREGUARD_PRIVATE_KEY}
+      WIREGUARD_PRIVATE_KEY: ${WINDSCRIBE_PRIVATE_KEY}
       
       # Look at the "Address = " line
-      WIREGUARD_ADDRESSES: 100.84.63.126/32 
+      WIREGUARD_ADDRESSES: ${WINDSCRIBE_ADDRESS} # This is usually a /32
       
       # --- 3. KEEP THESE EXACTLY AS THEY WERE ---
       WIREGUARD_MTU: 1240
