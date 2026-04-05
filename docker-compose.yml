@@ -186,24 +186,24 @@ services:
     volumes:
       - ./stremio-data:/root/.stremio-server
 
-    labels:
-      - "traefik.enable=true"
+    # labels:
+    #   - "traefik.enable=true"
       
-      # 1. Router for the Web UI (What you see in the browser)
-      - "traefik.http.routers.stremio-web.rule=Host(`${STREMIO_DOMAIN:?Domain not set}`)"
-      - "traefik.http.routers.stremio-web.entrypoints=websecure" 
-      - "traefik.http.routers.stremio-web.tls.certresolver=letsencrypt" 
-      # ADD THIS LINE: Tell the web router to use the web service
-      - "traefik.http.routers.stremio-web.service=stremio-web"
-      - "traefik.http.services.stremio-web.loadbalancer.server.port=8080"
+    #   # 1. Router for the Web UI (What you see in the browser)
+    #   - "traefik.http.routers.stremio-web.rule=Host(`${STREMIO_DOMAIN:?Domain not set}`)"
+    #   - "traefik.http.routers.stremio-web.entrypoints=websecure" 
+    #   - "traefik.http.routers.stremio-web.tls.certresolver=letsencrypt" 
+    #   # ADD THIS LINE: Tell the web router to use the web service
+    #   - "traefik.http.routers.stremio-web.service=stremio-web"
+    #   - "traefik.http.services.stremio-web.loadbalancer.server.port=8080"
       
-      # 2. Router for the Streaming API (The engine under the hood)
-      - "traefik.http.routers.stremio-api.rule=Host(`${STREAMING_DOMAIN:?Domain not set}`)"
-      - "traefik.http.routers.stremio-api.entrypoints=websecure"
-      - "traefik.http.routers.stremio-api.tls.certresolver=letsencrypt"
-      # ADD THIS LINE: Tell the API router to use the API service
-      - "traefik.http.routers.stremio-api.service=stremio-api"
-      - "traefik.http.services.stremio-api.loadbalancer.server.port=11470"
+    #   # 2. Router for the Streaming API (The engine under the hood)
+    #   - "traefik.http.routers.stremio-api.rule=Host(`${STREAMING_DOMAIN:?Domain not set}`)"
+    #   - "traefik.http.routers.stremio-api.entrypoints=websecure"
+    #   - "traefik.http.routers.stremio-api.tls.certresolver=letsencrypt"
+    #   # ADD THIS LINE: Tell the API router to use the API service
+    #   - "traefik.http.routers.stremio-api.service=stremio-api"
+    #   - "traefik.http.services.stremio-api.loadbalancer.server.port=11470"
     depends_on:
       gluetun:
         condition: service_healthy
@@ -282,20 +282,22 @@ services:
     labels:
       - "traefik.enable=true"
       - "traefik.docker.network=proxy_network"
-      
-      # ⚠️ I DELETED ALL THE OLD STREMIO-JACKETT LABELS HERE ⚠️
 
-      # --- STREMIO CONFIG (Remains Unchanged) ---
-      - "traefik.http.routers.stremio.rule=Host(`${STREMIO_DOMAIN:?Domain not set}`)"
-      - "traefik.http.routers.stremio.entrypoints=websecure"
-      - "traefik.http.routers.stremio.tls=true"
-      - "traefik.http.routers.stremio.tls.certresolver=letsencrypt"
-      - "traefik.http.routers.stremio.service=stremio"
-      - "traefik.http.services.stremio.loadbalancer.server.port=11470"
-      
-      - "traefik.http.middlewares.stremio-lock.ipallowlist.sourcerange=127.0.0.1/32,10.8.0.0/24,192.168.0.0/16,172.16.0.0/12"
+      # --- 1. Router for the Web UI (Port 8080) ---
+      - "traefik.http.routers.stremio-web.rule=Host(`${STREMIO_DOMAIN:?Domain not set}`)"
+      - "traefik.http.routers.stremio-web.entrypoints=websecure"
+      - "traefik.http.routers.stremio-web.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.stremio-web.service=stremio-web"
+      - "traefik.http.services.stremio-web.loadbalancer.server.port=8080"
 
-      # --- HEADERS (Remains Unchanged) ---
+      # --- 2. Router for the Streaming API (Port 11470) ---
+      - "traefik.http.routers.stremio-api.rule=Host(`${STREAMING_DOMAIN:?Domain not set}`)"
+      - "traefik.http.routers.stremio-api.entrypoints=websecure"
+      - "traefik.http.routers.stremio-api.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.stremio-api.service=stremio-api"
+      - "traefik.http.services.stremio-api.loadbalancer.server.port=11470"
+      
+      # Security & CORS Headers for the API so it stops rejecting the Web UI
       - "traefik.http.middlewares.stremio-headers.headers.accessControlAllowMethods=GET,POST,OPTIONS"
       - "traefik.http.middlewares.stremio-headers.headers.accessControlAllowOriginList=*"
       - "traefik.http.middlewares.stremio-headers.headers.accessControlExposeHeaders=Content-Length,Content-Range"
@@ -303,7 +305,8 @@ services:
       - "traefik.http.middlewares.stremio-headers.headers.accessControlMaxAge=100"
       - "traefik.http.middlewares.stremio-headers.headers.addVaryHeader=true"
 
-      - "traefik.http.routers.stremio.middlewares=stremio-headers"
+      # Apply headers to the API router
+      - "traefik.http.routers.stremio-api.middlewares=stremio-headers"
 
   # --- THE LIGHTWEIGHT DATABASE ---
   flaresolverr:
