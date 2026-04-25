@@ -241,6 +241,8 @@ services:
       - proxy
     devices:
       - /dev/net/tun:/dev/net/tun
+    volumes:
+      - ./windscribe.ovpn:/gluetun/custom.conf:ro
     extra_hosts:
       - "example.duckdns.org:192.168.1.100"
     # ports:
@@ -252,29 +254,14 @@ services:
     environment:
       # DOT: off
       VPN_SERVICE_PROVIDER: custom
-      VPN_TYPE: wireguard
-      # --- 1. GET THESE FROM THE [Peer] SECTION ---
-      # Look at the "Endpoint = " line in your .conf
-      # If it says "no-osl.windscribe.com:443"
-      WIREGUARD_ENDPOINT_IP: ${WINDSCRIBE_ENDPOINT_IP} # Do not include the :443 part
-      WIREGUARD_ENDPOINT_PORT: 443 # Usually 443 or 1194
-      
-      # Look at the "PublicKey = " line
-      WIREGUARD_PUBLIC_KEY: ${WINDSCRIBE_PUBLIC_KEY}
-      
-      # Look at the "PresharedKey = " line
-      WIREGUARD_PRESHARED_KEY: ${WINDSCRIBE_PRESHARED_KEY}
-      
-      # --- 2. GET THESE FROM THE [Interface] SECTION ---
-      # Look at the "PrivateKey = " line
-      WIREGUARD_PRIVATE_KEY: ${WINDSCRIBE_PRIVATE_KEY}
-      
-      # Look at the "Address = " line
-      WIREGUARD_ADDRESSES: ${WINDSCRIBE_ADDRESS} # This is usually a /32
-      
-      # --- 3. KEEP THESE EXACTLY AS THEY WERE ---
-      WIREGUARD_MTU: 1240
-      WIREGUARD_PERSISTENT_KEEPALIVE_INTERVAL: 25s
+      VPN_TYPE: openvpn
+      # --- ADD THIS LINE ---
+      OPENVPN_CUSTOM_CONFIG: "/gluetun/custom.conf"
+
+      # --- NEW OPENVPN VARIABLES ---
+      OPENVPN_USER: ${WINDSCRIBE_OPENVPN_USER}
+      OPENVPN_PASSWORD: ${WINDSCRIBE_OPENVPN_PASSWORD}
+
       FIREWALL_OUTBOUND_SUBNETS: 127.0.0.1/32,172.16.0.0/12,192.168.0.0/16,239.255.255.250/32
       FIREWALL_INPUT_PORTS: 11470,9117,3000,8191
       GLUETUN_FAMILY: ipv4
