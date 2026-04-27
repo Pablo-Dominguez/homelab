@@ -15,3 +15,9 @@ wireguard/* filter=git-crypt diff=git-crypt
 
 # Encrypt Homepage config (if it has sensitive IPs/links; remove if not needed)
 homepage/config/* filter=git-crypt diff=git-crypt
+
+# Encrypt .ovpn files
+*.ovpn filter=git-crypt diff=git-crypt
+
+# Encrypt .env files
+.env filter=git-crypt diff=git-crypt

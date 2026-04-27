@@ -1,7 +1,7 @@
-.env
+# .env
 crowdsec/
-traefik/
+traefik/logs/
 crypt/
-*.ovpn
+# *.ovpn
 *-data/
 portainer/
