@@ -373,6 +373,21 @@ services:
     environment:
     # Replace 192.168.1.100 with the actual local IP of your server
       - HOMEPAGE_ALLOWED_HOSTS=192.168.1.100:3005
+
+  portainer:
+    image: portainer/portainer-ce:latest
+    container_name: portainer
+    restart: unless-stopped
+    ports:
+      - "9000:9000"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./portainer/data:/data
+    networks:
+      - proxy
+      - docker-socket
+    # We intentionally leave out Traefik labels so it stays strictly on the local network!
+
 networks:
   proxy:
     name: proxy_network

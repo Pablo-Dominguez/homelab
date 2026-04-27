@@ -1,5 +1,12 @@
-.env
+# .env
+adguard/work/
+homepage/config/logs/
+logs/
 crowdsec/
-traefik/
+!crowdsec/config/local_api_credentials.yaml
+!crowdsec/config/online_api_credentials.yaml
+traefik/logs/
 crypt/
-*.ovpn
+# *.ovpn
+*-data/
+portainer/

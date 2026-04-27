@@ -1,103 +1,910 @@
 # Ultimate Homelab & Media Stack
 
-This repository contains an enterprise-grade, self-hosted media and services stack. It utilizes Docker, Traefik (with Let's Encrypt HTTPS), CrowdSec for security, and Gluetun to route P2P media traffic securely through a VPN tunnel.
+> An enterprise-grade, self-hosted media and services stack featuring containerized microservices, secure reverse proxy routing, real-time threat detection, and encrypted VPN tunneling for torrenting.
 
-## 1. Network & Router Setup
-
-Before the software can work, your router must know exactly where to send incoming "knocks" from the internet.
-
-* **Static IP (DHCP Reservation):**
-    * Navigate to your router settings (e.g., `LAN -> Enlace DHCP` or DHCP Binding).
-    * Assign the IP **192.168.1.100** (or your preferred local IP) to your server's MAC address. This ensures your server never "moves" on reboot.
-* **Port Forwarding:**
-    Set up **two** rules to allow traffic through your router's firewall:
-    1. **HTTP (Port 80):** Required for Let's Encrypt to verify you own the domain. (WAN `80` -> LAN `80` on `192.168.1.100`, TCP).
-    2. **HTTPS (Port 443):** For all secure, encrypted traffic. (WAN `443` -> LAN `443` on `192.168.1.100`, TCP).
-* **ISP Configuration (CGNAT):**
-    Most home connections in Spain (Digi, Orange, etc.) use **CGNAT**, making your home invisible to the internet. Contact your ISP and request to be removed from CGNAT. Verify this by ensuring the "WAN IP" in your router matches the result of `curl ifconfig.me`.
-
-## 2. Dynamic DNS (DuckDNS / No-IP)
-
-Since standard residential IPs change periodically, DDNS acts as a permanent pointer.
-
-1. Create a free account at [DuckDNS](https://www.duckdns.org/).
-2. Create a hostname (e.g., `example.duckdns.org`).
-3. Add your credentials to your `.env` file so the DDNS container can auto-update your IP.
-
-## 3. VPN Configuration (Gluetun)
-
-Gluetun acts as a secure tunnel for containers (like Stremio) that need their traffic hidden. You need a valid WireGuard configuration file from your VPN provider (e.g., Windscribe) or Cloudflare WARP.
-
-**To generate WARP keys via Docker:**
-```bash
-docker run -it --rm \
-  -v $(pwd)/warp:/warp \
-  neilpang/wgcf-docker \
-  sh -c "wgcf register --accept-tos && wgcf generate"
-```
-Place the resulting configurations in your root directory, but **do not commit them to Git**. Update your `docker-compose.yml` to point Gluetun to these files.
-
-## 4. Initialization & Security
-
-Traefik is strictly configured. If the Let's Encrypt certificate file is "too readable" by the system, Traefik will refuse to boot.
-
-```bash
-# Create the log and acme files
-mkdir -p ./traefik/logs ./crowdsec/data ./crowdsec/config
-sudo touch ./traefik/acme.json
-
-# Lock down permissions (Critical for Traefik)
-sudo chmod 600 ./traefik/acme.json
-
-# Launch the stack
-sudo docker compose up -d
-
-# Generate your CrowdSec API Key (Wait 30s for startup first)
-sudo docker exec crowdsec cscli bouncers add traefik-bouncer
-
-# Generate a basic auth password hash for Traefik dashboards
-echo $(htpasswd -nb NEW_USER NEW_PASSWORD) | sed -e s/\\$/\\$\\$/g
-```
-*Take the output from the `cscli` command and paste it into your `.env` as `CROWDSEC_API_KEY`. Take the output from the `htpasswd` command and add it to Traefik's basic auth middleware labels in your `docker-compose.yml`.*
-
-## 5. Application Specifics
-
-### Stremio Server
-- The server uses `image: tsaridas/stremio-docker:latest`.
-- To ensure external devices (phones, TVs) can connect over the custom domain, ensure `stremio-data/` folder exists.
-- **Mobile Troubleshooting:** If the native Android/iOS Stremio app throws codec errors ("Unsupported stream source"), switch the mobile app's Default Video Player to `libVLC` or use the external VLC app. Alternatively, load the web UI (`https://example.duckdns.org`) in Chrome/Safari and "Add to Home Screen" for a flawless web-app experience.
-
-### Internal Databases (Redis & Mongo)
-To prevent exposing databases to the wider Docker network or the internet, Redis and MongoDB are placed on an isolated internal Docker network. Only the specific apps that require them (e.g., Knightcrawler) are attached to this isolated network.
+**Table of Contents:**
+- [Architecture Overview](#architecture-overview)
+- [Prerequisites](#prerequisites)
+- [Step 1: Pre-Deployment Network Setup](#step-1-pre-deployment-network-setup)
+- [Step 2: ISP & WAN Configuration](#step-2-isp--wan-configuration)
+- [Step 3: Dynamic DNS (DuckDNS)](#step-3-dynamic-dns-duckdns)
+- [Step 4: VPN Configuration (Gluetun)](#step-4-vpn-configuration-gluetun)
+- [Step 5: SSL/Let's Encrypt Preparation](#step-5-ssllets-encrypt-preparation)
+- [Step 6: Environment Variables Setup](#step-6-environment-variables-setup)
+- [Step 7: Initial Deployment](#step-7-initial-deployment)
+- [Step 8: Post-Deployment Configuration](#step-8-post-deployment-configuration)
+- [Step 9: Service-Specific Setup](#step-9-service-specific-setup)
+- [Step 10: Accessing Services](#step-10-accessing-services)
+- [Troubleshooting](#troubleshooting)
+- [Migrating to a New Server](#migrating-to-a-new-server)
 
 ---
 
-## Moving the Stack to a New Server
+## Architecture Overview
 
-To migrate this exact setup to a new Ubuntu/Debian machine, follow this checklist:
+This stack comprises 14+ containerized services organized into functional layers:
 
-1. **Clone the Repo:** `git clone <your-repo-url>`
-2. **Transfer Secrets:** Manually copy your `.env`, VPN `.conf` files, and `traefik/acme.json` (to preserve your Let's Encrypt limits) from the old server to the new one. 
-3. **Open the Local Firewall:**
+| **Layer** | **Services** | **Purpose** |
+|-----------|-------------|-----------|
+| **Ingress & Security** | Traefik, Socket Proxy, CrowdSec | Reverse proxy, container isolation, threat detection |
+| **Streaming** | Stremio, Gluetun, FlareSolverr, Jackett, Comet | Media delivery with VPN anonymity |
+| **VPN & Networking** | WireGuard, Gluetun | Encrypted tunneling, remote access |
+| **DNS & Ad-Blocking** | AdGuard Home | DNS filtering, ad removal, DHCP (optional) |
+| **Dashboard & Management** | Homepage, Portainer | UI for services & container orchestration |
+| **Dynamic DNS** | DuckDNS | Persistent external hostname binding |
+
+**Network Topology:**
+```
+Internet (WAN)
+    ↓
+    [Router - Port Forwarding: 80, 443, 51820]
+    ↓
+    [Host Machine - <LOCAL_SERVER_IP>]
+    ├─ [proxy] network (Traefik, services)
+    ├─ [docker-socket] network (Socket Proxy - internal only)
+    └─ [gluetun-vpn] network (Stremio, Jackett, FlareSolverr)
+```
+
+---
+
+## Prerequisites
+
+### Hardware Requirements
+- **CPU:** 4+ cores (Intel/AMD) or ARM64 (Raspberry Pi 4+)
+- **RAM:** 8GB minimum (12GB+ recommended)
+- **Storage:** 50GB+ SSD (faster container I/O)
+- **Network:** Gigabit Ethernet (or 5GHz WiFi at minimum)
+
+### Software Requirements
+- **OS:** Ubuntu 20.04+, Debian 11+, or similar Linux distribution
+- **Docker:** 20.10+
+- **Docker Compose:** 2.0+ (using `compose` as a subcommand, not `docker-compose`)
+- **Utilities:** `curl`, `htpasswd` (Apache Utilities), `sudo`
+
+### Accounts & Subscriptions
+- [DuckDNS](https://www.duckdns.org/) account (free)
+- VPN provider with OpenVPN/WireGuard (Windscribe, Mullvad, Proton, etc.) - $2-5/month or free trials
+- (Optional) Cloudflare WARP for fallback VPN
+
+---
+
+## Step 1: Pre-Deployment Network Setup
+
+### 1.1 Assign Static Local IP (DHCP Reservation)
+
+Your server must have a fixed IP so port forwarding rules don't break on reboot.
+
+1. Log into your router admin panel (usually `<ROUTER_IP>` or similar):
+   - Check your router model for default gateway address
+   - Examples: Fritzbox, Digi, Orange routers all differ in interface
+
+2. Find your server's MAC address:
+   ```bash
+   ip link show | grep -E "link/ether"
+   ```
+
+3. Bind the MAC address to **<LOCAL_SERVER_IP>** (or your preferred IP):
+   - Some routers call it "DHCP Reservation" or "Static DHCP"
+   - Save/Apply the settings
+
+4. Verify on your server:
+   ```bash
+   hostname -I
+   # Should show: <LOCAL_SERVER_IP> <OTHER_IPS> (one or both)
+   ```
+
+### 1.2 Check for ISP CGNAT (Critical!)
+
+Most residential ISP connections in Spain (Digi, Orange) use **Carrier-Grade NAT (CGNAT)**, which makes your home invisible to the internet. Before proceeding, verify your WAN type.
+
+1. Check your current public IP:
+   ```bash
+   curl ifconfig.me
+   # Output: e.g., <YOUR_PUBLIC_IP>
+   ```
+
+2. Log into your router and check the **WAN IP** (usually under `Status` or `Internet` tab):
+   - If WAN IP **matches** the `ifconfig.me` output → **Not behind CGNAT** ✅
+   - If WAN IP **differs** (e.g., 100.64.0.0/10 range) → **Behind CGNAT** ⚠️
+
+3. **If behind CGNAT:**
+   - Contact your ISP support and request removal from CGNAT
+   - This is a free service; ISP usually applies it within 24-48 hours
+   - Verify again after the ISP makes changes
+
+---
+
+## Step 2: ISP & WAN Configuration
+
+### 2.1 Port Forwarding (Router Setup)
+
+Once you have a public IP, configure your router to forward traffic to your server:
+
+**Ports to Forward:**
+
+| **Port** | **Protocol** | **Destination IP** | **Destination Port** | **Purpose** |
+|----------|-------------|-------------------|-------------------|-----------|
+| 80       | TCP         | <LOCAL_SERVER_IP> | 80                | HTTP (Let's Encrypt verification) |
+| 443      | TCP         | <LOCAL_SERVER_IP> | 443               | HTTPS (all secure traffic) |
+| 51820    | UDP         | <LOCAL_SERVER_IP> | 51820             | WireGuard VPN tunnel |
+
+**Steps (Generic Router):**
+1. Navigate to **Port Forwarding** or **Virtual Server** section
+2. For each port above, create a rule with the destination IP (`<LOCAL_SERVER_IP>`) and port
+3. Save and apply changes
+4. **Test:** From your phone (on mobile data, not WiFi):
+   ```bash
+   curl http://<YOUR_PUBLIC_IP>:80
+   ```
+   You should see a redirect or timeout (not "Connection refused").
+
+### 2.2 Firewall Rules (Host Machine)
+
+Open the local firewall to allow Docker services:
+
 ```bash
-sudo ufw allow 80/tcp    # Web Traffic
-sudo ufw allow 443/tcp   # Secure HTTPS
+# Enable UFW if not already running
+sudo ufw enable
+
+# Allow essential ports
+sudo ufw allow 80/tcp    # HTTP
+sudo ufw allow 443/tcp   # HTTPS
 sudo ufw allow 51820/udp # WireGuard
-sudo ufw allow 11470/tcp # Stremio Direct (Optional)
+
+# View rules
+sudo ufw status
+
+# Reload
 sudo ufw reload
 ```
-4. **Fix Port 53 Conflict:** `systemd-resolved` usually hogs port 53, which will block AdGuard/Pi-Hole containers from starting. Free it up:
-    * `sudo nano /etc/systemd/resolved.conf`
-    * Add/Modify:
-      ```toml
-      [Resolve]
-      DNS=1.1.1.1 8.8.8.8
-      DNSStubListener=no
-      ```
-    * Reload the soft link: `sudo ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf`
-    * Restart the service: `sudo systemctl restart systemd-resolved`
-5. **Update Router:** Change your router's Port Forwarding rules to point to the *new* server's local IP address.
-6. **Launch:** `sudo docker compose up -d`
+
+---
+
+## Step 3: Dynamic DNS (DuckDNS)
+
+Since residential IPs change periodically, **DDNS** keeps your external hostname updated automatically.
+
+### 3.1 Create DuckDNS Account
+
+1. Visit [https://www.duckdns.org/](https://www.duckdns.org/)
+2. Sign up (login with Google, GitHub, etc.)
+3. Create a new hostname (e.g., `<YOUR_SUBDOMAIN>`)
+   - Full domain: `<YOUR_DDNS_DOMAIN>`
+4. Copy your **Token** (a long random string)
+
+### 3.2 Add to `.env`
+
+Create a `.env` file in the repo root with your configuration values:
+
+```bash
+# .env (template)
+DOMAIN=<YOUR_DDNS_DOMAIN>
+STREAMING_DOMAIN=<STREAMING_DOMAIN>
+STREMIO_DOMAIN=<STREMIO_DOMAIN>
+STREMIO_JACKETT_DOMAIN=<COMET_DOMAIN>
+
+DUCKDNS_SUBDOMAINS=<YOUR_SUBDOMAIN>
+DUCKDNS_TOKEN=<YOUR_DUCKDNS_TOKEN>
+
+# Email for Let's Encrypt certificate notifications
+EMAIL=<YOUR_EMAIL>
+
+# ISP/Network setup
+LOCAL_DNS_IP=<LOCAL_SERVER_IP>
+```
+
+### 3.3 Verify DDNS
+
+Test from your server:
+```bash
+curl https://www.duckdns.org/update?domains=<YOUR_SUBDOMAIN>&token=<YOUR_DUCKDNS_TOKEN>&ip=
+# Expected output: OK
+```
+
+The DuckDNS container will do this automatically every 5 minutes.
+
+---
+
+## Step 4: VPN Configuration (Gluetun)
+
+Gluetun creates a **secure VPN tunnel** for services like Stremio, Jackett, and FlareSolverr, ensuring all torrent/streaming traffic is encrypted and anonymous.
+
+### 4.1 Obtain VPN Credentials
+
+**Option A: Windscribe (Recommended)**
+1. Visit [https://windscribe.com/](https://windscribe.com/) and create an account
+2. Download your OpenVPN configuration file (`.ovpn`)
+3. Download your OpenVPN credentials (username/password)
+
+**Option B: Proton VPN Free**
+1. Create account at [https://protonvpn.com/](https://protonvpn.com/)
+2. Download OpenVPN config for a VPN server
+
+**Option C: Mullvad (No-Auth)**
+1. Download OpenVPN config from [https://mullvad.net/](https://mullvad.net/)
+2. No credentials needed
+
+### 4.2 Place VPN Config in Repo
+
+```bash
+# Copy your .ovpn file to the repo root
+cp ~/Downloads/<YOUR_VPN_PROVIDER>.ovpn /path/to/homelab/<YOUR_VPN_PROVIDER>.ovpn
+
+# Store credentials (Gluetun reads these from environment)
+# Already handled in docker-compose.yml via OPENVPN_USER and OPENVPN_PASSWORD
+```
+
+### 4.3 Update `.env` with VPN Credentials
+
+```bash
+# .env (add these, adjust provider name as needed)
+OPENVPN_USER=<YOUR_VPN_USERNAME>
+OPENVPN_PASSWORD=<YOUR_VPN_PASSWORD>
+```
+
+---
+
+## Step 5: SSL/Let's Encrypt Preparation
+
+Traefik will automatically obtain SSL certificates from Let's Encrypt via HTTP challenge.
+
+### 5.1 Create Traefik Config Directories & Permissions
+
+```bash
+# Create necessary directories
+mkdir -p ./traefik/logs
+mkdir -p ./crowdsec/data
+mkdir -p ./crowdsec/config
+
+# Create empty acme.json (Traefik's certificate store)
+sudo touch ./traefik/acme.json
+
+# Lock down permissions (CRITICAL - Traefik won't start without this)
+sudo chmod 600 ./traefik/acme.json
+
+# Allow your user to modify logs
+sudo chown -R $USER:$USER ./traefik ./crowdsec
+```
+
+### 5.2 Verify Let's Encrypt Account Limits
+
+Let's Encrypt has rate limits (50 certificates per registered domain per week). To avoid hitting them:
+
+1. Check your domain's current certificate count:
+   ```bash
+   curl https://crt.sh/?q=%.<YOUR_DDNS_DOMAIN>\&output=json | jq length
+   ```
+
+2. If migrating from another server, **preserve the old `traefik/acme.json`** file to keep existing certificates and avoid rate-limiting.
+
+---
+
+## Step 6: Environment Variables Setup
+
+Create a `.env` file in the repo root with all required variables:
+
+```bash
+cat > .env << 'EOF'
+# ==================== NETWORK ====================
+DOMAIN=<YOUR_DDNS_DOMAIN>
+STREAMING_DOMAIN=<STREAMING_DOMAIN>
+STREMIO_DOMAIN=<STREMIO_DOMAIN>
+STREMIO_JACKETT_DOMAIN=<COMET_DOMAIN>
+LOCAL_DNS_IP=<LOCAL_SERVER_IP>
+
+# ==================== DUCKDNS ====================
+DUCKDNS_SUBDOMAINS=<YOUR_SUBDOMAIN>
+DUCKDNS_TOKEN=<YOUR_DUCKDNS_TOKEN>
+
+# ==================== VPN ====================
+OPENVPN_USER=<YOUR_VPN_USERNAME>
+OPENVPN_PASSWORD=<YOUR_VPN_PASSWORD>
+
+# ==================== LETSENCRYPT ====================
+EMAIL=<YOUR_EMAIL>
+
+# ==================== TRAEFIK SECURITY ====================
+# Generate with: echo $(htpasswd -nb admin YourPassword123) | sed -e s/\\$/\\$\\$/g
+TRAEFIK_BASIC_AUTH_USERS=<BASIC_AUTH_HASH>
+
+# ==================== CROWDSEC ====================
+# Generate after first startup with: docker exec crowdsec cscli bouncers add traefik-bouncer
+CROWDSEC_API_KEY=<CROWDSEC_API_KEY>
+
+# ==================== WIREGUARD ====================
+# Generate hash: echo -n "YourPassword" | wg-keygen-html --base64
+WG_PASSWORD_HASH=<WIREGUARD_PASSWORD_HASH>
+
+# ==================== MEDIA SERVICES ====================
+INDEXER_MANAGER_API_KEY=<JACKETT_API_KEY>
+EOF
+```
+
+**⚠️ Important:** Add `.env` to `.gitignore` to prevent secrets from being committed.
+
+---
+
+## Step 7: Initial Deployment
+
+### 7.1 Pre-Flight Checks
+
+```bash
+# Ensure Docker daemon is running
+sudo systemctl status docker
+
+# Verify Docker Compose version (v2.0+)
+docker compose version
+
+# Check available disk space
+df -h .
+
+# Ensure ports are free
+sudo lsof -i :80,443,51820
+# Should return empty (or only show expected services)
+```
+
+### 7.2 Clone Repository & Install
+
+```bash
+git clone <your-repo-url> ~/homelab
+cd ~/homelab
+
+# Verify structure
+ls -la
+# Should show: docker-compose.yml, Dockerfile, .env, windscribe.ovpn, README.md, etc.
+```
+
+### 7.3 Pull Docker Images
+
+```bash
+docker compose pull
+# Downloads all images (may take 5-15 minutes on first run)
+```
+
+### 7.4 Launch the Stack
+
+```bash
+# Start all services in the background
+sudo docker compose up -d
+
+# Watch logs (Ctrl+C to exit)
+sudo docker compose logs -f
+
+# Check all services are running
+sudo docker compose ps
+# All containers should show "Up" status
+```
+
+**Expected startup time:** 30-60 seconds for most services, up to 2-3 minutes for Stremio.
+
+---
+
+## Step 8: Post-Deployment Configuration
+
+### 8.1 Generate CrowdSec Bouncer API Key
+
+CrowdSec acts as an IDS (Intrusion Detection System). Traefik uses its API to block malicious traffic.
+
+```bash
+# Wait 30 seconds for CrowdSec to fully initialize
+sleep 30
+
+# Generate a bouncer token
+sudo docker exec crowdsec cscli bouncers add traefik-bouncer
+
+# Output example:
+# ⚠️  API key for bouncer 'traefik-bouncer': 1234567890abcdef1234567890abcdef
+```
+
+**Add to `.env`:**
+```bash
+CROWDSEC_API_KEY=1234567890abcdef1234567890abcdef
+```
+
+**Restart Traefik to pick up the key:**
+```bash
+sudo docker compose restart traefik
+```
+
+### 8.2 Generate Traefik Basic Auth Credentials
+
+Traefik's dashboard and API require HTTP Basic Auth. Generate a password hash:
+
+```bash
+# Install htpasswd if missing
+sudo apt install apache2-utils
+
+# Generate hash (replace "admin" and "YourPassword123" with your credentials)
+echo $(htpasswd -nb admin YourPassword123) | sed -e s/\\$/\\$\\$/g
+
+# Example output:
+# admin:$$2y$$10$$1234567890abcdefghijklmnopqrstuv
+```
+
+**Add to `.env`:**
+```bash
+TRAEFIK_BASIC_AUTH_USERS=admin:$$2y$$10$$1234567890abcdefghijklmnopqrstuv
+```
+
+**Update `docker-compose.yml`:**
+Replace the placeholder in the Traefik labels:
+```yaml
+- "traefik.http.middlewares.auth.basicauth.users=${TRAEFIK_BASIC_AUTH_USERS?Traefik basic auth users not set}"
+```
+
+**Restart Traefik:**
+```bash
+sudo docker compose restart traefik
+```
+
+### 8.3 Verify Let's Encrypt Certificates
+
+Once Traefik is running, it should automatically obtain certificates for your domain(s).
+
+```bash
+# Check certificate file (should no longer be empty)
+ls -lh ./traefik/acme.json
+
+# View certificate details
+sudo docker exec traefik cat /acme.json | jq .
+
+# Monitor certificate generation in logs
+sudo docker compose logs traefik | grep -i "certificate"
+```
+
+**Expected output:**
+```
+traefik  | time="..." level=info msg="Certificates obtained for domain..."
+```
+
+If this doesn't appear within 2 minutes, check:
+- Router port forwarding (ports 80/443 are correctly forwarded)
+- DuckDNS hostname is resolving: `nslookup <YOUR_DDNS_DOMAIN>`
+- Your domain is accessible from the internet: `curl http://<YOUR_PUBLIC_IP>`
+
+---
+
+## Step 9: Service-Specific Setup
+
+### 9.1 Traefik Dashboard
+
+**Access URL:** `https://<YOUR_DDNS_DOMAIN>/dashboard/`
+
+Credentials from Step 8.2
+
+**Useful features:**
+- View all routes and services
+- Monitor certificate expiration
+- Check middleware chain
+
+### 9.2 AdGuard Home (DNS & Ad Blocking)
+
+**Initial Setup (Local port - One-time only):**
+1. Visit `http://<LOCAL_SERVER_IP>:<ADGUARD_SETUP_PORT>` (check docker-compose.yml for exact port)
+2. Follow setup wizard:
+   - Admin user: Create credentials
+   - DNS address: Bind to `0.0.0.0` on port `53`
+3. Save and complete
+
+**After Setup:**
+1. Access admin dashboard: `http://<LOCAL_SERVER_IP>:<ADGUARD_DASHBOARD_PORT>` (check docker-compose.yml)
+2. Settings → Upstream DNS: Set to your preferred DNS providers (e.g., `1.1.1.1`, `8.8.8.8`)
+3. Filters → Ad Blocking: Enable pre-loaded filter lists
+
+**Configure Device DNS:**
+- On each device (phone, laptop, TV, etc.), manually set DNS to `<LOCAL_SERVER_IP>`
+- Set a fallback DNS provider (e.g., `8.8.8.8` or `1.1.1.1`)
+- All DNS queries from that device will be filtered through AdGuard
+
+### 9.3 Stremio Server (Media Streaming)
+
+**Configuration:**
+```bash
+# Stremio server stores settings here
+cat stremio-data/server-settings.json
+```
+
+**External Access:**
+- Web UI: `https://<STREMIO_DOMAIN>/`
+- Mobile/Desktop App: Add `https://<STREAMING_DOMAIN>:443` as external server
+
+**Mobile Troubleshooting:**
+- If codec errors: Switch player to `libVLC` in app settings
+- Or use web app: `https://<STREMIO_DOMAIN>/` → "Add to Home Screen"
+
+### 9.4 WireGuard (Remote VPN Access)
+
+**Access Admin UI (Local only):**
+`http://<LOCAL_SERVER_IP>:<WIREGUARD_UI_PORT>` (check docker-compose.yml)
+
+**Generate Client Config:**
+1. Click "New Client"
+2. Scan QR code with phone VPN app (WireGuard, ProtonVPN, etc.)
+3. Activate and test connectivity
+
+**Connect Remotely:**
+- From anywhere: Phone/Laptop connects via WireGuard
+- Gets IP in range `10.8.0.x`
+- Access all homelab services as if local
+
+### 9.5 Jackett (Torrent Indexer)
+
+**Access UI:** `http://gluetun:9117` (internally via Gluetun tunnel)
+
+Or, if local:
+```bash
+# Forward Jackett port locally
+ssh -L 9117:localhost:9117 user@<LOCAL_SERVER_IP>
+# Then visit http://localhost:9117
+```
+
+**Configuration:**
+1. Add indexer trackers (1337x, YTS, etc.)
+2. API key: Shown on dashboard, add to Comet env
+
+### 9.6 Comet (Media Addon)
+
+**Access UI:** `https://<COMET_DOMAIN>/`
+
+**Install in Stremio:**
+1. Stremio Web UI → Addons
+2. Search for "Comet" or enter URL: `https://<COMET_DOMAIN>/manifest.json`
+3. Install and enable
+
+### 9.7 Homepage (Local Dashboard)
+
+**Access:** `http://<LOCAL_SERVER_IP>:<HOMEPAGE_PORT>` (check docker-compose.yml)
+
+**Customize:**
+```bash
+# Edit bookmarks and services
+nano ./homepage/config/bookmarks.yaml
+nano ./homepage/config/services.yaml
+
+# Restart
+docker compose restart homepage
+```
+
+**Example services.yaml:**
+```yaml
+- AdGuard Home:
+    icon: adguard.png
+    href: http://<LOCAL_SERVER_IP>:<ADGUARD_DASHBOARD_PORT>
+
+- Traefik Dashboard:
+    icon: traefik.png
+    href: https://<YOUR_DDNS_DOMAIN>/dashboard/
+
+- Portainer:
+    icon: docker.png
+    href: http://<LOCAL_SERVER_IP>:<PORTAINER_PORT>
+```
+
+### 9.8 Portainer (Container Management)
+
+**Access:** `http://<LOCAL_SERVER_IP>:<PORTAINER_PORT>` (check docker-compose.yml)
+
+**First Login:**
+1. Create admin user
+2. Choose "local" or "remote" Docker environment
+3. Browse containers, logs, and configs
+
+---
+
+## Step 10: Accessing Services
+
+### From Home Network (Local)
+```bash
+# AdGuard DNS Dashboard
+http://<LOCAL_SERVER_IP>:<ADGUARD_DASHBOARD_PORT>
+
+# Traefik Dashboard (requires basic auth)
+https://<LOCAL_SERVER_IP>/dashboard/
+
+# Stremio Web UI
+https://<LOCAL_SERVER_IP>/
+
+# Homepage Dashboard
+http://<LOCAL_SERVER_IP>:<HOMEPAGE_PORT>
+```
+
+### From Internet (Remote)
+```bash
+# All services via DuckDNS domain with HTTPS
+https://<YOUR_DDNS_DOMAIN>/dashboard/       # Traefik
+https://<STREMIO_DOMAIN>/                 # Stremio
+https://<COMET_DOMAIN>/                   # Comet
+
+# Mobile Stremio App
+Add external server: https://<STREAMING_DOMAIN>:443
+```
+
+### Via WireGuard VPN
+```bash
+# Connect WireGuard tunnel from any device
+# Then access internal IPs as if local:
+http://<LOCAL_SERVER_IP>:<ADGUARD_DASHBOARD_PORT>   # AdGuard
+http://<LOCAL_SERVER_IP>:<PORTAINER_PORT>           # Portainer
+http://gluetun:9117                                 # Jackett (if in gluetun network)
+```
+
+---
+
+## Troubleshooting
+
+### Traefik Won't Start
+```bash
+# Check logs
+sudo docker compose logs traefik | tail -50
+
+# Common issues:
+# 1. acme.json permissions wrong
+sudo chmod 600 ./traefik/acme.json
+sudo chown $USER:$USER ./traefik/acme.json
+
+# 2. Port 80/443 in use
+sudo lsof -i :80,443
+
+# 3. Let's Encrypt rate limit
+# Wait 1 week or request new domain
+```
+
+### Port Forwarding Not Working
+```bash
+# Verify ports are accessible from internet
+curl http://YOUR_PUBLIC_IP:80
+curl http://YOUR_PUBLIC_IP:443
+
+# Check if port forwarding is set in router
+# Test from external network (phone on mobile data)
+
+# Check firewall on host
+sudo ufw status
+
+# Verify DHCP reservation
+ip route show
+```
+
+### Let's Encrypt Certificate Not Generating
+```bash
+# Check Traefik logs
+sudo docker compose logs traefik | grep -i "challenge\|acme\|certificate"
+
+# Verify DuckDNS is resolving
+nslookup <YOUR_DDNS_DOMAIN>
+# Should return your public IP
+
+# Check acme.json file
+sudo cat ./traefik/acme.json | jq .
+```
+
+### AdGuard DNS Not Blocking Ads
+```bash
+# Verify container is running
+sudo docker compose ps | grep adguardhome
+
+# Check device DNS settings
+# Each device should be manually configured to use <LOCAL_SERVER_IP> for DNS
+
+# On client device, verify DNS:
+# Windows: ipconfig /all | find "DNS"
+# Linux: cat /etc/resolv.conf
+# Mac: networksetup -getdnsservers en0
+
+# If not using AdGuard's DNS, devices won't see ads blocked
+```
+
+### Stremio Mobile App Connection Issues
+```bash
+# Verify external domain is working
+curl -k https://<STREAMING_DOMAIN>
+
+# Check Stremio logs
+sudo docker compose logs stremio | tail -30
+
+# Mobile app expects HTTPS on port 443
+# Ensure port forwarding is correct
+```
+
+### GlueTun Not Connecting to VPN
+```bash
+# Check logs
+sudo docker compose logs gluetun | tail -50
+
+# Common issues:
+# 1. Wrong VPN credentials
+# Verify OPENVPN_USER and OPENVPN_PASSWORD in .env
+
+# 2. VPN provider changed format
+# Re-download .ovpn file from provider
+
+# 3. OpenVPN server down
+# Try different OpenVPN server/location
+
+# Test if VPN is working
+docker exec gluetun curl ifconfig.me
+# Should return VPN provider's IP, not your home IP
+```
+
+### Container Port Conflicts
+```bash
+# Find what's using a port
+sudo lsof -i :51820
+sudo fuser -n tcp 51820
+
+# Kill conflicting process (optional)
+sudo kill -9 <PID>
+
+# Or change port in docker-compose.yml
+```
+
+### High Memory Usage
+```bash
+# Check memory per container
+sudo docker stats
+
+# Limit memory in docker-compose.yml
+services:
+  stremio:
+    deploy:
+      resources:
+        limits:
+          memory: 4G  # Stremio can be memory-hungry
+```
+
+### Permission Denied Errors
+```bash
+# Most issues stem from non-sudo access
+# Either run with sudo, or:
+
+# Add current user to docker group
+sudo usermod -aG docker $USER
+
+# Re-login or run:
+newgrp docker
+
+# Then retry without sudo
+docker compose ps
+```
+
+---
+
+## Migrating to a New Server
+
+To move this entire stack to a different machine:
+
+### 1. Backup Current Setup
+
+```bash
+# On old server
+cd ~/homelab
+
+# Backup all data
+tar -czf homelab-backup-$(date +%Y%m%d).tar.gz \
+  .env \
+  windscribe.ovpn \
+  traefik/acme.json \
+  adguard/conf \
+  adguard/work \
+  homepage/config \
+  stremio-data/ \
+  crowdsec/config \
+  crowdsec/data \
+  wireguard/
+
+# Transfer backup to new server
+scp homelab-backup-*.tar.gz user@new-server:/tmp/
+```
+
+### 2. Prepare New Server
+
+```bash
+# On new server
+sudo apt update && sudo apt upgrade -y
+sudo apt install docker.io docker-compose-plugin git htpasswd curl -y
+
+# Enable Docker daemon
+sudo systemctl enable docker
+sudo systemctl start docker
+
+# Add user to docker group (optional, to avoid sudo)
+sudo usermod -aG docker $USER
+newgrp docker
+```
+
+### 3. Deploy Stack
+
+```bash
+# Clone repo
+git clone <your-repo-url> ~/homelab
+cd ~/homelab
+
+# Restore backup
+tar -xzf /tmp/homelab-backup-*.tar.gz
+
+# Verify .env and configs are restored
+ls -la
+# Should see: .env, windscribe.ovpn, traefik/acme.json, etc.
+
+# Fix permissions
+sudo chmod 600 ./traefik/acme.json
+sudo chown -R $USER:$USER ./traefik ./crowdsec ./adguard ./homepage
+```
+
+### 4. Update Network Configuration
+
+```bash
+# On new server, repeat Step 1-2:
+# - Set static IP (DHCP reservation)
+# - Open firewall ports
+# - Fix systemd-resolved port 53 conflict (if needed)
+
+# In router, update port forwarding to NEW server IP
+# Example: <OLD_LOCAL_IP> → <NEW_LOCAL_IP>
+```
+
+### 5. Launch
+
+```bash
+# Pull latest images
+docker compose pull
+
+# Start stack
+docker compose up -d
+
+# Verify all services
+docker compose ps
+
+# Check logs
+docker compose logs -f
+```
+
+### 6. Verify
+
+```bash
+# Test DNS (if AdGuard setup)
+nslookup google.com <NEW_LOCAL_IP>
+
+# Test Let's Encrypt (should recognize old certificate)
+curl -k https://<YOUR_DDNS_DOMAIN>
+
+# Check Traefik dashboard
+# Certificates should still be valid
+
+# Test Stremio
+curl https://<STREAMING_DOMAIN>
+```
+
+**Note:** Because you transferred `traefik/acme.json`, Let's Encrypt will recognize your certificates and not generate new ones (avoiding rate limits). If you lost the file, delete it and let Traefik generate new certificates:
+
+```bash
+rm ./traefik/acme.json
+docker compose restart traefik
+# Wait 2-3 minutes for new certificates
+```
+
+---
+
+## Additional Resources
+
+- **Traefik Docs:** https://doc.traefik.io/traefik/
+- **CrowdSec Docs:** https://docs.crowdsec.net/
+- **Gluetun Docs:** https://github.com/qdm12/gluetun/wiki
+- **DuckDNS:** https://www.duckdns.org/
+- **Let's Encrypt:** https://letsencrypt.org/
+- **Docker Compose:** https://docs.docker.com/compose/
+
+---
+
+## License
+
+This setup is provided as-is for personal/homelab use. Ensure compliance with your ISP's terms of service and applicable laws in your jurisdiction regarding VPN usage and media streaming.
+
+---
+
+**Last Updated:** 2026-04-27  
+**Maintained by:** Pablo  
+**Questions?** Check the [Troubleshooting](#troubleshooting) section or review service-specific logs with `docker compose logs <service-name>`
 
 ---
 
