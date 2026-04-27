@@ -1,4 +1,7 @@
 # .env
+adguard/work/
+homepage/config/logs/
+logs/
 crowdsec/
 !crowdsec/config/local_api_credentials.yaml
 !crowdsec/config/online_api_credentials.yaml

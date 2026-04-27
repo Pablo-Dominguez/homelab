@@ -9,7 +9,7 @@
     "btDownloadSpeedSoftLimit": 8388608,
     "btDownloadSpeedHardLimit": 78643200,
     "btMinPeersForStable": 10,
-    "remoteHttps": "172.21.0.3",
+    "remoteHttps": "",
     "localAddonEnabled": false,
     "transcodeHorsepower": 0.75,
     "transcodeMaxBitRate": 0,
