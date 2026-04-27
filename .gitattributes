@@ -1,0 +1,17 @@
+# Encrypt .env (root-level secrets)
+.env filter=git-crypt diff=git-crypt
+
+# Encrypt AdGuard config (passwords and IPs)
+adguard/conf/*.yaml filter=git-crypt diff=git-crypt
+
+# Encrypt CrowdSec API credentials
+crowdsec/config/*api_credentials.yaml filter=git-crypt diff=git-crypt
+
+# Encrypt Traefik certs
+traefik/acme.json filter=git-crypt diff=git-crypt
+
+# Encrypt WireGuard configs/keys
+wireguard/* filter=git-crypt diff=git-crypt
+
+# Encrypt Homepage config (if it has sensitive IPs/links; remove if not needed)
+homepage/config/* filter=git-crypt diff=git-crypt
