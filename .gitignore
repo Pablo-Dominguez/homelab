@@ -1,3 +1,5 @@
 .env
 crowdsec/
 traefik/
+crypt/
+*.ovpn

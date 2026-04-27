@@ -1,63 +1,52 @@
+# Ultimate Homelab & Media Stack
 
-# Homelab Setup Guide
+This repository contains an enterprise-grade, self-hosted media and services stack. It utilizes Docker, Traefik (with Let's Encrypt HTTPS), CrowdSec for security, and Gluetun to route P2P media traffic securely through a VPN tunnel.
 
-## 1. Network & WiFi Setup
+## 1. Network & Router Setup
 
 Before the software can work, your router must know exactly where to send incoming "knocks" from the internet.
 
 * **Static IP (DHCP Reservation):**
-    * Navigate to your router settings: `LAN -> Enlace DHCP` (DHCP Binding).
-    * Assign the IP **192.168.1.100** to your server's MAC address. This ensures your server never "moves" if the power goes out.
-
-
+    * Navigate to your router settings (e.g., `LAN -> Enlace DHCP` or DHCP Binding).
+    * Assign the IP **192.168.1.100** (or your preferred local IP) to your server's MAC address. This ensures your server never "moves" on reboot.
 * **Port Forwarding:**
-Set up **two** rules to allow traffic through the firewall:
-    1. **HTTP (Port 80):** Required for Let's Encrypt to verify you own the domain.
-    * WAN Port: `80` | LAN Host IP: `192.168.1.100` | LAN Port: `80` | Protocol: `TCP`
+    Set up **two** rules to allow traffic through your router's firewall:
+    1. **HTTP (Port 80):** Required for Let's Encrypt to verify you own the domain. (WAN `80` -> LAN `80` on `192.168.1.100`, TCP).
+    2. **HTTPS (Port 443):** For all secure, encrypted traffic. (WAN `443` -> LAN `443` on `192.168.1.100`, TCP).
+* **ISP Configuration (CGNAT):**
+    Most home connections in Spain (Digi, Orange, etc.) use **CGNAT**, making your home invisible to the internet. Contact your ISP and request to be removed from CGNAT. Verify this by ensuring the "WAN IP" in your router matches the result of `curl ifconfig.me`.
 
+## 2. Dynamic DNS (DuckDNS / No-IP)
 
-    2. **HTTPS (Port 443):** For all your secure encrypted traffic.
-    * WAN Port: `443` | LAN Host IP: `192.168.1.100` | LAN Port: `443` | Protocol: `TCP`
+Since standard residential IPs change periodically, DDNS acts as a permanent pointer.
 
+1. Create a free account at [DuckDNS](https://www.duckdns.org/).
+2. Create a hostname (e.g., `example.duckdns.org`).
+3. Add your credentials to your `.env` file so the DDNS container can auto-update your IP.
 
+## 3. VPN Configuration (Gluetun)
 
+Gluetun acts as a secure tunnel for containers (like Stremio) that need their traffic hidden. You need a valid WireGuard configuration file from your VPN provider (e.g., Windscribe) or Cloudflare WARP.
 
-
-## 2. ISP Configuration
-
-Most home connections in Spain (Digi, Orange, etc.) use **CGNAT**, which makes your home invisible to the internet.
-
-* **The Fix:** Contact your ISP and request to be removed from CGNAT.
-* **Verification:** Compare the "WAN IP" in your router with the result of `curl ifconfig.me`. They **must match** for this setup to work.
-
-## 3. DynDNS Setup (No-IP)
-
-Since your home IP changes periodically, No-IP acts as a "pointer."
-
-1. Create a free account at [No-IP](https://www.no-ip.com/).
-2. Create a hostname (e.g., `example.ddns.net`).
-3. Configure the ddns on the wifi router.
-4. Add your credentials to your `.env` file:
+**To generate WARP keys via Docker:**
 ```bash
-DOMAIN=example.ddns.net
-NOIP_USERNAME=your-email@example.com
-NOIP_PASSWORD=your-password
-CROWDSEC_API_KEY= (Generate this in step 4)
-
+docker run -it --rm \
+  -v $(pwd)/warp:/warp \
+  neilpang/wgcf-docker \
+  sh -c "wgcf register --accept-tos && wgcf generate"
 ```
+Place the resulting configurations in your root directory, but **do not commit them to Git**. Update your `docker-compose.yml` to point Gluetun to these files.
 
+## 4. Initialization & Security
 
-
-## 4. Compose & Security Initialization
-
-Traefik is very strict about security. If the certificate file is "too readable," it will refuse to start.
+Traefik is strictly configured. If the Let's Encrypt certificate file is "too readable" by the system, Traefik will refuse to boot.
 
 ```bash
 # Create the log and acme files
 mkdir -p ./traefik/logs ./crowdsec/data ./crowdsec/config
 sudo touch ./traefik/acme.json
 
-# Lock down permissions (Owner Read/Write only)
+# Lock down permissions (Critical for Traefik)
 sudo chmod 600 ./traefik/acme.json
 
 # Launch the stack
@@ -66,126 +55,63 @@ sudo docker compose up -d
 # Generate your CrowdSec API Key (Wait 30s for startup first)
 sudo docker exec crowdsec cscli bouncers add traefik-bouncer
 
-# Generate traefik key with
+# Generate a basic auth password hash for Traefik dashboards
 echo $(htpasswd -nb NEW_USER NEW_PASSWORD) | sed -e s/\\$/\\$\\$/g
-
-# Add it to the YAML (replace hash)
-- "traefik.http.middlewares.auth.basicauth.users=NEW_USER:$$apr1$$REDACTED"
 ```
+*Take the output from the `cscli` command and paste it into your `.env` as `CROWDSEC_API_KEY`. Take the output from the `htpasswd` command and add it to Traefik's basic auth middleware labels in your `docker-compose.yml`.*
 
-To see the logs, run `tail -f ./traefik/logs/access.log`.
+## 5. Application Specifics
 
-*Take the output key from the last command and paste it into your `.env` as `CROWDSEC_API_KEY`, then run `sudo docker compose up -d` again to apply.*
+### Stremio Server
+- The server uses `image: tsaridas/stremio-docker:latest`.
+- To ensure external devices (phones, TVs) can connect over the custom domain, ensure `stremio-data/` folder exists.
+- **Mobile Troubleshooting:** If the native Android/iOS Stremio app throws codec errors ("Unsupported stream source"), switch the mobile app's Default Video Player to `libVLC` or use the external VLC app. Alternatively, load the web UI (`https://example.duckdns.org`) in Chrome/Safari and "Add to Home Screen" for a flawless web-app experience.
+
+### Internal Databases (Redis & Mongo)
+To prevent exposing databases to the wider Docker network or the internet, Redis and MongoDB are placed on an isolated internal Docker network. Only the specific apps that require them (e.g., Knightcrawler) are attached to this isolated network.
 
 ---
 
-# Understanding the Architecture
+## Moving the Stack to a New Server
 
-Your `docker-compose.yml` is divided into four functional "layers" that work together:
+To migrate this exact setup to a new Ubuntu/Debian machine, follow this checklist:
 
-### **Layer 1: The Shield (Socket Proxy)**
-
-The **Docker Socket** is the "brain" of your computer. Usually, Traefik needs to talk to it to see your containers.
-
-* **Its Job:** It sits between Traefik and your Docker engine. It filters Traefik's requests, allowing it to see container names but **blocking** it from being able to delete containers or shut down your host.
-
-### **Layer 2: The Gateway (Traefik)**
-
-This is your traffic controller.
-
-* **Entrypoints:** It listens on 80 (HTTP) and automatically upgrades everyone to 443 (HTTPS).
-* **ACME Resolver:** It automatically talks to Let's Encrypt to get your SSL padlocks.
-* **Middleware Chain:** This is your security "filter." Every request must pass through:
-1. **CrowdSec:** Is this IP on a global blacklist of hackers?
-2. **RateLimit:** Is this user sending too many requests too fast?
-3. **Sec-Headers:** Forces the browser to use maximum security settings.
-4. **Basic Auth:** Asks for your `armona` username and password.
-
-
-
-### **Layer 3: The Brain (CrowdSec)**
-
-Think of this as a digital security guard that reads your logs.
-
-* **Its Job:** It watches `access.log`. If it sees someone trying to guess your password or scanning for vulnerabilities, it tells Traefik to instantly "ban" that IP address.
-
-### **Layer 4: The Identity (No-IP)**
-
-* **Its Job:** This small container wakes up every 30 minutes, checks your home's current public IP, and tells No-IP's servers: *"Hey, if anyone looks for `example.ddns.net`, send them to this IP address."*
-
----
-
-**Everything is now ready. Would you like me to show you how to add a simple "Hello World" service to test the routing?**
-
-# Applications specific configurations
-
-## Stremio
-
-- We need to use `image: tsaridas/stremio-docker:latest`.
-- We need to add the following lines to `stremio-data/server-settings.json`:
-```json
-  "baseUrl": "https://stremio.example.duckdns.org",
-  "remoteHttps": "stremio.example.duckdns.org",
-  "cors": true,
-``` 
-
-- Beware of firewall blocking: `sudo ufw allow 11470/tcp && sudo ufw reload`.
-
-- Maybe hide stremio from 5G. Not unsafe anyway.
-
-
-## Wireguard
-
-- Generate password hash with [this link](https://github.com/wg-easy/wg-easy/blob/v14/How_to_generate_an_bcrypt_hash.md)
-
-## CrowdSec
-
-Acts as a bouncer so I don't get DDoSed
-
-## Gluetun
-
-Generate Gluetun keys for Cloudflare WARP with the following command:
-OR use cj service.
-
-```
-docker run -it --rm \
-  -v $(pwd)/warp:/warp \
-  neilpang/wgcf-docker \
-  sh -c "wgcf register --accept-tos && wgcf generate"
-```
-
-## Redis & Mongo
-
-They can be moved to an internal network, so they are not exposed to the whole internet. Create a sepparate network for these services, and add it to gluetun.
-
-Is knightcrawler the only service that needs redis? If so, move
-
-# Moving stack to new server
-
-Requirements:
-- Main files: `docker-compose.yml` and `.env`.
-- Secondary files: credentials for VPN of wcfg or windscribe (cj)
-
-Steps:
-1. Clone repo. Include secret files.
-2. Set up ports:
+1. **Clone the Repo:** `git clone <your-repo-url>`
+2. **Transfer Secrets:** Manually copy your `.env`, VPN `.conf` files, and `traefik/acme.json` (to preserve your Let's Encrypt limits) from the old server to the new one. 
+3. **Open the Local Firewall:**
 ```bash
-# Web Traffic (HTTP)
-sudo ufw allow 80/tcp
-
-# Secure Web Traffic (HTTPS)
-sudo ufw allow 443/tcp
-
-# WireGuard VPN (UDP)
-sudo ufw allow 51820/udp
+sudo ufw allow 80/tcp    # Web Traffic
+sudo ufw allow 443/tcp   # Secure HTTPS
+sudo ufw allow 51820/udp # WireGuard
+sudo ufw allow 11470/tcp # Stremio Direct (Optional)
+sudo ufw reload
 ```
-3. Most likely, port 53 is being used by `systemd-resolved`. Mask it with `sudo nano /etc/systemd/resolved.conf` and adding:
-```toml
-[Resolve]
-DNS=1.1.1.1 8.8.8.8
-DNSStudListener=no
-```
-Reload soft link with: `sudo ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf` and reload service with `sudo systemctl restart systemd-resolved` 
-4. Modify local IP of the wifi forwarded ports. 
-5. Move acme.json file from traefik
-5. `sudo docker compose up -d`
+4. **Fix Port 53 Conflict:** `systemd-resolved` usually hogs port 53, which will block AdGuard/Pi-Hole containers from starting. Free it up:
+    * `sudo nano /etc/systemd/resolved.conf`
+    * Add/Modify:
+      ```toml
+      [Resolve]
+      DNS=1.1.1.1 8.8.8.8
+      DNSStubListener=no
+      ```
+    * Reload the soft link: `sudo ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf`
+    * Restart the service: `sudo systemctl restart systemd-resolved`
+5. **Update Router:** Change your router's Port Forwarding rules to point to the *new* server's local IP address.
+6. **Launch:** `sudo docker compose up -d`
+
+---
+
+## 🚀 Future Improvement: The Tailscale Architecture
+
+Currently, this setup relies on opening Port 443 to the public internet. While protected by Traefik and CrowdSec, it still exposes the Stremio server to automated web crawlers and potential unauthenticated access. 
+
+**The Upgrade Plan:** Migrate from open ports + DDNS to **Tailscale**.
+
+Tailscale is a zero-config WireGuard mesh network. Implementing it would drastically alter and secure the architecture:
+1. **Close All Router Ports:** Remove the 80 and 443 port forwards from the router. The server becomes completely invisible to the public internet.
+2. **Drop DDNS:** No-IP/DuckDNS are no longer needed. 
+3. **Install Tailscale:** Run Tailscale on the server and on any client devices (phones, laptops, TVs).
+4. **MagicDNS:** Devices connect to the server using Tailscale's secure, static MagicDNS IP addresses, entirely bypassing CGNAT and ISP restrictions.
+5. **Fixes Hairpinning:** Tailscale bypasses the "NAT loopback" router errors that standard `wg-easy` tunnels cause, allowing seamless transition between Local Wi-Fi and 5G cellular without dropping Stremio streams. 
+
+*Until Tailscale is implemented, the server relies on Security by Obscurity. Monitor disk usage and CrowdSec logs periodically.*
