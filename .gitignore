@@ -3,3 +3,5 @@ crowdsec/
 traefik/
 crypt/
 *.ovpn
+*-data/
+portainer/
