@@ -1,6 +1,6 @@
 #!/bin/bash
 # Script to start the full homelab setup
-docker-compose \
+docker compose \
   -f docker-compose.base.yml \
   -f docker-compose.proxy.yml \
   -f docker-compose.vpn.yml \

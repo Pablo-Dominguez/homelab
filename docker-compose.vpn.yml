@@ -46,9 +46,9 @@ services:
       - "example.duckdns.org:192.168.1.100"
     ports:
     #   # --- UPDATED: REPLACED PORT 7000 WITH 9117 AND 3000 ---
-    #   - "11470:11470" # Stremio
+      - "11470:11470" # Stremio
       - "9117:9117"   # Jackett Dashboard
-    #   - "3000:3000"   # Stremio-Jackett Addon
+      - "8080:8080"   # Stremio-Jackett Addon
     #   - "8191:8191"   # FlareSolverr
     environment:
       # DOT: off
@@ -62,7 +62,7 @@ services:
       OPENVPN_PASSWORD: ${WINDSCRIBE_OPENVPN_PASSWORD}
 
       FIREWALL_OUTBOUND_SUBNETS: 127.0.0.1/32,172.16.0.0/12,192.168.0.0/16,239.255.255.250/32
-      FIREWALL_INPUT_PORTS: 11470,9117,3000,8191
+      FIREWALL_INPUT_PORTS: 11470,8080,9117,3000,8191
       GLUETUN_FAMILY: ipv4
     restart: always
     labels:
