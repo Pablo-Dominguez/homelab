@@ -1,0 +1,101 @@
+services:
+  # 7. Stremio Service
+  stremio:
+    # BUILD YOUR CUSTOM IMAGE
+    build: .
+    image: my-stremio-amd:latest
+    container_name: stremio-server
+    restart: unless-stopped
+    group_add:
+     - "44"
+     - "992"
+    # HARDWARE ACCESS
+    devices:
+      - /dev/dri:/dev/dri
+      - /dev/kfd:/dev/kfd
+
+    # ENVIRONMENT VARIABLES
+    environment:
+      NO_CORS: 1
+      AUTO_SERVER_URL: 0
+      # IPADDRESS: 0.0.0.0
+      SERVER_URL: https://${STREAMING_DOMAIN}
+      LIBVA_DRIVER_NAME: radeonsi
+      DRI_NAME: renderD128
+      # ADD THIS LINE:
+      XDG_RUNTIME_DIR: /tmp
+      NODE_OPTIONS: --max-old-space-size=8192
+    # NETWORK
+    # Connect through the gluetun service in this Compose file.
+    # All ports need to be accessed through that service
+    network_mode: "service:gluetun"
+
+    # STORAGE
+    volumes:
+      - ./stremio-data:/root/.stremio-server
+
+    # labels:
+    #   - "traefik.enable=true"
+      
+    #   # 1. Router for the Web UI (What you see in the browser)
+    #   - "traefik.http.routers.stremio-web.rule=Host(`${STREMIO_DOMAIN:?Domain not set}`)"
+    #   - "traefik.http.routers.stremio-web.entrypoints=websecure" 
+    #   - "traefik.http.routers.stremio-web.tls.certresolver=letsencrypt" 
+    #   # ADD THIS LINE: Tell the web router to use the web service
+    #   - "traefik.http.routers.stremio-web.service=stremio-web"
+    #   - "traefik.http.services.stremio-web.loadbalancer.server.port=8080"
+      
+    #   # 2. Router for the Streaming API (The engine under the hood)
+    #   - "traefik.http.routers.stremio-api.rule=Host(`${STREAMING_DOMAIN:?Domain not set}`)"
+    #   - "traefik.http.routers.stremio-api.entrypoints=websecure"
+    #   - "traefik.http.routers.stremio-api.tls.certresolver=letsencrypt"
+    #   # ADD THIS LINE: Tell the API router to use the API service
+    #   - "traefik.http.routers.stremio-api.service=stremio-api"
+    #   - "traefik.http.services.stremio-api.loadbalancer.server.port=11470"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+
+  # --- THE LIGHTWEIGHT DATABASE ---
+  flaresolverr:
+    image: ghcr.io/flaresolverr/flaresolverr:latest
+    container_name: flaresolverr
+    network_mode: "service:gluetun"
+    environment:
+      - LOG_LEVEL=info
+      - TZ=Etc/UTC
+    restart: unless-stopped
+  jackett:
+    image: lscr.io/linuxserver/jackett:latest
+    container_name: jackett
+    network_mode: "service:gluetun" # Routes traffic through your VPN
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Etc/UTC
+    volumes:
+      - ./jackett-data:/config
+    restart: unless-stopped
+
+  comet:
+    image: g0ldyy/comet:latest
+    container_name: comet
+    restart: unless-stopped
+    networks:
+      - proxy
+    environment:
+      - FASTAPI_HOST=0.0.0.0
+      - FASTAPI_PORT=3000
+      - DATABASE_PATH=/app/data/comet.db
+      - INDEXER_MANAGER_TYPE=jackett  # or 'prowlarr'
+      - INDEXER_MANAGER_URL=http://gluetun:9117
+      - INDEXER_MANAGER_API_KEY=${INDEXER_MANAGER_API_KEY}
+      - INDEXER_MANAGER_INDEXERS=["1337x", "torrentgalaxyclone", "yts", "mejortorrent", "divxtotal"]
+    volumes:
+      - ./comet-data:/app/data
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.comet.rule=Host(`${STREMIO_JACKETT_DOMAIN:?Domain not set}`)"
+      - "traefik.http.routers.comet.entrypoints=websecure"
+      - "traefik.http.routers.comet.tls.certresolver=letsencrypt"
+      - "traefik.http.services.comet.loadbalancer.server.port=3000"

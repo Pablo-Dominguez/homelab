@@ -1,0 +1,145 @@
+services:
+  # 1. The Socket Proxy (Security for your Docker engine)
+  # Limits permits of whoever uses Docker.
+  socket-proxy:
+    image: tecnativa/docker-socket-proxy
+    container_name: docker-socket-proxy
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    environment:
+      CONTAINERS: 1
+    networks:
+      - docker-socket
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+
+  # 2. Traefik (The Gateway)
+  traefik:
+    image: traefik:v3.6
+    container_name: traefik
+    restart: unless-stopped
+    environment:
+      - DOCKER_API_VERSION=1.50 # Latest version supported by docker-socket-proxy
+    security_opt:
+      - no-new-privileges=true
+    ports:
+      - target: 80
+        published: 80
+        protocol: tcp
+        mode: host
+      - target: 443
+        published: 443
+        protocol: tcp
+        mode: host
+    networks:
+      - proxy
+      - docker-socket
+    volumes:
+      # Note: We map to /data/acme.json to match the reference style,
+      # but sticking to your existing /acme.json is fine too.
+      # Let's keep your path to avoid confusion:
+      - ./traefik/acme.json:/acme.json
+      - ./traefik/logs:/var/log/traefik
+    command:
+      - --api.dashboard=true
+      - --providers.docker=true
+      - --providers.docker.endpoint=tcp://socket-proxy:2375
+      - --providers.docker.exposedbydefault=false
+      - --entrypoints.web.address=:80
+      - --entrypoints.websecure.address=:443
+
+      # HTTP -> HTTPS Redirect
+      - --entrypoints.web.http.redirections.entryPoint.to=websecure
+      - --entrypoints.web.http.redirections.entryPoint.scheme=https
+
+      - --entrypoints.websecure.forwardedheaders.trustedips=127.0.0.1/32,172.16.0.0/12,192.168.0.0/16
+
+      # --- CHANGED: Let's Encrypt Resolver (Matches your reference) ---
+      # We renamed 'myresolver' to 'letsencrypt'
+      # --- Use HTTP Challenge instead of TLS ---
+      - --certificatesresolvers.letsencrypt.acme.httpchallenge=true
+      - --certificatesresolvers.letsencrypt.acme.httpchallenge.entrypoint=web
+      - --certificatesresolvers.letsencrypt.acme.email=${EMAIL}
+      - --certificatesresolvers.letsencrypt.acme.storage=/acme.json
+
+      # Logging
+      - --accesslog=true
+      - --log.level=DEBUG
+      - --accesslog.filepath=/var/log/traefik/access.log
+
+      # CrowdSec Plugin
+      - --experimental.plugins.bouncer.modulename=github.com/maxlerebourg/crowdsec-bouncer-traefik-plugin
+      - --experimental.plugins.bouncer.version=v1.3.3
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.api.rule=Host(`${DOMAIN:?Domain not set}`) && (PathPrefix(`/dashboard`) || PathPrefix(`/api`))"
+      - "traefik.http.routers.api.service=api@internal"
+      - "traefik.http.routers.api.entrypoints=websecure"
+
+      # --- CHANGED: Use the new resolver name ---
+      - "traefik.http.routers.api.tls=true"
+      - "traefik.http.routers.api.tls.certresolver=letsencrypt"
+
+      # Middlewares (Auth, CrowdSec, Headers, etc)
+      - "traefik.http.middlewares.auth.basicauth.users=${TRAEFIK_BASIC_AUTH_USERS?Traefik basic auth users not set}"
+
+      - "traefik.http.middlewares.crowdsec.plugin.bouncer.enabled=true"
+      - "traefik.http.middlewares.crowdsec.plugin.bouncer.crowdsecLapiHost=crowdsec:8080"
+      - "traefik.http.middlewares.crowdsec.plugin.bouncer.crowdsecLapiKey=${CROWDSEC_API_KEY:?CrowdSec API key not set}"
+
+      - "traefik.http.middlewares.sec-headers.headers.browserXssFilter=true"
+      - "traefik.http.middlewares.sec-headers.headers.contentTypeNosniff=true"
+      - "traefik.http.middlewares.sec-headers.headers.forceSTSHeader=true"
+      - "traefik.http.middlewares.sec-headers.headers.stsSeconds=31536000"
+      - "traefik.http.middlewares.sec-headers.headers.frameDeny=true"
+
+      - "traefik.http.middlewares.ratelimit.ratelimit.average=20"
+      - "traefik.http.middlewares.ratelimit.ratelimit.burst=50"
+
+      - "traefik.http.routers.api.middlewares=crowdsec,ratelimit,sec-headers,auth" #
+      # - "traefik.http.routers.api.middlewares=ratelimit,sec-headers"
+
+  # 3. CrowdSec (The Brains/IDS)
+  crowdsec:
+    image: crowdsecurity/crowdsec
+    container_name: crowdsec
+    restart: unless-stopped
+    environment:
+      - COLLECTIONS=crowdsecurity/traefik crowdsecurity/http-cve
+    volumes:
+      - ./traefik/logs:/var/log/traefik:ro
+      - ./crowdsec/data:/var/lib/crowdsec/data
+      - ./crowdsec/config:/etc/crowdsec
+    networks:
+      - proxy
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+
+  # 5. Test Service (WhoAmI)
+  whoami:
+    image: traefik/whoami
+    container_name: whoami
+    restart: unless-stopped
+    networks:
+      - proxy  # Must be on the same network as Traefik
+    labels:
+      - "traefik.enable=true"
+      # This creates: whoami.yourdomain.ddns.net
+      - "traefik.http.routers.whoami.rule=Host(`${DOMAIN:?Domain not set}`) && PathPrefix(`/whoami`)"
+      - "traefik.http.routers.whoami.entrypoints=websecure"
+      - "traefik.http.routers.whoami.tls.certresolver=letsencrypt"
+      
+      # Use the same security chain we built earlier
+      - "traefik.http.routers.whoami.middlewares=crowdsec,ratelimit,sec-headers,auth"
+      
+      # Tell Traefik which port the container uses internally
+      - "traefik.http.services.whoami.loadbalancer.server.port=80"
