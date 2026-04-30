@@ -1,0 +1,95 @@
+services:
+  # 6. DuckDNS middle service
+  duckdns:
+    image: linuxserver/duckdns
+    container_name: duckdns
+    restart: unless-stopped
+    environment:
+      SUBDOMAINS: "${DUCKDNS_SUBDOMAINS:?DuckDNS subdomains not set}" # Pick a unique name
+      TOKEN: "${DUCKDNS_TOKEN:?DuckDNS token not set}"     # Get this from duckdns.org
+  # 8. Wireguard
+  wg-easy:
+    image: ghcr.io/wg-easy/wg-easy
+    container_name: wg-easy
+    environment:
+      # ⚠️ IMPORTANT: This must be your PUBLIC domain so the VPN knows where to connect
+      WG_HOST: "${DOMAIN:?Domain not set}"
+      PASSWORD_HASH: "${WG_PASSWORD_HASH:?Wireguard password hash not set}"  # Change this to something simple
+      WG_PORT: 51820
+      WG_DEFAULT_ADDRESS: "10.8.0.x"
+      WG_DEFAULT_DNS: "${LOCAL_DNS_IP}"
+    volumes:
+      - ./wireguard:/etc/wireguard
+    ports:
+      - "51820:51820/udp"   # The VPN Tunnel (Must be open on Router)
+      - "51821:51821/tcp"   # The Admin Web UI (For local setup only)
+    restart: unless-stopped
+    cap_add:
+      - NET_ADMIN
+      - SYS_MODULE
+    sysctls:
+      - net.ipv4.ip_forward=1
+      - net.ipv4.conf.all.src_valid_mark=1
+  # 9. The "Secret Exit" (Free VPN via Gluetun)
+  gluetun:
+    image: qmcgaw/gluetun:latest
+    container_name: gluetun
+    cap_add:
+      - NET_ADMIN
+    networks:
+      - proxy
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    volumes:
+      - ./windscribe.ovpn:/gluetun/custom.conf:ro
+    extra_hosts:
+      - "example.duckdns.org:192.168.1.100"
+    ports:
+    #   # --- UPDATED: REPLACED PORT 7000 WITH 9117 AND 3000 ---
+      - "11470:11470" # Stremio
+      - "9117:9117"   # Jackett Dashboard
+      - "8080:8080"   # Stremio-Jackett Addon
+    #   - "8191:8191"   # FlareSolverr
+    environment:
+      # DOT: off
+      VPN_SERVICE_PROVIDER: custom
+      VPN_TYPE: openvpn
+      # --- ADD THIS LINE ---
+      OPENVPN_CUSTOM_CONFIG: "/gluetun/custom.conf"
+
+      # --- NEW OPENVPN VARIABLES ---
+      OPENVPN_USER: ${WINDSCRIBE_OPENVPN_USER}
+      OPENVPN_PASSWORD: ${WINDSCRIBE_OPENVPN_PASSWORD}
+
+      FIREWALL_OUTBOUND_SUBNETS: 127.0.0.1/32,172.16.0.0/12,192.168.0.0/16,239.255.255.250/32
+      FIREWALL_INPUT_PORTS: 11470,8080,9117,3000,8191
+      GLUETUN_FAMILY: ipv4
+    restart: always
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=proxy_network"
+
+      # --- 1. Router for the Web UI (Port 8080) ---
+      - "traefik.http.routers.stremio-web.rule=Host(`${STREMIO_DOMAIN:?Domain not set}`)"
+      - "traefik.http.routers.stremio-web.entrypoints=websecure"
+      - "traefik.http.routers.stremio-web.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.stremio-web.service=stremio-web"
+      - "traefik.http.services.stremio-web.loadbalancer.server.port=8080"
+
+      # --- 2. Router for the Streaming API (Port 11470) ---
+      - "traefik.http.routers.stremio-api.rule=Host(`${STREAMING_DOMAIN:?Domain not set}`)"
+      - "traefik.http.routers.stremio-api.entrypoints=websecure"
+      - "traefik.http.routers.stremio-api.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.stremio-api.service=stremio-api"
+      - "traefik.http.services.stremio-api.loadbalancer.server.port=11470"
+      
+      # Security & CORS Headers for the API so it stops rejecting the Web UI
+      - "traefik.http.middlewares.stremio-headers.headers.accessControlAllowMethods=GET,POST,OPTIONS"
+      - "traefik.http.middlewares.stremio-headers.headers.accessControlAllowOriginList=*"
+      - "traefik.http.middlewares.stremio-headers.headers.accessControlExposeHeaders=Content-Length,Content-Range"
+      - "traefik.http.middlewares.stremio-headers.headers.accessControlAllowHeaders=Content-Type,Range"
+      - "traefik.http.middlewares.stremio-headers.headers.accessControlMaxAge=100"
+      - "traefik.http.middlewares.stremio-headers.headers.addVaryHeader=true"
+
+      # Apply headers to the API router
+      - "traefik.http.routers.stremio-api.middlewares=stremio-headers"

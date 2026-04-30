@@ -1,0 +1,9 @@
+networks:
+  proxy:
+    name: proxy_network
+  docker-socket:
+    internal: true
+
+# volumes:
+#   # Add any shared volumes, e.g., if you have more
+#   # For now, just placeholders if needed

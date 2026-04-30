@@ -1,0 +1,48 @@
+services:
+  adguardhome:
+    image: adguard/adguardhome
+    container_name: adguardhome
+    restart: unless-stopped
+    # Switch BACK to bridge mode for a moment to force the port
+    networks:
+      - proxy
+    ports:
+      - "53:53/tcp"
+      - "53:53/udp"
+      - "3001:3000/tcp" # Used ONLY for the initial setup wizard
+      - "3002:80/tcp"   # Used for the dashboard AFTER setup is complete
+    volumes:
+      - ./adguard/work:/opt/adguardhome/work
+      - ./adguard/conf:/opt/adguardhome/conf
+
+  # 10. Homepage (Local Dashboard & Container Visualizer)
+  homepage:
+    image: ghcr.io/gethomepage/homepage:latest
+    container_name: homepage
+    restart: unless-stopped
+    # We map to a local port. Since 3000, 3001, and 3002 are used, let's use 3005.
+    ports:
+      - "3005:3000"
+    volumes:
+      - ./homepage/config:/app/config # This is where you'll define your links/bookmarks
+    networks:
+      - proxy
+      - docker-socket # Required so it can securely talk to your socket-proxy
+    # We intentionally leave out Traefik labels so it stays strictly on the local network!
+    environment:
+    # Replace 192.168.1.100 with the actual local IP of your server
+      - HOMEPAGE_ALLOWED_HOSTS=192.168.1.100:3005
+
+  portainer:
+    image: portainer/portainer-ce:latest
+    container_name: portainer
+    restart: unless-stopped
+    ports:
+      - "9000:9000"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./portainer/data:/data
+    networks:
+      - proxy
+      - docker-socket
+    # We intentionally leave out Traefik labels so it stays strictly on the local network!
