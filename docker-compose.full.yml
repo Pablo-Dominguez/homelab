@@ -314,7 +314,7 @@ services:
       LIBVA_DRIVER_NAME: radeonsi
       NO_CORS: 1
       NODE_OPTIONS: --max-old-space-size=8192
-      SERVER_URL: https://${STREMIO_DOMAIN}
+      SERVER_URL: https://${STREAMING_DOMAIN}
       STREMIO_ADDR: 0.0.0.0
       XDG_RUNTIME_DIR: /tmp
     group_add:
