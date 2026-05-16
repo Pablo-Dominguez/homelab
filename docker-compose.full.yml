@@ -1,49 +1,335 @@
-
+name: homelab
+networks:
+  default:
+    name: homelab_default
+  docker-socket:
+    internal: true
+    name: homelab_docker-socket
+  proxy:
+    name: proxy_network
 services:
-  # 1. The Socket Proxy (Security for your Docker engine)
-  # Limits permits of whoever uses Docker.
-  socket-proxy:
-    image: tecnativa/docker-socket-proxy
-    container_name: docker-socket-proxy
+  adguardhome:
+    container_name: adguardhome
+    image: adguard/adguardhome
+    networks:
+      proxy: null
+    ports:
+      - mode: ingress
+        protocol: tcp
+        published: "53"
+        target: 53
+      - mode: ingress
+        protocol: udp
+        published: "53"
+        target: 53
+      - mode: ingress
+        protocol: tcp
+        published: "3001"
+        target: 3000
+      - mode: ingress
+        protocol: tcp
+        published: "3002"
+        target: 80
     restart: unless-stopped
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - bind:
+          create_host_path: true
+        source: /home/user/Documents/homelab/adguard/work
+        target: /opt/adguardhome/work
+        type: bind
+      - bind:
+          create_host_path: true
+        source: /home/user/Documents/homelab/adguard/conf
+        target: /opt/adguardhome/conf
+        type: bind
+  comet:
+    container_name: comet
     environment:
-      CONTAINERS: 1
+      - FASTAPI_HOST=0.0.0.0
+      - FASTAPI_PORT=3000
+      - DATABASE_PATH=/app/data/comet.db
+      - INDEXER_MANAGER_TYPE=jackett
+      - INDEXER_MANAGER_URL=http://gluetun:9117
+      - INDEXER_MANAGER_API_KEY=${INDEXER_MANAGER_API_KEY}
+      - INDEXER_MANAGER_INDEXERS=["1337x", "torrentgalaxyclone", "yts", "mejortorrent", "divxtotal"]
+    image: g0ldyy/comet:latest
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.comet.rule=Host(`${STREMIO_JACKETT_DOMAIN:?Domain not set}`)
+      - traefik.http.routers.comet.entrypoints=websecure
+      - traefik.http.routers.comet.tls.certresolver=letsencrypt
+      - traefik.http.services.comet.loadbalancer.server.port=3000
     networks:
-      - docker-socket
+      proxy: null
+    restart: unless-stopped
+    volumes:
+      - bind:
+          create_host_path: true
+        source: /home/user/Documents/homelab/comet-data
+        target: /app/data
+        type: bind
+  crowdsec:
+    container_name: crowdsec
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    environment:
+      - COLLECTIONS=crowdsecurity/traefik crowdsecurity/http-cve
+    image: crowdsecurity/crowdsec
+    networks:
+      proxy: null
+    restart: unless-stopped
+    volumes:
+      - bind:
+          create_host_path: true
+        read_only: true
+        source: /home/user/Documents/homelab/traefik/logs
+        target: /var/log/traefik
+        type: bind
+      - bind:
+          create_host_path: true
+        source: /home/user/Documents/homelab/crowdsec/data
+        target: /var/lib/crowdsec/data
+        type: bind
+      - bind:
+          create_host_path: true
+        source: /home/user/Documents/homelab/crowdsec/config
+        target: /etc/crowdsec
+        type: bind
+  duckdns:
+    container_name: duckdns
+    environment:
+      SUBDOMAINS: ${DUCKDNS_SUBDOMAINS:?DuckDNS subdomains not set}
+      TOKEN: ${DUCKDNS_TOKEN:?DuckDNS token not set}
+    image: linuxserver/duckdns
+    networks:
+      default: null
+    restart: unless-stopped
+  flaresolverr:
+    container_name: flaresolverr
+    depends_on:
+      gluetun:
+        condition: service_started
+        required: true
+        restart: true
+    environment:
+      - LOG_LEVEL=info
+      - TZ=Etc/UTC
+    image: ghcr.io/flaresolverr/flaresolverr:latest
+    network_mode: service:gluetun
+    restart: unless-stopped
+  gluetun:
+    cap_add:
+      - NET_ADMIN
+    container_name: gluetun
+    devices:
+      - permissions: rwm
+        source: /dev/net/tun
+        target: /dev/net/tun
+    environment:
+      FIREWALL_INPUT_PORTS: 11470,8080,9117,3000,8191
+      FIREWALL_OUTBOUND_SUBNETS: 127.0.0.1/32,172.16.0.0/12,192.168.0.0/16,239.255.255.250/32
+      GLUETUN_FAMILY: ipv4
+      OPENVPN_CUSTOM_CONFIG: /gluetun/custom.conf
+      OPENVPN_PASSWORD: ${WINDSCRIBE_OPENVPN_PASSWORD}
+      OPENVPN_USER: ${WINDSCRIBE_OPENVPN_USER}
+      VPN_SERVICE_PROVIDER: custom
+      VPN_TYPE: openvpn
+    extra_hosts:
+      - example.duckdns.org:192.168.1.100
+    image: qmcgaw/gluetun:latest
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=proxy_network
+      - traefik.http.routers.stremio-web.rule=Host(`${STREMIO_DOMAIN:?Domain not set}`)
+      - traefik.http.routers.stremio-web.entrypoints=websecure
+      - traefik.http.routers.stremio-web.tls.certresolver=letsencrypt
+      - traefik.http.routers.stremio-web.service=stremio-web
+      - traefik.http.services.stremio-web.loadbalancer.server.port=11470
+      - traefik.http.routers.stremio-web.middlewares=stremio-headers
+      - traefik.http.routers.stremio-api.rule=Host(`${STREAMING_DOMAIN:?Domain not set}`)
+      - traefik.http.routers.stremio-api.entrypoints=websecure
+      - traefik.http.routers.stremio-api.tls.certresolver=letsencrypt
+      - traefik.http.routers.stremio-api.service=stremio-api
+      - traefik.http.services.stremio-api.loadbalancer.server.port=11470
+      - traefik.http.middlewares.stremio-headers.headers.accessControlAllowMethods=GET,POST,OPTIONS
+      - traefik.http.middlewares.stremio-headers.headers.accessControlAllowOriginList=*
+      - traefik.http.middlewares.stremio-headers.headers.accessControlExposeHeaders=Content-Length,Content-Range
+      - traefik.http.middlewares.stremio-headers.headers.accessControlAllowHeaders=Content-Type,Range
+      - traefik.http.middlewares.stremio-headers.headers.accessControlMaxAge=100
+      - traefik.http.middlewares.stremio-headers.headers.addVaryHeader=true
+      - traefik.http.routers.stremio-api.middlewares=stremio-headers
+    networks:
+      proxy: null
+    ports:
+      - mode: ingress
+        protocol: tcp
+        published: "11470"
+        target: 11470
+      - mode: ingress
+        protocol: tcp
+        published: "9117"
+        target: 9117
+      - mode: ingress
+        protocol: tcp
+        published: "8080"
+        target: 8080
+    restart: always
+    volumes:
+      - bind:
+          create_host_path: true
+        read_only: true
+        source: /home/user/Documents/homelab/windscribe.ovpn
+        target: /gluetun/custom.conf
+        type: bind
+  homepage:
+    container_name: homepage
+    environment:
+      - HOMEPAGE_ALLOWED_HOSTS=192.168.1.100:3005
+    image: ghcr.io/gethomepage/homepage:latest
+    networks:
+      docker-socket: null
+      proxy: null
+    ports:
+      - mode: ingress
+        protocol: tcp
+        published: "3005"
+        target: 3000
+    restart: unless-stopped
+    volumes:
+      - bind:
+          create_host_path: true
+        source: /home/user/Documents/homelab/homepage/config
+        target: /app/config
+        type: bind
+  jackett:
+    container_name: jackett
+    depends_on:
+      gluetun:
+        condition: service_started
+        required: true
+        restart: true
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Etc/UTC
+    image: lscr.io/linuxserver/jackett:latest
+    network_mode: service:gluetun
+    restart: unless-stopped
+    volumes:
+      - bind:
+          create_host_path: true
+        source: /home/user/Documents/homelab/jackett-data
+        target: /config
+        type: bind
+  komga:
+    container_name: komga
+    environment:
+      - SPRING_PROFILES_ACTIVE=prod
+      - KOMGA_SERVER_BASE_URL=http://${LOCAL_DNS_IP}:8081
+    image: gotson/komga:latest
+    networks:
+      proxy: null
+    ports:
+      - mode: ingress
+        protocol: tcp
+        published: "8081"
+        target: 25600
+    restart: unless-stopped
+    volumes:
+      - bind:
+          create_host_path: true
+        source: /home/user/Documents/homelab/komga/books
+        target: /books
+        type: bind
+      - bind:
+          create_host_path: true
+        source: /home/user/Documents/homelab/komga/config
+        target: /config
+        type: bind
+  portainer:
+    container_name: portainer
+    image: portainer/portainer-ce:latest
+    networks:
+      docker-socket: null
+      proxy: null
+    ports:
+      - mode: ingress
+        protocol: tcp
+        published: "9000"
+        target: 9000
+    restart: unless-stopped
+    volumes:
+      - bind:
+          create_host_path: true
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
+        type: bind
+      - bind:
+          create_host_path: true
+        source: /home/user/Documents/homelab/portainer/data
+        target: /data
+        type: bind
+  socket-proxy:
+    container_name: docker-socket-proxy
     deploy:
       resources:
         limits:
           memory: 64M
-
-  # 2. Traefik (The Gateway)
-  traefik:
-    image: traefik:v3.6
-    container_name: traefik
-    restart: unless-stopped
     environment:
-      - DOCKER_API_VERSION=1.50 # Latest version supported by docker-socket-proxy
-    security_opt:
-      - no-new-privileges=true
-    ports:
-      - target: 80
-        published: 80
-        protocol: tcp
-        mode: host
-      - target: 443
-        published: 443
-        protocol: tcp
-        mode: host
+      CONTAINERS: 1
+    image: tecnativa/docker-socket-proxy
     networks:
-      - proxy
-      - docker-socket
+      docker-socket: null
+    restart: unless-stopped
     volumes:
-      # Note: We map to /data/acme.json to match the reference style,
-      # but sticking to your existing /acme.json is fine too.
-      # Let's keep your path to avoid confusion:
-      - ./traefik/acme.json:/acme.json
-      - ./traefik/logs:/var/log/traefik
+      - bind:
+          create_host_path: true
+        read_only: true
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
+        type: bind
+  stremio:
+    build:
+      context: /home/user/Documents/homelab
+      dockerfile: Dockerfile
+    container_name: stremio-server
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        required: true
+    devices:
+      - permissions: rwm
+        source: /dev/dri
+        target: /dev/dri
+      - permissions: rwm
+        source: /dev/kfd
+        target: /dev/kfd
+    environment:
+      AUTO_SERVER_URL: 0
+      DRI_NAME: renderD128
+      HOST: 0.0.0.0
+      IPADDRESS: 0.0.0.0
+      LIBVA_DRIVER_NAME: radeonsi
+      NO_CORS: 1
+      NODE_OPTIONS: --max-old-space-size=8192
+      SERVER_URL: https://${STREMIO_DOMAIN}
+      STREMIO_ADDR: 0.0.0.0
+      XDG_RUNTIME_DIR: /tmp
+    group_add:
+      - "44"
+      - "992"
+    image: my-stremio-amd:latest
+    network_mode: service:gluetun
+    restart: unless-stopped
+    volumes:
+      - bind:
+          create_host_path: true
+        source: /home/user/Documents/homelab/stremio-data
+        target: /root/.stremio-server
+        type: bind
+  traefik:
     command:
       - --api.dashboard=true
       - --providers.docker=true
@@ -51,345 +337,114 @@ services:
       - --providers.docker.exposedbydefault=false
       - --entrypoints.web.address=:80
       - --entrypoints.websecure.address=:443
-
-      # HTTP -> HTTPS Redirect
       - --entrypoints.web.http.redirections.entryPoint.to=websecure
       - --entrypoints.web.http.redirections.entryPoint.scheme=https
-
       - --entrypoints.websecure.forwardedheaders.trustedips=127.0.0.1/32,172.16.0.0/12,192.168.0.0/16
-
-      # --- CHANGED: Let's Encrypt Resolver (Matches your reference) ---
-      # We renamed 'myresolver' to 'letsencrypt'
-      # --- Use HTTP Challenge instead of TLS ---
       - --certificatesresolvers.letsencrypt.acme.httpchallenge=true
       - --certificatesresolvers.letsencrypt.acme.httpchallenge.entrypoint=web
       - --certificatesresolvers.letsencrypt.acme.email=${EMAIL}
       - --certificatesresolvers.letsencrypt.acme.storage=/acme.json
-
-      # Logging
       - --accesslog=true
       - --log.level=DEBUG
       - --accesslog.filepath=/var/log/traefik/access.log
-
-      # CrowdSec Plugin
       - --experimental.plugins.bouncer.modulename=github.com/maxlerebourg/crowdsec-bouncer-traefik-plugin
       - --experimental.plugins.bouncer.version=v1.3.3
+    container_name: traefik
     deploy:
       resources:
         limits:
           memory: 256M
+    environment:
+      - DOCKER_API_VERSION=1.50
+    image: traefik:v3.6
     labels:
-      - "traefik.enable=true"
-      - "traefik.http.routers.api.rule=Host(`${DOMAIN:?Domain not set}`) && (PathPrefix(`/dashboard`) || PathPrefix(`/api`))"
-      - "traefik.http.routers.api.service=api@internal"
-      - "traefik.http.routers.api.entrypoints=websecure"
-
-      # --- CHANGED: Use the new resolver name ---
-      - "traefik.http.routers.api.tls=true"
-      - "traefik.http.routers.api.tls.certresolver=letsencrypt"
-
-      # Middlewares (Auth, CrowdSec, Headers, etc)
-      - "traefik.http.middlewares.auth.basicauth.users=${TRAEFIK_BASIC_AUTH_USERS?Traefik basic auth users not set}"
-
-      - "traefik.http.middlewares.crowdsec.plugin.bouncer.enabled=true"
-      - "traefik.http.middlewares.crowdsec.plugin.bouncer.crowdsecLapiHost=crowdsec:8080"
-      - "traefik.http.middlewares.crowdsec.plugin.bouncer.crowdsecLapiKey=${CROWDSEC_API_KEY:?CrowdSec API key not set}"
-
-      - "traefik.http.middlewares.sec-headers.headers.browserXssFilter=true"
-      - "traefik.http.middlewares.sec-headers.headers.contentTypeNosniff=true"
-      - "traefik.http.middlewares.sec-headers.headers.forceSTSHeader=true"
-      - "traefik.http.middlewares.sec-headers.headers.stsSeconds=31536000"
-      - "traefik.http.middlewares.sec-headers.headers.frameDeny=true"
-
-      - "traefik.http.middlewares.ratelimit.ratelimit.average=20"
-      - "traefik.http.middlewares.ratelimit.ratelimit.burst=50"
-
-      - "traefik.http.routers.api.middlewares=crowdsec,ratelimit,sec-headers,auth" #
-      # - "traefik.http.routers.api.middlewares=ratelimit,sec-headers"
-
-  # 3. CrowdSec (The Brains/IDS)
-  crowdsec:
-    image: crowdsecurity/crowdsec
-    container_name: crowdsec
-    restart: unless-stopped
-    environment:
-      - COLLECTIONS=crowdsecurity/traefik crowdsecurity/http-cve
-    volumes:
-      - ./traefik/logs:/var/log/traefik:ro
-      - ./crowdsec/data:/var/lib/crowdsec/data
-      - ./crowdsec/config:/etc/crowdsec
+      - traefik.enable=true
+      - traefik.http.routers.api.rule=Host(`${DOMAIN:?Domain not set}`) && (PathPrefix(`/dashboard`) || PathPrefix(`/api`))
+      - traefik.http.routers.api.service=api@internal
+      - traefik.http.routers.api.entrypoints=websecure
+      - traefik.http.routers.api.tls=true
+      - traefik.http.routers.api.tls.certresolver=letsencrypt
+      - traefik.http.middlewares.auth.basicauth.users=${TRAEFIK_BASIC_AUTH_USERS?Traefik basic auth users not set}
+      - traefik.http.middlewares.crowdsec.plugin.bouncer.enabled=true
+      - traefik.http.middlewares.crowdsec.plugin.bouncer.crowdsecLapiHost=crowdsec:8080
+      - traefik.http.middlewares.crowdsec.plugin.bouncer.crowdsecLapiKey=${CROWDSEC_API_KEY:?CrowdSec API key not set}
+      - traefik.http.middlewares.sec-headers.headers.browserXssFilter=true
+      - traefik.http.middlewares.sec-headers.headers.contentTypeNosniff=true
+      - traefik.http.middlewares.sec-headers.headers.forceSTSHeader=true
+      - traefik.http.middlewares.sec-headers.headers.stsSeconds=31536000
+      - traefik.http.middlewares.sec-headers.headers.frameDeny=true
+      - traefik.http.middlewares.ratelimit.ratelimit.average=20
+      - traefik.http.middlewares.ratelimit.ratelimit.burst=50
+      - traefik.http.routers.api.middlewares=crowdsec,ratelimit,sec-headers,auth
     networks:
-      - proxy
-    deploy:
-      resources:
-        limits:
-          memory: 256M
-
-  # 5. Test Service (WhoAmI)
-  whoami:
-    image: traefik/whoami
-    container_name: whoami
-    restart: unless-stopped
-    networks:
-      - proxy  # Must be on the same network as Traefik
-    labels:
-      - "traefik.enable=true"
-      # This creates: whoami.yourdomain.ddns.net
-      - "traefik.http.routers.whoami.rule=Host(`${DOMAIN:?Domain not set}`) && PathPrefix(`/whoami`)"
-      - "traefik.http.routers.whoami.entrypoints=websecure"
-      - "traefik.http.routers.whoami.tls.certresolver=letsencrypt"
-      
-      # Use the same security chain we built earlier
-      - "traefik.http.routers.whoami.middlewares=crowdsec,ratelimit,sec-headers,auth"
-      
-      # Tell Traefik which port the container uses internally
-      - "traefik.http.services.whoami.loadbalancer.server.port=80"
-  # 6. DuckDNS middle service
-  duckdns:
-    image: linuxserver/duckdns
-    container_name: duckdns
-    restart: unless-stopped
-    environment:
-      SUBDOMAINS: "${DUCKDNS_SUBDOMAINS:?DuckDNS subdomains not set}" # Pick a unique name
-      TOKEN: "${DUCKDNS_TOKEN:?DuckDNS token not set}"     # Get this from duckdns.org
-  # 7. Stremio Service
-  stremio:
-    # BUILD YOUR CUSTOM IMAGE
-    build: .
-    image: my-stremio-amd:latest
-    container_name: stremio-server
-    restart: unless-stopped
-    group_add:
-     - "44"
-     - "992"
-    # HARDWARE ACCESS
-    devices:
-      - /dev/dri:/dev/dri
-      - /dev/kfd:/dev/kfd
-
-    # ENVIRONMENT VARIABLES
-    environment:
-      NO_CORS: 1
-      AUTO_SERVER_URL: 0
-      # IPADDRESS: 0.0.0.0
-      SERVER_URL: https://${STREAMING_DOMAIN}
-      LIBVA_DRIVER_NAME: radeonsi
-      DRI_NAME: renderD128
-      # ADD THIS LINE:
-      XDG_RUNTIME_DIR: /tmp
-      NODE_OPTIONS: --max-old-space-size=8192
-    # NETWORK
-    # Connect through the gluetun service in this Compose file.
-    # All ports need to be accessed through that service
-    network_mode: "service:gluetun"
-
-    # STORAGE
-    volumes:
-      - ./stremio-data:/root/.stremio-server
-
-    # labels:
-    #   - "traefik.enable=true"
-      
-    #   # 1. Router for the Web UI (What you see in the browser)
-    #   - "traefik.http.routers.stremio-web.rule=Host(`${STREMIO_DOMAIN:?Domain not set}`)"
-    #   - "traefik.http.routers.stremio-web.entrypoints=websecure" 
-    #   - "traefik.http.routers.stremio-web.tls.certresolver=letsencrypt" 
-    #   # ADD THIS LINE: Tell the web router to use the web service
-    #   - "traefik.http.routers.stremio-web.service=stremio-web"
-    #   - "traefik.http.services.stremio-web.loadbalancer.server.port=8080"
-      
-    #   # 2. Router for the Streaming API (The engine under the hood)
-    #   - "traefik.http.routers.stremio-api.rule=Host(`${STREAMING_DOMAIN:?Domain not set}`)"
-    #   - "traefik.http.routers.stremio-api.entrypoints=websecure"
-    #   - "traefik.http.routers.stremio-api.tls.certresolver=letsencrypt"
-    #   # ADD THIS LINE: Tell the API router to use the API service
-    #   - "traefik.http.routers.stremio-api.service=stremio-api"
-    #   - "traefik.http.services.stremio-api.loadbalancer.server.port=11470"
-    depends_on:
-      gluetun:
-        condition: service_healthy
-
-  # 8. Wireguard
-  wg-easy:
-    image: ghcr.io/wg-easy/wg-easy
-    container_name: wg-easy
-    environment:
-      # ⚠️ IMPORTANT: This must be your PUBLIC domain so the VPN knows where to connect
-      WG_HOST: "${DOMAIN:?Domain not set}"
-      PASSWORD_HASH: "${WG_PASSWORD_HASH:?Wireguard password hash not set}"  # Change this to something simple
-      WG_PORT: 51820
-      WG_DEFAULT_ADDRESS: "10.8.0.x"
-      WG_DEFAULT_DNS: "${LOCAL_DNS_IP}"
-    volumes:
-      - ./wireguard:/etc/wireguard
+      docker-socket: null
+      proxy: null
     ports:
-      - "51820:51820/udp"   # The VPN Tunnel (Must be open on Router)
-      - "51821:51821/tcp"   # The Admin Web UI (For local setup only)
+      - mode: host
+        protocol: tcp
+        published: 80
+        target: 80
+      - mode: host
+        protocol: tcp
+        published: 443
+        target: 443
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges=true
+    volumes:
+      - bind:
+          create_host_path: true
+        source: /home/user/Documents/homelab/traefik/acme.json
+        target: /acme.json
+        type: bind
+      - bind:
+          create_host_path: true
+        source: /home/user/Documents/homelab/traefik/logs
+        target: /var/log/traefik
+        type: bind
+  wg-easy:
     cap_add:
       - NET_ADMIN
       - SYS_MODULE
+    container_name: wg-easy
+    environment:
+      PASSWORD_HASH: ${WG_PASSWORD_HASH:?Wireguard password hash not set}
+      WG_DEFAULT_ADDRESS: 10.8.0.x
+      WG_DEFAULT_DNS: ${LOCAL_DNS_IP}
+      WG_HOST: ${DOMAIN:?Domain not set}
+      WG_PORT: 51820
+    image: ghcr.io/wg-easy/wg-easy
+    networks:
+      default: null
+    ports:
+      - mode: ingress
+        protocol: udp
+        published: "51820"
+        target: 51820
+      - mode: ingress
+        protocol: tcp
+        published: "51821"
+        target: 51821
+    restart: unless-stopped
     sysctls:
       - net.ipv4.ip_forward=1
       - net.ipv4.conf.all.src_valid_mark=1
-  # 9. The "Secret Exit" (Free VPN via Gluetun)
-  gluetun:
-    image: qmcgaw/gluetun:latest
-    container_name: gluetun
-    cap_add:
-      - NET_ADMIN
-    networks:
-      - proxy
-    devices:
-      - /dev/net/tun:/dev/net/tun
     volumes:
-      - ./windscribe.ovpn:/gluetun/custom.conf:ro
-    extra_hosts:
-      - "example.duckdns.org:192.168.1.100"
-    ports:
-    #   # --- UPDATED: REPLACED PORT 7000 WITH 9117 AND 3000 ---
-    #   - "11470:11470" # Stremio
-      - "9117:9117"   # Jackett Dashboard
-    #   - "3000:3000"   # Stremio-Jackett Addon
-    #   - "8191:8191"   # FlareSolverr
-    environment:
-      # DOT: off
-      VPN_SERVICE_PROVIDER: custom
-      VPN_TYPE: openvpn
-      # --- ADD THIS LINE ---
-      OPENVPN_CUSTOM_CONFIG: "/gluetun/custom.conf"
-
-      # --- NEW OPENVPN VARIABLES ---
-      OPENVPN_USER: ${WINDSCRIBE_OPENVPN_USER}
-      OPENVPN_PASSWORD: ${WINDSCRIBE_OPENVPN_PASSWORD}
-
-      FIREWALL_OUTBOUND_SUBNETS: 127.0.0.1/32,172.16.0.0/12,192.168.0.0/16,239.255.255.250/32
-      FIREWALL_INPUT_PORTS: 11470,9117,3000,8191
-      GLUETUN_FAMILY: ipv4
-    restart: always
+      - bind:
+          create_host_path: true
+        source: /home/user/Documents/homelab/wireguard
+        target: /etc/wireguard
+        type: bind
+  whoami:
+    container_name: whoami
+    image: traefik/whoami
     labels:
-      - "traefik.enable=true"
-      - "traefik.docker.network=proxy_network"
-
-      # --- 1. Router for the Web UI (Port 8080) ---
-      - "traefik.http.routers.stremio-web.rule=Host(`${STREMIO_DOMAIN:?Domain not set}`)"
-      - "traefik.http.routers.stremio-web.entrypoints=websecure"
-      - "traefik.http.routers.stremio-web.tls.certresolver=letsencrypt"
-      - "traefik.http.routers.stremio-web.service=stremio-web"
-      - "traefik.http.services.stremio-web.loadbalancer.server.port=8080"
-
-      # --- 2. Router for the Streaming API (Port 11470) ---
-      - "traefik.http.routers.stremio-api.rule=Host(`${STREAMING_DOMAIN:?Domain not set}`)"
-      - "traefik.http.routers.stremio-api.entrypoints=websecure"
-      - "traefik.http.routers.stremio-api.tls.certresolver=letsencrypt"
-      - "traefik.http.routers.stremio-api.service=stremio-api"
-      - "traefik.http.services.stremio-api.loadbalancer.server.port=11470"
-      
-      # Security & CORS Headers for the API so it stops rejecting the Web UI
-      - "traefik.http.middlewares.stremio-headers.headers.accessControlAllowMethods=GET,POST,OPTIONS"
-      - "traefik.http.middlewares.stremio-headers.headers.accessControlAllowOriginList=*"
-      - "traefik.http.middlewares.stremio-headers.headers.accessControlExposeHeaders=Content-Length,Content-Range"
-      - "traefik.http.middlewares.stremio-headers.headers.accessControlAllowHeaders=Content-Type,Range"
-      - "traefik.http.middlewares.stremio-headers.headers.accessControlMaxAge=100"
-      - "traefik.http.middlewares.stremio-headers.headers.addVaryHeader=true"
-
-      # Apply headers to the API router
-      - "traefik.http.routers.stremio-api.middlewares=stremio-headers"
-
-  # --- THE LIGHTWEIGHT DATABASE ---
-  flaresolverr:
-    image: ghcr.io/flaresolverr/flaresolverr:latest
-    container_name: flaresolverr
-    network_mode: "service:gluetun"
-    environment:
-      - LOG_LEVEL=info
-      - TZ=Etc/UTC
-    restart: unless-stopped
-  jackett:
-    image: lscr.io/linuxserver/jackett:latest
-    container_name: jackett
-    network_mode: "service:gluetun" # Routes traffic through your VPN
-    environment:
-      - PUID=1000
-      - PGID=1000
-      - TZ=Etc/UTC
-    volumes:
-      - ./jackett-data:/config
-    restart: unless-stopped
-
-  comet:
-    image: g0ldyy/comet:latest
-    container_name: comet
-    restart: unless-stopped
+      - traefik.enable=true
+      - traefik.http.routers.whoami.rule=Host(`${DOMAIN:?Domain not set}`) && PathPrefix(`/whoami`)
+      - traefik.http.routers.whoami.entrypoints=websecure
+      - traefik.http.routers.whoami.tls.certresolver=letsencrypt
+      - traefik.http.routers.whoami.middlewares=crowdsec,ratelimit,sec-headers,auth
+      - traefik.http.services.whoami.loadbalancer.server.port=80
     networks:
-      - proxy
-    environment:
-      - FASTAPI_HOST=0.0.0.0
-      - FASTAPI_PORT=3000
-      - DATABASE_PATH=/app/data/comet.db
-      - INDEXER_MANAGER_TYPE=jackett  # or 'prowlarr'
-      - INDEXER_MANAGER_URL=http://gluetun:9117
-      - INDEXER_MANAGER_API_KEY=${INDEXER_MANAGER_API_KEY}
-      - INDEXER_MANAGER_INDEXERS=["1337x", "torrentgalaxyclone", "yts", "mejortorrent", "divxtotal"]
-    volumes:
-      - ./comet-data:/app/data
-    labels:
-      - "traefik.enable=true"
-      - "traefik.http.routers.comet.rule=Host(`${STREMIO_JACKETT_DOMAIN:?Domain not set}`)"
-      - "traefik.http.routers.comet.entrypoints=websecure"
-      - "traefik.http.routers.comet.tls.certresolver=letsencrypt"
-      - "traefik.http.services.comet.loadbalancer.server.port=3000"
-
-  adguardhome:
-    image: adguard/adguardhome
-    container_name: adguardhome
+      proxy: null
     restart: unless-stopped
-    # Switch BACK to bridge mode for a moment to force the port
-    networks:
-      - proxy
-    ports:
-      - "53:53/tcp"
-      - "53:53/udp"
-      - "3001:3000/tcp" # Used ONLY for the initial setup wizard
-      - "3002:80/tcp"   # Used for the dashboard AFTER setup is complete
-    volumes:
-      - ./adguard/work:/opt/adguardhome/work
-      - ./adguard/conf:/opt/adguardhome/conf
-
-  # 10. Homepage (Local Dashboard & Container Visualizer)
-  homepage:
-    image: ghcr.io/gethomepage/homepage:latest
-    container_name: homepage
-    restart: unless-stopped
-    # We map to a local port. Since 3000, 3001, and 3002 are used, let's use 3005.
-    ports:
-      - "3005:3000"
-    volumes:
-      - ./homepage/config:/app/config # This is where you'll define your links/bookmarks
-    networks:
-      - proxy
-      - docker-socket # Required so it can securely talk to your socket-proxy
-    # We intentionally leave out Traefik labels so it stays strictly on the local network!
-    environment:
-    # Replace 192.168.1.100 with the actual local IP of your server
-      - HOMEPAGE_ALLOWED_HOSTS=192.168.1.100:3005
-
-  portainer:
-    image: portainer/portainer-ce:latest
-    container_name: portainer
-    restart: unless-stopped
-    ports:
-      - "9000:9000"
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
-      - ./portainer/data:/data
-    networks:
-      - proxy
-      - docker-socket
-    # We intentionally leave out Traefik labels so it stays strictly on the local network!
-
-networks:
-  proxy:
-    name: proxy_network
-  docker-socket:
-    internal: true
