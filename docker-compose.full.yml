@@ -306,6 +306,10 @@ services:
         pricehist fetch yahoo 0P0001XF40.F -s 2026-03-01 -o beancount --fmt-base MSCIG > /app/data/prices.bean;
         pricehist fetch yahoo 0P0000XR9M.F -s 2026-03-01 -o beancount --fmt-base VSC >> /app/data/prices.bean;
         pricehist fetch yahoo 0P00000RN9.F -s 2026-03-01 -o beancount --fmt-base VEU >> /app/data/prices.bean;
+
+        # Give ownership of the generated file back to user 'user'
+        chown 1000:1000 /app/data/prices.bean;
+
         echo 'Fetch cycle finished. Sleeping for 24 hours...';
         sleep 86400;
       done "
