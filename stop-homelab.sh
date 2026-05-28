@@ -7,6 +7,7 @@ COMPOSE_FILES=(
   -f docker-compose.vpn.yml
   -f docker-compose.media.yml
   -f docker-compose.home.yml
+  -f docker-compose.services.yml
 )
 
 # 3. Start the homelab
