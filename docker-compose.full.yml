@@ -42,6 +42,31 @@ services:
         source: /home/user/Documents/homelab/adguard/conf
         target: /opt/adguardhome/conf
         type: bind
+  baobab-web:
+    build:
+      context: /home/user/Documents/homelab/baobab
+      dockerfile: Dockerfile
+    container_name: baobab-web
+    networks:
+      proxy: null
+    ports:
+      - mode: ingress
+        protocol: tcp
+        published: "5800"
+        target: 5800
+    restart: unless-stopped
+    volumes:
+      - bind:
+          create_host_path: true
+        source: /home/user/Documents/homelab/baobab/config
+        target: /config
+        type: bind
+      - bind:
+          create_host_path: true
+        read_only: true
+        source: /home/user/Documents/homelab
+        target: /storage
+        type: bind
   comet:
     container_name: comet
     environment:
@@ -96,6 +121,30 @@ services:
           create_host_path: true
         source: /home/user/Documents/homelab/crowdsec/config
         target: /etc/crowdsec
+        type: bind
+  doku:
+    container_name: doku
+    image: amerkurev/doku:latest
+    networks:
+      proxy: null
+    ports:
+      - mode: ingress
+        protocol: tcp
+        published: "9090"
+        target: 9090
+    restart: unless-stopped
+    volumes:
+      - bind:
+          create_host_path: true
+        read_only: true
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
+        type: bind
+      - bind:
+          create_host_path: true
+        read_only: true
+        source: /
+        target: /hostroot
         type: bind
   duckdns:
     container_name: duckdns
