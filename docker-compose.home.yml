@@ -42,7 +42,4 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./portainer/data:/data
-    networks:
-      - proxy
-      - docker-socket
     # We intentionally leave out Traefik labels so it stays strictly on the local network!

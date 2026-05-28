@@ -20,7 +20,7 @@ homepage/config/* filter=git-crypt diff=git-crypt
 *.ovpn filter=git-crypt diff=git-crypt
 
 # Encrypt .env files
-.env filter=git-crypt diff=git-crypt
+*.bean filter=git-crypt diff=git-crypt
 
 # Encrypt crowdsec local API credentials
 crowdsec/config/local_api_credentials.yaml filter=git-crypt diff=git-crypt

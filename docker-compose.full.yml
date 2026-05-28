@@ -106,6 +106,35 @@ services:
     networks:
       default: null
     restart: unless-stopped
+  fava:
+    container_name: fava
+    depends_on:
+      price-fetcher:
+        condition: service_started
+        required: true
+        restart: true
+    environment:
+      - BEANCOUNT_FILE=/app/data/main.bean
+      - ACCS_FILE=/app/data/accounts.bean
+    image: yegle/fava
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.fava.rule=Host(`${FAVA_DOMAIN:?Fava domain not set}`)
+      - traefik.http.routers.fava.entrypoints=websecure
+      - traefik.http.routers.fava.tls.certresolver=letsencrypt
+      - traefik.http.services.fava.loadbalancer.server.port=5000
+      - traefik.http.middlewares.fava-local-only.ipallowlist.sourcerange=127.0.0.1/32,192.168.0.0/16,10.8.0.0/24,172.16.0.0/12
+      - traefik.http.routers.fava.middlewares=fava-local-only,auth,sec-headers,crowdsec
+    networks:
+      proxy: null
+    restart: unless-stopped
+    volumes:
+      - bind:
+          create_host_path: true
+        source: /home/user/Documents/homelab/bean_folder
+        target: /app/data
+        type: bind
+    working_dir: /app/data
   flaresolverr:
     container_name: flaresolverr
     depends_on:
@@ -252,8 +281,7 @@ services:
     container_name: portainer
     image: portainer/portainer-ce:latest
     networks:
-      docker-socket: null
-      proxy: null
+      default: null
     ports:
       - mode: ingress
         protocol: tcp
@@ -270,6 +298,27 @@ services:
           create_host_path: true
         source: /home/user/Documents/homelab/portainer/data
         target: /data
+        type: bind
+  price-fetcher:
+    command: |-
+      sh -c " pip install --no-cache-dir pricehist && while true; do
+        echo 'Fetching latest investment prices from Yahoo Finance...';
+        pricehist fetch yahoo 0P0001XF40.F -s 2026-03-01 -o beancount --fmt-base MSCIG > /app/data/prices.bean;
+        pricehist fetch yahoo 0P0000XR9M.F -s 2026-03-01 -o beancount --fmt-base VSC >> /app/data/prices.bean;
+        pricehist fetch yahoo 0P00000RN9.F -s 2026-03-01 -o beancount --fmt-base VEU >> /app/data/prices.bean;
+        echo 'Fetch cycle finished. Sleeping for 24 hours...';
+        sleep 86400;
+      done "
+    container_name: price-fetcher
+    image: python:3.11-slim
+    networks:
+      default: null
+    restart: unless-stopped
+    volumes:
+      - bind:
+          create_host_path: true
+        source: /home/user/Documents/homelab/bean_folder
+        target: /app/data
         type: bind
   socket-proxy:
     container_name: docker-socket-proxy
