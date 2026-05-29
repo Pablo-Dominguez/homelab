@@ -64,7 +64,7 @@ services:
       - bind:
           create_host_path: true
         read_only: true
-        source: /home/user/Documents/homelab
+        source: /home/user/
         target: /storage
         type: bind
   comet:
@@ -170,6 +170,7 @@ services:
       - traefik.enable=true
       - traefik.http.routers.fava.rule=Host(`${FAVA_DOMAIN:?Fava domain not set}`)
       - traefik.http.routers.fava.entrypoints=websecure
+      - traefik.http.routers.fava.tls=true
       - traefik.http.routers.fava.tls.certresolver=letsencrypt
       - traefik.http.services.fava.loadbalancer.server.port=5000
       - traefik.http.middlewares.fava-local-only.ipallowlist.sourcerange=127.0.0.1/32,192.168.0.0/16,10.8.0.0/24,172.16.0.0/12

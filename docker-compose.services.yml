@@ -19,6 +19,7 @@ services:
       - traefik.enable=true
       - traefik.http.routers.fava.rule=Host(`${FAVA_DOMAIN:?Fava domain not set}`)
       - traefik.http.routers.fava.entrypoints=websecure
+      - traefik.http.routers.fava.tls=true
       - traefik.http.routers.fava.tls.certresolver=letsencrypt
       - traefik.http.services.fava.loadbalancer.server.port=5000
       # Traefik v3 IP AllowList restriction for Local LAN and WireGuard VPN ranges
