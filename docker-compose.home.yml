@@ -44,33 +44,35 @@ services:
       - ./portainer/data:/data
     # We intentionally leave out Traefik labels so it stays strictly on the local network!
   
-  baobab-web:
-    build:
-      context: /home/user/Documents/homelab/baobab
-      dockerfile: Dockerfile
-    container_name: baobab-web
-    networks:
-      proxy: null
-    ports:
-      - mode: ingress
-        protocol: tcp
-        published: "5800"
-        target: 5800
-    restart: unless-stopped
-    volumes:
-      # Mount the configuration folder to save your window settings
-      - bind:
-          create_host_path: true
-        source: /home/user/Documents/homelab/baobab/config
-        target: /config
-        type: bind
-      # Mount your homelab folder for Baobab to analyze
-      - bind:
-          create_host_path: true
-        read_only: true
-        source: /home/user/
-        target: /storage
-        type: bind
+  # baobab-web is temporarily disabled pending addition of Traefik reverse proxy
+  # and a scoped volume mount (replace /home/user/ with a specific subfolder).
+  # baobab-web:
+  #   build:
+  #     context: /home/user/Documents/homelab/baobab
+  #     dockerfile: Dockerfile
+  #   container_name: baobab-web
+  #   networks:
+  #     proxy: null
+  #   ports:
+  #     - mode: ingress
+  #       protocol: tcp
+  #       published: "5800"
+  #       target: 5800
+  #   restart: unless-stopped
+  #   volumes:
+  #     # Mount the configuration folder to save your window settings
+  #     - bind:
+  #         create_host_path: true
+  #       source: /home/user/Documents/homelab/baobab/config
+  #       target: /config
+  #       type: bind
+  #     # TODO: replace /home/user/ with a scoped path, e.g. /home/user/Documents/homelab
+  #     - bind:
+  #         create_host_path: true
+  #       read_only: true
+  #       source: /home/user/
+  #       target: /storage
+  #       type: bind
   
   doku:
     container_name: doku
@@ -84,7 +86,9 @@ services:
         target: 9090
     restart: unless-stopped
     volumes:
-      # Doku requires access to the host socket and host root to parse logs/overlay2
+      # Doku requires the Docker socket and the Docker data directory only.
+      # Mounting / would expose the entire host filesystem; /var/lib/docker is sufficient
+      # for doku to calculate layer and volume disk usage.
       - bind:
           create_host_path: true
         read_only: true
@@ -94,6 +98,6 @@ services:
       - bind:
           create_host_path: true
         read_only: true
-        source: /
-        target: /hostroot
+        source: /var/lib/docker
+        target: /hostroot/var/lib/docker
         type: bind

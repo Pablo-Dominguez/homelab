@@ -67,7 +67,7 @@ services:
 
       # Logging
       - --accesslog=true
-      - --log.level=DEBUG
+      - --log.level=WARN
       - --accesslog.filepath=/var/log/traefik/access.log
 
       # CrowdSec Plugin
