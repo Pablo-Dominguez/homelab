@@ -42,7 +42,62 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./portainer/data:/data
-    networks:
-      - proxy
-      - docker-socket
     # We intentionally leave out Traefik labels so it stays strictly on the local network!
+  
+  # baobab-web is temporarily disabled pending addition of Traefik reverse proxy
+  # and a scoped volume mount (replace /home/user/ with a specific subfolder).
+  # baobab-web:
+  #   build:
+  #     context: /home/user/Documents/homelab/baobab
+  #     dockerfile: Dockerfile
+  #   container_name: baobab-web
+  #   networks:
+  #     proxy: null
+  #   ports:
+  #     - mode: ingress
+  #       protocol: tcp
+  #       published: "5800"
+  #       target: 5800
+  #   restart: unless-stopped
+  #   volumes:
+  #     # Mount the configuration folder to save your window settings
+  #     - bind:
+  #         create_host_path: true
+  #       source: /home/user/Documents/homelab/baobab/config
+  #       target: /config
+  #       type: bind
+  #     # TODO: replace /home/user/ with a scoped path, e.g. /home/user/Documents/homelab
+  #     - bind:
+  #         create_host_path: true
+  #       read_only: true
+  #       source: /home/user/
+  #       target: /storage
+  #       type: bind
+  
+  doku:
+    container_name: doku
+    image: amerkurev/doku:latest
+    networks:
+      proxy: null
+    ports:
+      - mode: ingress
+        protocol: tcp
+        published: "9090"
+        target: 9090
+    restart: unless-stopped
+    volumes:
+      # Doku requires the Docker socket and the Docker data directory only.
+      # Mounting / would expose the entire host filesystem; /var/lib/docker is sufficient
+      # for doku to calculate layer and volume disk usage.
+      - bind:
+          create_host_path: true
+        read_only: true
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
+        type: bind
+      - bind:
+          create_host_path: true
+        read_only: true
+        source: /var/lib/docker
+        target: /hostroot/var/lib/docker
+        type: bind

@@ -109,7 +109,7 @@ services:
     networks:
       - proxy
     ports:
-      - "8081:8080" # local LAN only
+      - "8081:25600" # local LAN only
     environment:
       - SPRING_PROFILES_ACTIVE=prod
       - KOMGA_SERVER_BASE_URL=http://${LOCAL_DNS_IP}:8081
