@@ -1,4 +1,7 @@
 # .env
+.continue/
+.github/
+openspec/
 adguard/work/
 homepage/config/logs/
 logs/
