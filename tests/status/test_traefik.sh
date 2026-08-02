@@ -57,7 +57,7 @@ check_file_exists "$REPO_ROOT/traefik/acme.json"
 
 if [ "$SKIP_CONTAINER_CHECKS" = "1" ]; then
     log_skip "Traefik internal API — container checks disabled (remote mode)"
-elif docker_exec traefik wget -qO- --timeout=5 http://localhost:8080/api/rawdata 2>/dev/null | jq -e '.routers' > /dev/null 2>&1; then
+elif docker_http_get traefik 'http://localhost:8080/api/rawdata' | jq -e '.routers' > /dev/null 2>&1; then
     log_pass "Traefik internal API returns valid data"
 else
     log_fail "Traefik internal API not reachable"
@@ -67,7 +67,7 @@ log_info "Checking dashboard router middleware chain..."
 if [ "$SKIP_CONTAINER_CHECKS" = "1" ]; then
     log_skip "Dashboard middleware chain — container checks disabled (remote mode)"
 else
-    middlewares=$(docker_exec traefik wget -qO- --timeout=5 http://localhost:8080/api/http/routers/api@docker 2>/dev/null | jq -r '.middlewares[]?' 2>/dev/null)
+    middlewares=$(docker_http_get traefik 'http://localhost:8080/api/http/routers/api@docker' | jq -r '.middlewares[]?' 2>/dev/null)
     for mw in crowdsec ratelimit sec-headers auth; do
         if echo "$middlewares" | grep -q "$mw"; then
             log_pass "Dashboard router has '$mw' middleware"

@@ -15,8 +15,8 @@ host_ip=$(get_host_public_ip)
 vpn_ip=$(get_container_public_ip "gluetun")
 if [ -z "$host_ip" ]; then
     log_skip "Could not determine host public IP"
-elif [ -z "$vpn_ip" ]; then
-    log_skip "Could not determine gluetun public IP (curl/wget may not be available)"
+elif [ -z "$vpn_ip" ] || echo "$vpn_ip" | grep -qE 'exec failed|not found|unable to start'; then
+    log_skip "Could not determine gluetun public IP (no curl/wget in gluetun container)"
 else
     log_info "Host public IP: $host_ip"
     log_info "Gluetun public IP: $vpn_ip"

@@ -18,7 +18,7 @@ log_info "Checking Fava middleware chain..."
 if [ "$SKIP_CONTAINER_CHECKS" = "1" ]; then
     log_skip "Middleware chain — container checks disabled (remote mode)"
 else
-    fava_mw=$(docker_exec traefik wget -qO- --timeout=5 http://localhost:8080/api/http/routers/fava@docker 2>/dev/null | jq -r '.middlewares[]?' 2>/dev/null)
+    fava_mw=$(docker_http_get traefik 'http://localhost:8080/api/http/routers/fava@docker' | jq -r '.middlewares[]?' 2>/dev/null)
     for mw in fava-local-only auth sec-headers crowdsec; do
         echo "$fava_mw" | grep -q "$mw" && log_pass "Fava has '$mw' middleware" || log_fail "Fava missing '$mw' middleware"
     done
@@ -28,7 +28,7 @@ log_info "Checking IP allowlist ranges..."
 if [ "$SKIP_CONTAINER_CHECKS" = "1" ]; then
     log_skip "IP allowlist check — container checks disabled (remote mode)"
 else
-    ip_al=$(docker_exec traefik wget -qO- --timeout=5 http://localhost:8080/api/http/middlewares/fava-local-only@docker 2>/dev/null | jq -r '.ipAllowList.sourceRange[]?' 2>/dev/null)
+    ip_al=$(docker_http_get traefik 'http://localhost:8080/api/http/middlewares/fava-local-only@docker' | jq -r '.ipAllowList.sourceRange[]?' 2>/dev/null)
     for range in "127.0.0.1/32" "192.168.0.0/16" "10.8.0.0/24" "172.16.0.0/12"; do
         echo "$ip_al" | grep -qF "$range" && log_pass "  → Allowlisted: $range" || log_fail "  → MISSING: $range"
     done

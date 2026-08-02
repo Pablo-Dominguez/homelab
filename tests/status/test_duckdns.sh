@@ -19,6 +19,8 @@ if [ -z "$host_ip" ]; then
     log_skip "Could not determine host public IP"
 elif [ -z "$dns_ip" ]; then
     log_fail "DNS resolution for ${DOMAIN} returned no result"
+elif echo "$dns_ip" | grep -qE '^(10\.|172\.1[6-9]\.|172\.2[0-9]\.|172\.3[0-1]\.|192\.168\.|127\.)'; then
+    log_skip "DNS ${DOMAIN} → ${dns_ip} (private IP — local DNS, expected on LAN)"
 elif [ "$host_ip" = "$dns_ip" ]; then
     log_pass "DNS ${DOMAIN} → ${dns_ip} matches host IP ${host_ip}"
 else

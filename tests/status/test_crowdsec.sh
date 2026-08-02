@@ -131,7 +131,7 @@ if ! $CROWD_OK; then
 elif [ "$SKIP_CONTAINER_CHECKS" = "1" ]; then
     log_skip "Traefik bouncer check — container checks disabled (remote mode)"
 else
-    traefik_config=$(docker_exec traefik wget -qO- --timeout=5 http://localhost:8080/api/http/middlewares 2>/dev/null)
+    traefik_config=$(docker_http_get traefik 'http://localhost:8080/api/http/middlewares' 2>/dev/null)
     echo "$traefik_config" | grep -q 'crowdsec\|bouncer' && log_pass "Traefik CrowdSec bouncer configured" || log_fail "Traefik CrowdSec bouncer NOT found"
 fi
 

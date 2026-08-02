@@ -18,12 +18,10 @@ fi
 if [ "$SKIP_CONTAINER_CHECKS" = "1" ]; then
     log_skip "Socket proxy permission check — container checks disabled (remote mode)"
 else
-    if docker_exec traefik curl -s --connect-timeout 5 --max-time 10 \
-        'http://socket-proxy:2375/v1.50/images/json' 2>/dev/null | grep -q '403\|permission\|denied\|forbidden'; then
+    if docker_http_get traefik 'http://socket-proxy:2375/v1.50/images/json' | grep -q '403\|permission\|denied\|forbidden'; then
         log_pass "Socket proxy correctly denies IMAGES endpoint"
     else
-        img_resp=$(docker_exec traefik curl -s --connect-timeout 5 --max-time 10 \
-            'http://socket-proxy:2375/v1.50/images/json' 2>/dev/null | head -c 200)
+        img_resp=$(docker_http_get traefik 'http://socket-proxy:2375/v1.50/images/json' | head -c 200)
         if [ -z "$img_resp" ]; then
             log_pass "Socket proxy IMAGES endpoint returned empty (likely blocked)"
         else
@@ -35,8 +33,7 @@ fi
 if [ "$SKIP_CONTAINER_CHECKS" = "1" ]; then
     log_skip "Socket proxy CONTAINERS endpoint — container checks disabled (remote mode)"
 else
-    containers_resp=$(docker_exec traefik curl -s --connect-timeout 5 --max-time 10 \
-        'http://socket-proxy:2375/v1.50/containers/json' 2>/dev/null | head -c 100)
+    containers_resp=$(docker_http_get traefik 'http://socket-proxy:2375/v1.50/containers/json' | head -c 100)
     if echo "$containers_resp" | grep -q '\[{'; then
         log_pass "Socket proxy correctly allows CONTAINERS endpoint"
     else
