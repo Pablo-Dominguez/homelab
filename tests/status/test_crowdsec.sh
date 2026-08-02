@@ -62,8 +62,16 @@ fi
 log_info "Checking acquisition status..."
 if ! $CROWD_OK; then
     log_skip "Acquisition check — cannot access crowdsec container"
-elif docker_exec crowdsec cat /etc/crowdsec/acquis.yaml 2>/dev/null | grep -q 'traefik\|syslog'; then
-    log_pass "Acquisition config exists"
+else
+    acq_content=$(docker_exec crowdsec cat /etc/crowdsec/acquis.yaml 2>/dev/null)
+    if echo "$acq_content" | grep -q '/does/not/exist\|/dev/null'; then
+        log_fail "Acquisition config is a PLACEHOLDER — points to /does/not/exist!"
+        log_fail "  → CrowdSec is NOT parsing any logs. Fix crowdsec/config/acquis.yaml"
+    elif echo "$acq_content" | grep -qE 'traefik|access\.log|/var/log'; then
+        log_pass "Acquisition config points to Traefik logs"
+    else
+        log_skip "Acquisition config exists but target unclear"
+    fi
 fi
 
 log_info "Checking current decisions..."
