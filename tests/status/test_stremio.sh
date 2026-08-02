@@ -7,8 +7,8 @@ log_header "Stremio Server (Media Streaming)"
 
 check_container_running "stremio-server"
 check_http "http://${HOST_IP}:11470" "200"
-check_https "https://${STREAMING_DOMAIN}" "200"
-check_https "https://${STREMIO_DOMAIN}" "200"
+check_http_unauthorized "https://${STREAMING_DOMAIN}" "401"
+check_http_unauthorized "https://${STREMIO_DOMAIN}" "401"
 
 log_info "Checking CORS headers on streaming API..."
 check_header "https://${STREAMING_DOMAIN}" "access-control-allow-origin" "*"

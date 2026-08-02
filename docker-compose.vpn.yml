@@ -75,7 +75,7 @@ services:
       - "traefik.http.routers.stremio-web.tls.certresolver=letsencrypt"
       - "traefik.http.routers.stremio-web.service=stremio-web"
       - "traefik.http.services.stremio-web.loadbalancer.server.port=11470"
-      - "traefik.http.routers.stremio-web.middlewares=stremio-headers"
+      - "traefik.http.routers.stremio-web.middlewares=crowdsec,ratelimit,sec-headers,auth,stremio-headers"
 
       # --- 2. Router for the Streaming API (Port 11470) ---
       - "traefik.http.routers.stremio-api.rule=Host(`${STREAMING_DOMAIN:?Domain not set}`)"
@@ -92,5 +92,5 @@ services:
       - "traefik.http.middlewares.stremio-headers.headers.accessControlMaxAge=100"
       - "traefik.http.middlewares.stremio-headers.headers.addVaryHeader=true"
 
-      # Apply headers to the API router
-      - "traefik.http.routers.stremio-api.middlewares=stremio-headers"
+      # Apply security chain + headers to the API router
+      - "traefik.http.routers.stremio-api.middlewares=crowdsec,ratelimit,sec-headers,auth,stremio-headers"

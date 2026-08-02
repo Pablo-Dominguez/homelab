@@ -100,6 +100,7 @@ services:
       - "traefik.http.routers.comet.rule=Host(`${STREMIO_JACKETT_DOMAIN:?Domain not set}`)"
       - "traefik.http.routers.comet.entrypoints=websecure"
       - "traefik.http.routers.comet.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.comet.middlewares=crowdsec,ratelimit,sec-headers,auth"
       - "traefik.http.services.comet.loadbalancer.server.port=3000"
 
   komga:
