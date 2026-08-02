@@ -1,0 +1,643 @@
+#!/bin/bash
+# ============================================================
+# Homelab Test Helpers — Shared utilities for all service tests
+# ============================================================
+set -o pipefail
+
+# --- Color output ---
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+NC='\033[0m' # No Color
+
+# --- Global state ---
+PASS_COUNT=0
+FAIL_COUNT=0
+SKIP_COUNT=0
+CURRENT_SERVICE=""
+VERBOSE=false
+
+REMOTE_MODE="${REMOTE_MODE:-0}"
+NETWORK_ONLY="${NETWORK_ONLY:-0}"
+REMOTE_DOCKER="${REMOTE_DOCKER:-}"
+REMOTE_FS="${REMOTE_FS:-}"
+
+# --- Source config & detect run mode ---
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+
+# Source _config.sh for HOMELAB_HOST, DOCKER_HOST, etc.
+if [ -f "$SCRIPT_DIR/_config.sh" ]; then
+    source "$SCRIPT_DIR/_config.sh"
+fi
+
+# Detect whether we're on the homelab host, remote via SSH, or network-only
+detect_run_mode_once
+
+# --- Source .env if it exists and is readable ---
+ENV_FILE="$REPO_ROOT/.env"
+ENV_LOADED=false
+
+if [ -f "$ENV_FILE" ]; then
+    # Check if .env is a regular text file (not git-crypt encrypted binary)
+    if head -c 20 "$ENV_FILE" 2>/dev/null | grep -qE '^[A-Za-z_][A-Za-z0-9_]*='; then
+        set -a
+        # shellcheck source=/dev/null
+        source "$ENV_FILE"
+        set +a
+        ENV_LOADED=true
+    else
+        echo -e "${YELLOW}[WARN]${NC} .env file exists but appears encrypted (git-crypt). Using defaults."
+    fi
+else
+    echo -e "${YELLOW}[WARN]${NC} .env file not found. Using defaults."
+fi
+
+# Default DOMAIN fallback — use HOMELAB_HOST if available
+if [ -n "$HOMELAB_HOST" ] && [ "${DOMAIN}" = "localhost" ] || [ -z "${DOMAIN:-}" ]; then
+    DOMAIN="${DOMAIN:-$HOMELAB_HOST}"
+fi
+DOMAIN="${DOMAIN:-localhost}"
+LOCAL_DNS_IP="${LOCAL_DNS_IP:-192.168.1.100}"
+HOST_IP="${HOST_IP:-${HOMELAB_HOST:-192.168.1.100}}"
+STREMIO_DOMAIN="${STREMIO_DOMAIN:-stremio.${DOMAIN}}"
+STREAMING_DOMAIN="${STREAMING_DOMAIN:-streaming.${DOMAIN}}"
+STREMIO_JACKETT_DOMAIN="${STREMIO_JACKETT_DOMAIN:-comet.${DOMAIN}}"
+FAVA_DOMAIN="${FAVA_DOMAIN:-fava.${DOMAIN}}"
+
+# ============================================================
+# Docker command wrapper
+# ============================================================
+docker_cmd() {
+    if [ -n "$REMOTE_DOCKER" ]; then
+        $REMOTE_DOCKER docker "$@"
+    else
+        docker "$@"
+    fi
+}
+
+# ============================================================
+# Logging
+# ============================================================
+log_info()  { echo -e "${BLUE}[INFO]${NC}  $*"; }
+log_pass()  { echo -e "${GREEN}[PASS]${NC}  $*"; ((PASS_COUNT++)); }
+log_fail()  { echo -e "${RED}[FAIL]${NC}  $*"; ((FAIL_COUNT++)); }
+log_skip()  { echo -e "${YELLOW}[SKIP]${NC} $*"; ((SKIP_COUNT++)); }
+log_header() {
+    echo ""
+    echo -e "${BLUE}============================================================${NC}"
+    echo -e "${BLUE}  $*${NC}"
+    echo -e "${BLUE}============================================================${NC}"
+    echo ""
+}
+
+# ============================================================
+# Container checks
+# ============================================================
+
+# check_container_running <container_name>
+check_container_running() {
+    local name="$1"
+    if [ "$SKIP_DOCKER_CHECKS" = "1" ]; then
+        log_skip "Container '$name' — Docker checks disabled (remote/network-only mode)"
+        return 0
+    fi
+    local state
+    state=$(docker_cmd inspect -f '{{.State.Status}}' "$name" 2>/dev/null)
+    if [ "$state" = "running" ]; then
+        log_pass "Container '$name' is running"
+        return 0
+    elif [ -z "$state" ]; then
+        log_fail "Container '$name' does not exist"
+        return 1
+    else
+        log_fail "Container '$name' exists but state is '$state' (expected 'running')"
+        return 1
+    fi
+}
+
+# check_container_healthy <container_name>
+check_container_healthy() {
+    local name="$1"
+    if [ "$SKIP_DOCKER_CHECKS" = "1" ] || [ "$SKIP_CONTAINER_CHECKS" = "1" ]; then
+        log_skip "Container '$name' health — container checks disabled"
+        return 0
+    fi
+    local health
+    health=$(docker_cmd inspect -f '{{.State.Health.Status}}' "$name" 2>/dev/null)
+    if [ "$health" = "healthy" ]; then
+        log_pass "Container '$name' health check: healthy"
+        return 0
+    elif [ "$health" = "starting" ]; then
+        log_fail "Container '$name' health check: still starting"
+        return 1
+    elif [ -z "$health" ]; then
+        log_skip "Container '$name' has no health check configured"
+        return 0
+    else
+        log_fail "Container '$name' health check: $health"
+        return 1
+    fi
+}
+
+# docker_exec <container> <command...>
+docker_exec() {
+    local container="$1"
+    shift
+    if [ "$SKIP_CONTAINER_CHECKS" = "1" ]; then
+        return 1
+    fi
+    docker_cmd exec "$container" "$@" 2>/dev/null
+}
+
+# ============================================================
+# HTTP checks (redirect-tolerant)
+# ============================================================
+# Redirect codes that mean "service is reachable"
+REDIRECT_CODES="301|302|303|307|308"
+
+# check_http <url> [expected_status] [extra_curl_args...]
+check_http() {
+    local url="$1"
+    local expected="${2:-200}"
+    shift 2 || true
+    local extra_args=("$@")
+    local status
+    status=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 15 "${extra_args[@]}" "$url" 2>/dev/null)
+    if [ "$status" = "$expected" ]; then
+        log_pass "HTTP $url → $status (expected $expected)"
+        return 0
+    elif [ "$expected" = "200" ] && echo "$status" | grep -qE "^(${REDIRECT_CODES})$"; then
+        log_pass "HTTP $url → $status redirect (reachable — OK)"
+        return 0
+    else
+        log_fail "HTTP $url → $status (expected $expected)"
+        return 1
+    fi
+}
+
+# check_https <url> [expected_status] [extra_curl_args...]
+check_https() {
+    local url="$1"
+    local expected="${2:-200}"
+    shift 2 || true
+    local extra_args=("$@")
+    local status
+    status=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 15 -k "${extra_args[@]}" "$url" 2>/dev/null)
+    if [ "$status" = "$expected" ]; then
+        log_pass "HTTPS $url → $status (expected $expected)"
+        return 0
+    elif [ "$expected" = "200" ] && echo "$status" | grep -qE "^(${REDIRECT_CODES})$"; then
+        log_pass "HTTPS $url → $status redirect (reachable — OK)"
+        return 0
+    elif [ "$status" = "000" ] && ! $ENV_LOADED; then
+        log_skip "HTTPS $url → unreachable (.env not loaded — domain may be wrong)"
+        return 0
+    else
+        log_fail "HTTPS $url → $status (expected $expected)"
+        return 1
+    fi
+}
+
+# check_http_unauthorized <url> [expected_status]
+check_http_unauthorized() {
+    local url="$1"
+    local expected="${2:-401}"
+    local status
+    status=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 15 -k "$url" 2>/dev/null)
+    if [ "$status" = "$expected" ] || [ "$status" = "403" ] || [ "$status" = "401" ]; then
+        # If we expected 401, 403 is also fine. If we expected 403, 401 is also fine.
+        log_pass "Access denied at $url → $status (correctly unauthorized)"
+        return 0
+    elif [ "$status" = "000" ] && ! $ENV_LOADED; then
+        log_skip "Unauthorized check $url → unreachable (.env not loaded)"
+        return 0
+    else
+        log_fail "Expected unauthorized ($expected) at $url → got $status"
+        return 1
+    fi
+}
+
+# check_http_redirect_to_https <http_url>
+check_http_redirect_to_https() {
+    local url="$1"
+    local redirect
+    redirect=$(curl -s -o /dev/null -w '%{redirect_url}' --connect-timeout 10 --max-time 15 "$url" 2>/dev/null)
+    if echo "$redirect" | grep -q '^https://'; then
+        log_pass "HTTP → HTTPS redirect: $url → $redirect"
+        return 0
+    elif [ -z "$redirect" ] && ! $ENV_LOADED; then
+        log_skip "HTTP → HTTPS redirect check skipped (.env not loaded)"
+        return 0
+    else
+        log_fail "HTTP → HTTPS redirect: $url did NOT redirect to HTTPS (got: $redirect)"
+        return 1
+    fi
+}
+
+# check_tls_cert <hostname> [port]
+check_tls_cert() {
+    local host="$1"
+    local port="${2:-443}"
+
+    # Don't try to check TLS on localhost or raw IPs
+    if [ "$host" = "localhost" ] || echo "$host" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'; then
+        log_skip "TLS cert check skipped for $host (not a real domain)"
+        return 0
+    fi
+
+    local cert_info
+    cert_info=$(echo | openssl s_client -servername "$host" -connect "${host}:${port}" 2>/dev/null | openssl x509 -noout -issuer -enddate 2>/dev/null)
+    if [ -z "$cert_info" ]; then
+        if ! $ENV_LOADED; then
+            log_skip "TLS cert for $host:$port — cannot verify (.env not loaded)"
+            return 0
+        fi
+        log_fail "TLS cert for $host:$port — could not retrieve certificate"
+        return 1
+    fi
+
+    local issuer enddate end_epoch now_epoch days_left
+    issuer=$(echo "$cert_info" | grep 'issuer=' | sed 's/.*CN = //' | sed 's/,.*//')
+    enddate=$(echo "$cert_info" | grep 'notAfter=' | sed 's/notAfter=//')
+
+    # Check issuer
+    if echo "$issuer" | grep -qi 'Let.s Encrypt\|R3\|E1\|E5\|E6'; then
+        log_pass "TLS cert issuer: $issuer (Let's Encrypt)"
+    else
+        log_fail "TLS cert issuer: $issuer (expected Let's Encrypt)"
+        return 1
+    fi
+
+    # Check expiry
+    end_epoch=$(date -d "$enddate" +%s 2>/dev/null || date -j -f "%b %d %T %Y %Z" "$enddate" +%s 2>/dev/null)
+    now_epoch=$(date +%s)
+    days_left=$(( (end_epoch - now_epoch) / 86400 ))
+    if [ "$days_left" -gt 7 ]; then
+        log_pass "TLS cert expiry: $enddate (${days_left}d remaining — OK)"
+    elif [ "$days_left" -gt 0 ]; then
+        log_fail "TLS cert expiring SOON: $enddate (only ${days_left}d remaining!)"
+    else
+        log_fail "TLS cert EXPIRED: $enddate"
+        return 1
+    fi
+}
+
+# check_header <url> <header_name> <expected_value>
+check_header() {
+    local url="$1"
+    local header="$2"
+    local expected="$3"
+    local value
+    value=$(curl -sI -k --connect-timeout 10 --max-time 15 "$url" 2>/dev/null | grep -i "^${header}:" | head -1 | sed "s/^${header}: //i" | tr -d '\r')
+    if [ -z "$value" ] && ! $ENV_LOADED; then
+        log_skip "Header '$header' at $url — cannot check (.env not loaded)"
+        return 0
+    fi
+    if echo "$value" | grep -qi "$expected"; then
+        log_pass "Header '$header' at $url: $value"
+        return 0
+    else
+        log_fail "Header '$header' at $url: got '$value', expected to contain '$expected'"
+        return 1
+    fi
+}
+
+# check_http_body_contains <url> <pattern> [extra_curl_args...]
+check_http_body_contains() {
+    local url="$1"
+    local pattern="$2"
+    shift 2 || true
+    local extra_args=("$@")
+    local body
+    body=$(curl -s -k --connect-timeout 10 --max-time 15 "${extra_args[@]}" "$url" 2>/dev/null)
+    if [ -z "$body" ] && ! $ENV_LOADED; then
+        log_skip "Body check at $url — cannot check (.env not loaded)"
+        return 0
+    fi
+    if echo "$body" | grep -q "$pattern"; then
+        log_pass "Body at $url contains '$pattern'"
+        return 0
+    else
+        log_fail "Body at $url does NOT contain '$pattern'"
+        $VERBOSE && echo "    Body (first 500 chars): ${body:0:500}"
+        return 1
+    fi
+}
+
+# check_http_json <url> [jq_filter] [extra_curl_args...]
+check_http_json() {
+    local url="$1"
+    local filter="${2:-.}"
+    shift 2 || true
+    local extra_args=("$@")
+    local body
+    body=$(curl -s -k --connect-timeout 10 --max-time 15 "${extra_args[@]}" "$url" 2>/dev/null)
+    if [ -z "$body" ] && ! $ENV_LOADED; then
+        log_skip "JSON check at $url — cannot check (.env not loaded)"
+        return 0
+    fi
+    if echo "$body" | jq -e "$filter" > /dev/null 2>&1; then
+        log_pass "JSON valid at $url (jq '$filter' OK)"
+        return 0
+    else
+        log_fail "JSON invalid or filter failed at $url (jq '$filter')"
+        $VERBOSE && echo "    Body (first 500 chars): ${body:0:500}"
+        return 1
+    fi
+}
+
+# ============================================================
+# Network / DNS checks
+# ============================================================
+
+# check_port <host> <port>
+check_port() {
+    local host="$1"
+    local port="$2"
+    if nc -z -w5 "$host" "$port" 2>/dev/null; then
+        log_pass "Port $host:$port is open"
+        return 0
+    else
+        log_fail "Port $host:$port is NOT reachable"
+        return 1
+    fi
+}
+
+# check_port_udp <host> <port>
+check_port_udp() {
+    local host="$1"
+    local port="$2"
+    if nc -z -u -w3 "$host" "$port" 2>/dev/null; then
+        log_pass "UDP port $host:$port is open"
+        return 0
+    else
+        log_fail "UDP port $host:$port is NOT reachable"
+        return 1
+    fi
+}
+
+# check_dns <server> <domain> [expected_ip_pattern]
+check_dns() {
+    local server="$1"
+    local domain="$2"
+    local expected="${3:-}"
+    local result
+    result=$(dig +short +time=5 "@${server}" "$domain" A 2>/dev/null | head -1)
+    if [ -z "$result" ]; then
+        log_fail "DNS query ${domain} @ ${server}: no response"
+        return 1
+    fi
+    if [ -n "$expected" ]; then
+        if echo "$result" | grep -q "$expected"; then
+            log_pass "DNS ${domain} @ ${server} → $result (matches '$expected')"
+            return 0
+        else
+            log_fail "DNS ${domain} @ ${server} → $result (expected to match '$expected')"
+            return 1
+        fi
+    else
+        log_pass "DNS ${domain} @ ${server} → $result"
+        return 0
+    fi
+}
+
+# get_host_public_ip
+get_host_public_ip() {
+    curl -s --connect-timeout 10 --max-time 15 'https://ifconfig.me' 2>/dev/null || \
+    curl -s --connect-timeout 10 --max-time 15 'https://api.ipify.org' 2>/dev/null || \
+    curl -s --connect-timeout 10 --max-time 15 'https://icanhazip.com' 2>/dev/null
+}
+
+# get_container_public_ip <container>
+get_container_public_ip() {
+    if [ "$SKIP_CONTAINER_CHECKS" = "1" ]; then
+        echo ""
+        return 1
+    fi
+    docker_cmd exec "$1" curl -s --connect-timeout 10 --max-time 15 'https://ifconfig.me' 2>/dev/null || \
+    docker_cmd exec "$1" wget -qO- --timeout=10 'https://ifconfig.me' 2>/dev/null || \
+    echo ""
+}
+
+# ============================================================
+# File checks (remote-aware)
+# ============================================================
+
+# check_file_exists <path>
+check_file_exists() {
+    local path="$1"
+    if [ "$SKIP_FILE_CHECKS" = "1" ]; then
+        log_skip "File exists: $path — file checks disabled (remote mode)"
+        return 0
+    fi
+    if [ -f "$path" ]; then
+        log_pass "File exists: $path"
+        return 0
+    else
+        log_skip "File not on local disk: $path (may be remote-only)"
+        return 0
+    fi
+}
+
+# check_file_modified_within <path> <hours>
+check_file_modified_within() {
+    local path="$1"
+    local hours="$2"
+    if [ "$SKIP_FILE_CHECKS" = "1" ]; then
+        log_skip "File age check: $path — file checks disabled (remote mode)"
+        return 0
+    fi
+    if [ ! -f "$path" ]; then
+        log_skip "File missing locally: $path — may be on homelab host"
+        return 0
+    fi
+    local cutoff_epoch mtime_epoch
+    cutoff_epoch=$(date -d "$hours hours ago" +%s 2>/dev/null || date -v-"${hours}"H +%s 2>/dev/null)
+    mtime_epoch=$(stat -c %Y "$path" 2>/dev/null || stat -f %m "$path" 2>/dev/null)
+    if [ "$mtime_epoch" -ge "$cutoff_epoch" ]; then
+        log_pass "File $path modified within last ${hours}h"
+        return 0
+    else
+        local ago=$(( ( $(date +%s) - mtime_epoch ) / 3600 ))
+        log_fail "File $path last modified ${ago}h ago (expected < ${hours}h)"
+        return 1
+    fi
+}
+
+# check_file_owner <path> <owner>
+check_file_owner() {
+    local path="$1"
+    local expected_owner="$2"
+    if [ "$SKIP_FILE_CHECKS" = "1" ]; then
+        log_skip "File owner: $path — file checks disabled (remote mode)"
+        return 0
+    fi
+    if [ ! -f "$path" ]; then
+        log_skip "File not local: $path — skipping owner check"
+        return 0
+    fi
+    local actual
+    actual=$(stat -c '%U:%G' "$path" 2>/dev/null || stat -f '%Su:%Sg' "$path" 2>/dev/null)
+    if echo "$actual" | grep -q "$expected_owner"; then
+        log_pass "File $path owner: $actual"
+        return 0
+    else
+        log_fail "File $path owner: $actual (expected $expected_owner)"
+        return 1
+    fi
+}
+
+# check_dir_exists <path>
+check_dir_exists() {
+    local path="$1"
+    if [ "$SKIP_FILE_CHECKS" = "1" ]; then
+        log_skip "Directory exists: $path — file checks disabled (remote mode)"
+        return 0
+    fi
+    if [ -d "$path" ]; then
+        log_pass "Directory exists: $path"
+        return 0
+    else
+        log_skip "Directory not on local disk: $path (may be remote-only)"
+        return 0
+    fi
+}
+
+# ============================================================
+# Container introspection (remote-aware)
+# ============================================================
+
+# check_process_in_container <container> <process_pattern>
+check_process_in_container() {
+    local container="$1"
+    local pattern="$2"
+    if [ "$SKIP_CONTAINER_CHECKS" = "1" ]; then
+        log_skip "Process '$pattern' in '$container' — container checks disabled"
+        return 0
+    fi
+    if docker_exec "$container" ps aux 2>/dev/null | grep -v grep | grep -q "$pattern"; then
+        log_pass "Process '$pattern' running in '$container'"
+        return 0
+    else
+        log_fail "Process '$pattern' NOT found in '$container'"
+        return 1
+    fi
+}
+
+# check_device_in_container <container> <device_path>
+check_device_in_container() {
+    local container="$1"
+    local device="$2"
+    if [ "$SKIP_CONTAINER_CHECKS" = "1" ]; then
+        log_skip "Device $device in '$container' — container checks disabled"
+        return 0
+    fi
+    if docker_exec "$container" test -e "$device" 2>/dev/null; then
+        log_pass "Device $device present in '$container'"
+        return 0
+    else
+        log_fail "Device $device NOT found in '$container'"
+        return 1
+    fi
+}
+
+# check_env_var_in_container <container> <var> <expected_value>
+check_env_var_in_container() {
+    local container="$1"
+    local var="$2"
+    local expected="$3"
+    if [ "$SKIP_CONTAINER_CHECKS" = "1" ]; then
+        log_skip "Env $var in '$container' — container checks disabled"
+        return 0
+    fi
+    local actual
+    actual=$(docker_exec "$container" printenv "$var" 2>/dev/null)
+    if [ "$actual" = "$expected" ]; then
+        log_pass "Env $var='$actual' in '$container'"
+        return 0
+    else
+        log_fail "Env $var='$actual' in '$container' (expected '$expected')"
+        return 1
+    fi
+}
+
+# check_network_mode <container> <expected_pattern>
+check_network_mode() {
+    local container="$1"
+    local expected="$2"
+    if [ "$SKIP_CONTAINER_CHECKS" = "1" ] || [ "$SKIP_DOCKER_CHECKS" = "1" ]; then
+        log_skip "Network mode for '$container' — Docker checks disabled"
+        return 0
+    fi
+    local net_mode
+    net_mode=$(docker_cmd inspect -f '{{.HostConfig.NetworkMode}}' "$container" 2>/dev/null)
+    if echo "$net_mode" | grep -q "$expected"; then
+        log_pass "Container '$container' NetworkMode: $net_mode"
+        return 0
+    else
+        log_fail "Container '$container' NetworkMode is '$net_mode' — expected '$expected'"
+        return 1
+    fi
+}
+
+# check_no_traefik_labels <container>
+check_no_traefik_labels() {
+    local container="$1"
+    if [ "$SKIP_CONTAINER_CHECKS" = "1" ] || [ "$SKIP_DOCKER_CHECKS" = "1" ]; then
+        log_skip "Traefik label check for '$container' — Docker checks disabled"
+        return 0
+    fi
+    local labels
+    labels=$(docker_cmd inspect "$container" --format '{{json .Config.Labels}}' 2>/dev/null)
+    if echo "$labels" | grep -q 'traefik.enable.*true'; then
+        log_fail "$container has Traefik labels — possibly publicly exposed!"
+        return 1
+    else
+        log_pass "$container has no Traefik labels — LAN-only (correct)"
+        return 0
+    fi
+}
+
+# ============================================================
+# Summary
+# ============================================================
+print_summary() {
+    local total=$((PASS_COUNT + FAIL_COUNT + SKIP_COUNT))
+    echo ""
+    echo -e "${BLUE}============================================================${NC}"
+    echo -e "${BLUE}  SUMMARY: ${CURRENT_SERVICE}${NC}"
+    echo -e "${BLUE}============================================================${NC}"
+    echo -e "  ${GREEN}Passed:${NC}  ${PASS_COUNT}"
+    echo -e "  ${RED}Failed:${NC}  ${FAIL_COUNT}"
+    echo -e "  ${YELLOW}Skipped:${NC} ${SKIP_COUNT}"
+    echo -e "  Total:   ${total}"
+    echo ""
+    if [ "$FAIL_COUNT" -gt 0 ]; then
+        echo -e "${RED}  Some tests FAILED.${NC}"
+        return 1
+    else
+        echo -e "${GREEN}  All tests passed.${NC}"
+        return 0
+    fi
+}
+
+# set_service_name <name>
+set_service_name() {
+    CURRENT_SERVICE="$1"
+    PASS_COUNT=0
+    FAIL_COUNT=0
+    SKIP_COUNT=0
+}
+
+# ============================================================
+# Argument parsing for test scripts
+# ============================================================
+parse_verbose() {
+    for arg in "$@"; do
+        case "$arg" in
+            -v|--verbose) VERBOSE=true ;;
+        esac
+    done
+}

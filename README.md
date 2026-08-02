@@ -15,6 +15,7 @@
 - [Step 8: Post-Deployment Configuration](#step-8-post-deployment-configuration)
 - [Step 9: Service-Specific Setup](#step-9-service-specific-setup)
 - [Step 10: Accessing Services](#step-10-accessing-services)
+- [Testing](#testing)
 - [Troubleshooting](#troubleshooting)
 - [Migrating to a New Server](#migrating-to-a-new-server)
 
@@ -22,27 +23,29 @@
 
 ## Architecture Overview
 
-This stack comprises 14+ containerized services organized into functional layers:
+> **Full architecture documentation:** See [ARCHITECTURE.md](ARCHITECTURE.md) for detailed network topology, data flows, trust boundaries, volume mounts, and security layers.
+
+This stack comprises 16 containerized services organized into functional layers:
 
 | **Layer** | **Services** | **Purpose** |
 |-----------|-------------|-----------|
 | **Ingress & Security** | Traefik, Socket Proxy, CrowdSec | Reverse proxy, container isolation, threat detection |
-| **Streaming** | Stremio, Gluetun, FlareSolverr, Jackett, Comet | Media delivery with VPN anonymity |
-| **VPN & Networking** | WireGuard, Gluetun | Encrypted tunneling, remote access |
-| **DNS & Ad-Blocking** | AdGuard Home | DNS filtering, ad removal, DHCP (optional) |
-| **Dashboard & Management** | Homepage, Portainer | UI for services & container orchestration |
-| **Dynamic DNS** | DuckDNS | Persistent external hostname binding |
+| **VPN & Networking** | WireGuard, Gluetun, DuckDNS | Encrypted tunneling, remote access, DDNS |
+| **Streaming** | Stremio, FlareSolverr, Jackett, Comet, Komga | Media delivery with VPN anonymity + hardware transcoding |
+| **DNS & Ad-Blocking** | AdGuard Home | DNS filtering, ad removal |
+| **Dashboard & Management** | Homepage, Portainer, Doku | UI for services, container orchestration, disk usage |
+| **Financial** | Fava, Price Fetcher | Beancount ledger with automated price fetching |
 
 **Network Topology:**
 ```
 Internet (WAN)
     ↓
-    [Router - Port Forwarding: 80, 443, 51820]
+    [Router — Port Forwarding: 80, 443, 51820]
     ↓
-    [Host Machine - <LOCAL_SERVER_IP>]
-    ├─ [proxy] network (Traefik, services)
-    ├─ [docker-socket] network (Socket Proxy - internal only)
-    └─ [gluetun-vpn] network (Stremio, Jackett, FlareSolverr)
+    [Host Machine — ${LOCAL_DNS_IP:-192.168.1.100}]
+    ├── [proxy] network — Traefik, CrowdSec, public-facing services
+    ├── [docker-socket] network — Socket Proxy (internal only)
+    └── [gluetun] stack — Stremio, Jackett, FlareSolverr (VPN-routed)
 ```
 
 ---
@@ -627,6 +630,98 @@ http://<LOCAL_SERVER_IP>:<ADGUARD_DASHBOARD_PORT>   # AdGuard
 http://<LOCAL_SERVER_IP>:<PORTAINER_PORT>           # Portainer
 http://gluetun:9117                                 # Jackett (if in gluetun network)
 ```
+
+---
+
+## Testing
+
+The `tests/status/` directory contains a comprehensive service test suite that verifies every service is running, reachable, and correctly configured.
+
+### Quick Start
+
+```bash
+# On the homelab host itself
+bash tests/status/run_all.sh
+
+# From a laptop on the same network (network-only mode)
+HOMELAB_HOST=192.168.1.100 bash tests/status/run_all.sh
+
+# With verbose output
+bash tests/status/run_all.sh --verbose
+
+# Run a single service's tests
+bash tests/status/run_all.sh --service crowdsec
+bash tests/status/run_all.sh --service fava
+```
+
+### Remote Mode
+
+When running from a machine that isn't the homelab host (e.g., a development laptop on the same LAN), set `HOMELAB_HOST`:
+
+```bash
+HOMELAB_HOST=192.168.1.100 bash tests/status/run_all.sh
+```
+
+In remote mode:
+
+| Check type | Behavior |
+|------------|----------|
+| **Docker container checks** | Skipped (`docker exec` not available remotely) |
+| **File system checks** | Skipped (config files on homelab host) |
+| **HTTP/HTTPS checks** | Run against `HOMELAB_HOST` |
+| **DNS checks** | Run against `HOMELAB_HOST` (AdGuard) |
+| **Port checks** | Run against `HOMELAB_HOST` |
+
+**For full test coverage**, run on the homelab host or via SSH:
+
+```bash
+# SSH mode (requires key-based auth)
+HOMELAB_HOST=192.168.1.100 HOMELAB_SSH_USER=user bash tests/status/run_all.sh
+
+# Or install the test suite on the homelab host and run directly
+```
+
+**Important:** Without a decrypted `.env` file, TLS certificate checks and domain-name-based tests will be skipped. Decrypt `.env` first:
+
+```bash
+git-crypt unlock  # Requires your git-crypt key
+```
+
+### What Gets Tested
+
+| Test | Checks |
+|------|--------|
+| **Socket Proxy** | Container running, permissions restricted, internal-only network |
+| **Traefik** | Dashboard reachable, HTTP→HTTPS redirect, TLS certs (Let's Encrypt), security headers, rate limiting, middleware chain |
+| **CrowdSec** | LAPI reachable, collections loaded, scenarios active, **attack simulation** (SQLi, path traversal, Log4j, ThinkPHP CVE, bad user-agents) |
+| **DuckDNS** | Recent IP update logged, DNS resolution matches public IP |
+| **WireGuard** | UDP tunnel up, admin UI protected, client config present, VPN subnet configured |
+| **Gluetun** | OpenVPN running, **VPN IP masking verified** (container IP ≠ host IP), **DNS leak check**, kill switch firewall rules, published ports accessible |
+| **Stremio** | Web UI + streaming API reachable, CORS headers, **GPU passthrough & VA-API hardware transcoding verification**, ffmpeg codecs |
+| **FlareSolverr** | Runs through VPN, health endpoint responds, internet connectivity |
+| **Jackett** | Dashboard + API reachable, runs through VPN, indexers configured, VPN internet connectivity |
+| **Comet** | Manifest valid, catalog endpoint works, Jackett connectivity |
+| **Komga** | API reachable, libraries configured, books directory populated |
+| **AdGuard Home** | DNS resolution (UDP + TCP), **ad blocking verification** (real ad domains blocked, legitimate domains pass), admin dashboard, setup wizard exposure check |
+| **Homepage** | Dashboard reachable, **no public Traefik exposure**, config files present, Docker integration |
+| **Portainer** | Web UI reachable, **no public Traefik exposure**, Docker socket mounted, data directory present |
+| **Doku** | Web UI reachable, **no public Traefik exposure**, Docker socket + data mounted read-only |
+| **Fava** | **Unauthorized access blocked (401)**, IP allowlist verified (4 ranges), **full middleware chain audit** (fava-local-only, auth, sec-headers, crowdsec), TLS cert, bean files present |
+| **Price Fetcher** | Prices file updated within 25h, correct file ownership, valid Beancount format, expected fund tickers present |
+
+### Security-Focused Tests
+
+Several tests go beyond basic reachability:
+
+- **CrowdSec** sends actual attack payloads (SQL injection, path traversal, Log4j CVE, ThinkPHP CVE, scanner user-agents) and verifies CrowdSec detects them within 30 seconds
+- **Gluetun** compares the host's real public IP against the IP visible inside the VPN container — if they match, the VPN is leaking
+- **AdGuard** queries real ad/tracker domains and verifies they resolve to `0.0.0.0` while legitimate domains resolve normally
+- **Fava** verifies all four security layers are active and the IP allowlist contains all expected ranges
+- **LAN-only services** (Homepage, Portainer, Doku) are checked for the absence of Traefik labels — ensuring they aren't accidentally exposed to the internet
+
+### Test Status
+
+All tests are **read-only** — they inspect and query but never modify configuration or data. Safe to run on a live production homelab.
 
 ---
 
