@@ -2,7 +2,7 @@ services:
   # 1. The Socket Proxy (Security for your Docker engine)
   # Limits permits of whoever uses Docker.
   socket-proxy:
-    image: tecnativa/docker-socket-proxy
+    image: tecnativa/docker-socket-proxy:1.28
     container_name: docker-socket-proxy
     restart: unless-stopped
     volumes:
@@ -18,7 +18,7 @@ services:
 
   # 2. Traefik (The Gateway)
   traefik:
-    image: traefik:v3.6
+    image: traefik:v3.6.19
     container_name: traefik
     restart: unless-stopped
     environment:
@@ -108,7 +108,7 @@ services:
 
   # 3. CrowdSec (The Brains/IDS)
   crowdsec:
-    image: crowdsecurity/crowdsec
+    image: crowdsecurity/crowdsec:v1.7.8
     container_name: crowdsec
     restart: unless-stopped
     environment:

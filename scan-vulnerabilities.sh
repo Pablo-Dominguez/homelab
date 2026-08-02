@@ -4,10 +4,11 @@
 # Usage:
 #   ./scan-vulnerabilities.sh              # Scan all images
 #   ./scan-vulnerabilities.sh --update     # Update Trivy DB first, then scan
+#   ./scan-vulnerabilities.sh --json       # Output JSON (better for parsing)
 #   ./scan-vulnerabilities.sh -s grype     # Use grype instead of trivy (default: trivy)
 #
 # Requires: docker, trivy (or grype)
-# Writes:   SECURITY_CVE_TRACKER.md (append), vulnerabilities-report.txt (latest scan)
+# Writes:   vulnerabilities-report.txt (or .json), SECURITY_CVE_TRACKER.md
 
 set -euo pipefail
 
@@ -37,16 +38,26 @@ IMAGES=(
 )
 
 SCANNER="${SCANNER:-trivy}"
+OUTPUT_FORMAT="${OUTPUT_FORMAT:-table}"
 UPDATE_DB=false
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --update) UPDATE_DB=true ;;
     -s|--scanner) SCANNER="$2"; shift ;;
+    --json) OUTPUT_FORMAT="json" ;;
+    -o|--output) REPORT="$2"; shift ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
   shift
 done
+
+# Set report extension based on format
+if [[ "$OUTPUT_FORMAT" == "json" ]]; then
+  REPORT="${REPORT%.txt}"
+  REPORT="${REPORT%.json}"
+  REPORT="${REPORT}.json"
+fi
 
 echo "[*] CVE scan started: $DATE_TAG"
 echo "[*] Scanner: $SCANNER"
@@ -65,7 +76,7 @@ if [[ "$SCANNER" == "trivy" ]]; then
     echo "[*] Scanning $image..."
     docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
       aquasec/trivy:latest image --no-progress --scanners vuln --severity HIGH,CRITICAL \
-      --format table "$image" >> "$REPORT" 2>/dev/null || echo "Failed: $image" >> "$REPORT"
+      --format "$OUTPUT_FORMAT" "$image" >> "$REPORT" 2>/dev/null || echo "Failed: $image" >> "$REPORT"
     echo "" >> "$REPORT"
   done
 

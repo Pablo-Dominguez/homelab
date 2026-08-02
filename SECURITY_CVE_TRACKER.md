@@ -1,6 +1,6 @@
 # Security CVE Tracker — Homelab
 
-_Last scan: pending first run of `./scan-vulnerabilities.sh`_
+_Last scan: 2026-08-02_
 _Registry: updated by the periodic scan workflow (Section 4 below)_
 
 ---
@@ -15,7 +15,19 @@ This file is the persistent record of known vulnerabilities in the homelab conta
 
 | CVE ID | Severity | Affected Image | Affected Service | Detection Date | Status | Remediation / Notes |
 |--------|----------|----------------|------------------|----------------|--------|---------------------|
-| _(none yet — first scan pending)_ | | | | | | |
+| CVE-2026-40912 | HIGH | traefik:v3.6 (v3.6.8) | traefik | 2026-08-02 | ✅ Fixed | Auth bypass via StripPrefixRegex — upgraded to v3.6.19 |
+| CVE-2026-32305 | HIGH | traefik:v3.6 (v3.6.8) | traefik | 2026-08-02 | ✅ Fixed | mTLS bypass — upgraded to v3.6.19 |
+| CVE-2026-39858 | HIGH | traefik:v3.6 (v3.6.8) | traefik | 2026-08-02 | ✅ Fixed | Auth bypass via alias headers — upgraded to v3.6.19 |
+| CVE-2026-35051 | HIGH | traefik:v3.6 (v3.6.8) | traefik | 2026-08-02 | ✅ Fixed | Auth bypass in ForwardAuth — upgraded to v3.6.19 |
+| CVE-2026-48020 | HIGH | traefik:v3.6 (v3.6.8) | traefik | 2026-08-02 | ✅ Fixed | Auth bypass in StripPrefix — upgraded to v3.6.19 |
+| CVE-2026-29054 | HIGH | traefik:v3.6 (v3.6.8) | traefik | 2026-08-02 | ✅ Fixed | Info disclosure via Connection header — upgraded to v3.6.19 |
+| CVE-2026-26999 | HIGH | traefik:v3.6 (v3.6.8) | traefik | 2026-08-02 | ✅ Fixed | DoS via incomplete TLS handshake — upgraded to v3.6.19 |
+| CVE-2026-44982 | HIGH | crowdsecurity/crowdsec (v1.7.6) | crowdsec | 2026-08-02 | ✅ Fixed | AppSec drops request body for chunked/HTTP-2 — upgraded to v1.7.8 |
+| CVE-2025-68121 | CRITICAL | crowdsec, traefik (Go stdlib) | crowdsec, traefik | 2026-08-02 | ✅ Fixed | TLS cert validation bypass — both images upgraded |
+| CVE-2026-33186 | CRITICAL | All Go images (gRPC-Go) | crowdsec, traefik | 2026-08-02 | ✅ Fixed | gRPC auth bypass — both images upgraded |
+| CVE-2026-31789 | CRITICAL | All Alpine images (OpenSSL) | socket-proxy, crowdsec, traefik | 2026-08-02 | ✅ Fixed | OpenSSL heap buffer overflow — all three images upgraded |
+| CVE-2026-41567 | HIGH | Moby/Docker Engine (in traefik) | traefik | 2026-08-02 | 🔵 Accepted | Docker Engine ACE via malicious image — affects Docker client embedded in Traefik; LAN-only Docker API access mitigates |
+| CVE-2026-42306 | HIGH | Moby/Docker Engine (in traefik) | traefik | 2026-08-02 | 🔵 Accepted | Host file overwrite via race condition — same mitigation as CVE-2026-41567 |
 
 ---
 
@@ -23,7 +35,8 @@ This file is the persistent record of known vulnerabilities in the homelab conta
 
 | Date | Scanner | Images Scanned | High | Critical | Report |
 |------|---------|----------------|------|----------|--------|
-| _(pending)_ | trivy | 17 | — | — | `vulnerabilities-report.txt` |
+| 2026-08-02 | trivy | 17 | 17 | 3 | `vulnerabilities-report.txt` |
+| 2026-08-02 | — | — | — | — | **Remediated:** Traefik v3.6→v3.6.19, CrowdSec→v1.7.8, socket-proxy pinned to :1.28 |
 
 ---
 
@@ -33,17 +46,23 @@ These images use `:latest` or are not pinned — they are higher-risk and the tr
 
 | Image | Service | Notes |
 |-------|---------|-------|
-| `qmcgaw/gluetun:latest` | gluetun | VPN exit; updates frequently |
-| `ghcr.io/flaresolverr/flaresolverr:latest` | flaresolverr | Disabled in compose (commented out) |
-| `lscr.io/linuxserver/jackett:latest` | jackett | — |
-| `g0ldyy/comet:latest` | comet | — |
-| `gotson/komga:latest` | komga | — |
-| `adguard/adguardhome` | adguardhome | — |
-| `ghcr.io/gethomepage/homepage:latest` | homepage | — |
-| `portainer/portainer-ce:latest` | portainer | — |
-| `amerkurev/doku:latest` | doku | — |
-| `yegle/fava` | fava | — |
-| `python:3.11-slim` | price-fetcher | — |
+| `traefik:v3.6.19` | traefik | ✅ **Pinned 2026-08-02** — fixes 5 auth-bypass CVEs |
+| `crowdsecurity/crowdsec:v1.7.8` | crowdsec | ✅ **Pinned 2026-08-02** — fixes CVE-2026-44982, CVE-2025-68121 |
+| `tecnativa/docker-socket-proxy:1.28` | socket-proxy | ✅ **Pinned 2026-08-02** — newer Alpine base fixes OpenSSL CVE-2026-31789 |
+| `qmcgaw/gluetun:latest` | gluetun | ⚠️ Still unpinned — VPN exit; updates frequently |
+| `ghcr.io/flaresolverr/flaresolverr:latest` | flaresolverr | ⚠️ Disabled in compose (commented out) |
+| `lscr.io/linuxserver/jackett:latest` | jackett | ⚠️ Still unpinned |
+| `g0ldyy/comet:latest` | comet | ⚠️ Still unpinned |
+| `gotson/komga:latest` | komga | ⚠️ Still unpinned |
+| `adguard/adguardhome` | adguardhome | ⚠️ Still unpinned |
+| `ghcr.io/gethomepage/homepage:latest` | homepage | ⚠️ Still unpinned |
+| `portainer/portainer-ce:latest` | portainer | ⚠️ Still unpinned |
+| `amerkurev/doku:latest` | doku | ⚠️ Still unpinned |
+| `yegle/fava` | fava | ⚠️ Still unpinned |
+| `python:3.11-slim` | price-fetcher | ✅ Pinned (versioned tag) |
+| `ghcr.io/wg-easy/wg-easy` | wg-easy | ⚠️ Still unpinned |
+| `linuxserver/duckdns` | duckdns | ⚠️ Still unpinned |
+| `traefik/whoami` | whoami | ⚠️ Still unpinned — test service, low risk |
 
 ---
 

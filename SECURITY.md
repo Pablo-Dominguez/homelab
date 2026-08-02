@@ -129,4 +129,5 @@ Before uncommenting the service in `docker-compose.home.yml`:
 | Network exposure | 7 | 2 | 4 | 1 |
 | Traefik config | 5 | 2 | 3 | 0 |
 | Container hardening | 3 | 0 | 2 | 1 |
-| **Total** | **25** | **11** | **11** | **3** |
+| CVE scanning | 13 | 10 | 0 | 3 |
+| **Total** | **38** | **21** | **11** | **6** |
