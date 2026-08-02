@@ -48,7 +48,7 @@ These images use `:latest` or are not pinned — they are higher-risk and the tr
 |-------|---------|-------|
 | `traefik:v3.6.19` | traefik | ✅ **Pinned 2026-08-02** — fixes 5 auth-bypass CVEs |
 | `crowdsecurity/crowdsec:v1.7.8` | crowdsec | ✅ **Pinned 2026-08-02** — fixes CVE-2026-44982, CVE-2025-68121 |
-| `tecnativa/docker-socket-proxy:1.28` | socket-proxy | ✅ **Pinned 2026-08-02** — newer Alpine base fixes OpenSSL CVE-2026-31789 |
+| `tecnativa/docker-socket-proxy:v0.5.0` | socket-proxy | ✅ **Pinned 2026-08-02** — latest stable, newer Alpine base fixes OpenSSL CVE-2026-31789 |
 | `qmcgaw/gluetun:latest` | gluetun | ⚠️ Still unpinned — VPN exit; updates frequently |
 | `ghcr.io/flaresolverr/flaresolverr:latest` | flaresolverr | ⚠️ Disabled in compose (commented out) |
 | `lscr.io/linuxserver/jackett:latest` | jackett | ⚠️ Still unpinned |
