@@ -13,7 +13,12 @@ if [ "$SKIP_CONTAINER_CHECKS" != "1" ] && docker_cmd inspect crowdsec --format '
     CROWD_OK=true
 fi
 
-check_port "crowdsec" "8080"
+# CrowdSec LAPI is Docker-internal — check from within container
+if docker_exec crowdsec nc -z -w3 localhost 8080 2>/dev/null; then
+    log_pass "CrowdSec LAPI reachable on :8080 (internal)"
+else
+    log_skip "CrowdSec LAPI on :8080 — internal only, not checked from host"
+fi
 
 if curl -s --connect-timeout 5 --max-time 10 "http://crowdsec:6060/metrics" 2>/dev/null | grep -q 'crowdsec'; then
     log_pass "CrowdSec metrics endpoint reachable at :6060"

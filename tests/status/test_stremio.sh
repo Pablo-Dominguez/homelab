@@ -16,7 +16,13 @@ check_header "https://${STREAMING_DOMAIN}" "access-control-allow-methods" "GET"
 
 log_info "Checking GPU device passthrough..."
 check_device_in_container "stremio-server" "/dev/dri/renderD128"
-check_device_in_container "stremio-server" "/dev/dri/card0" || check_device_in_container "stremio-server" "/dev/dri/card1" || log_skip "No /dev/dri/card* found"
+# card0/card1 varies by GPU model — SKIP missing ones gracefully
+if [ "$SKIP_CONTAINER_CHECKS" = "1" ]; then
+    log_skip "GPU card check — container checks disabled"
+else
+    docker_exec stremio-server test -e /dev/dri/card0 2>/dev/null && log_pass "Device /dev/dri/card0 present" || log_skip "Device /dev/dri/card0 not present (GPU uses card1 — OK)"
+    docker_exec stremio-server test -e /dev/dri/card1 2>/dev/null && log_pass "Device /dev/dri/card1 present" || log_skip "Device /dev/dri/card1 not present"
+fi
 
 log_info "Checking VA-API hardware acceleration..."
 check_env_var_in_container "stremio-server" "LIBVA_DRIVER_NAME" "radeonsi"

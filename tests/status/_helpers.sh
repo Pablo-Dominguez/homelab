@@ -172,16 +172,19 @@ docker_exec() {
 }
 
 # docker_http_get <container> <url>
-# Fetches a URL from inside a container. Tries wget first (Alpine),
-# then curl (Debian), returns stdout or empty on failure.
+# Fetches a URL from inside a container. Runs through sh -c to handle
+# containers that lack individual curl/wget but have a shell.
 docker_http_get() {
     local container="$1"
     local url="$2"
     if [ "$SKIP_CONTAINER_CHECKS" = "1" ]; then
         return 1
     fi
-    docker_cmd exec "$container" wget -qO- --timeout=10 "$url" 2>/dev/null || \
-    docker_cmd exec "$container" curl -s --connect-timeout 10 --max-time 15 "$url" 2>/dev/null
+    # Run through sh -c: tries wget, then curl, then busybox wget.
+    # All docker-exec errors suppressed to avoid polluting stdout.
+    docker_cmd exec "$container" sh -c \
+        "wget -qO- --timeout=10 '$url' 2>/dev/null || curl -s --connect-timeout 10 --max-time 15 '$url' 2>/dev/null || busybox wget -qO- -T 10 '$url' 2>/dev/null" \
+        2>/dev/null
 }
 
 # ============================================================
