@@ -39,6 +39,5 @@ docker-compose.services.yml  # fava, price-fetcher
 ## Workflow
 
 - There are **no tests**. Validation is `docker compose ... config -q` plus reading merged output.
-- Repo uses OpenSpec spec-driven changes under `openspec/`. Active change: `openspec/changes/homelab-security-audit/` (in-progress security review; current branch `feature/openspec_sec_review`). Workflow prompts/skills live in `.github/prompts` + `.github/skills` (and a stale duplicate in `.continue/`).
 - `README.md` is a from-scratch deployment manual and predates the split-compose layout — treat it as context, not as the current ground truth.
 - `SECURITY.md` tracks the security posture; keep it updated when access control changes.

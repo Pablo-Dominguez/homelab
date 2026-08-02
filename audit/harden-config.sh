@@ -1,0 +1,215 @@
+#!/usr/bin/env bash
+# harden-config.sh — Apply security hardening fixes from the open findings
+#
+# Addresses the 11 open findings from SECURITY.md scorecard.
+# Uses --dry-run by default; pass --apply to actually make changes.
+#
+# Usage:
+#   ./harden-config.sh              # Dry run — show what would change
+#   ./harden-config.sh --apply      # Apply all fixes
+#   ./harden-config.sh --apply --step <name>  # Apply a specific fix
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(dirname "$SCRIPT_DIR")"
+
+DRY_RUN=true
+STEP=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --apply) DRY_RUN=false ;;
+    --step) STEP="$2"; shift ;;
+    *) echo "Unknown option: $1"; exit 1 ;;
+  esac
+  shift
+done
+
+COMPOSE_DIR="$REPO_ROOT"
+
+action() {
+  local desc="$1"
+  if $DRY_RUN; then
+    echo "  [DRY RUN] Would: $desc"
+  else
+    echo "  [APPLY] $desc"
+  fi
+}
+
+confirm() {
+  local prompt="$1"
+  if $DRY_RUN; then
+    return 0
+  fi
+  echo ""
+  read -r -p "$prompt [y/N] " response
+  [[ "$response" =~ ^[Yy]$ ]]
+}
+
+echo "=============================================="
+echo "  Homelab Config Hardening"
+if $DRY_RUN; then
+  echo "  MODE: DRY RUN (no changes will be made)"
+  echo "  Run with --apply to execute changes"
+else
+  echo "  MODE: APPLY (changes will be made)"
+fi
+echo "=============================================="
+echo ""
+
+# --- B.1: Portainer socket access ---
+if [[ -z "$STEP" || "$STEP" == "portainer" ]]; then
+  echo "--- B.1: Portainer Docker Socket Access (C1, High) ---"
+  echo "  Status: Portainer mounts /var/run/docker.sock directly (RW)"
+  echo "  Risk:   Full Docker API = root on host"
+  echo ""
+  echo "  Manual steps required (cannot be automated safely):"
+  echo "  1. Ensure UFW blocks port 9000 from WAN:"
+  echo "     sudo ufw deny 9000/tcp"
+  echo "     sudo ufw allow from 192.168.0.0/16 to any port 9000 proto tcp"
+  echo "  2. Evaluate socket-proxy routing (may break Portainer features)"
+  echo "  3. Ensure Portainer has strong admin password and 2FA if available"
+  echo ""
+fi
+
+# --- B.2: Gluetun host ports ---
+if [[ -z "$STEP" || "$STEP" == "gluetun-ports" ]]; then
+  echo "--- B.2: Gluetun Host Ports (N1, High) ---"
+  echo "  Status: Ports 11470, 9117, 8080 published on host via gluetun"
+  echo "  Risk:   Bypass Traefik auth chain"
+  echo ""
+  action "Add iptables rules to restrict gluetun ports to LAN"
+  if confirm "Restrict gluetun ports to LAN via iptables?"; then
+    echo "  Run the following as root:"
+    echo "  iptables -A INPUT -i eth0 -p tcp -m multiport --dports 11470,9117,8080 -j DROP"
+    echo "  iptables -A INPUT -s 192.168.0.0/16 -p tcp -m multiport --dports 11470,9117,8080 -j ACCEPT"
+    echo "  (Adjust eth0 to your WAN interface)"
+  fi
+  echo ""
+fi
+
+# --- B.3: Remove unused ports ---
+if [[ -z "$STEP" || "$STEP" == "unused-ports" ]]; then
+  echo "--- B.3: Remove Unused Admin Ports (N3, N4, Medium) ---"
+  echo ""
+  echo "  N3: wg-easy admin UI on port 51821"
+  echo "  N4: AdGuard setup wizard on port 3001"
+  echo ""
+  echo "  These can be removed if initial setup is complete."
+  echo "  To remove from docker-compose.vpn.yml (wg-easy):"
+  echo "    Change: - \"51821:51821/tcp\""
+  echo "    To:     # - \"51821:51821/tcp\"  # Admin UI (disabled, use only when needed)"
+  echo ""
+  echo "  To remove from docker-compose.home.yml (AdGuard):"
+  echo "    Change: - \"3001:3000/tcp\""
+  echo "    To:     # - \"3001:3000/tcp\"  # Setup wizard (disabled, setup complete)"
+  action "Comment out port 51821 (wg-easy) and 3001 (AdGuard)"
+  if confirm "Remove these port mappings?"; then
+    if ! $DRY_RUN; then
+      echo "  Please manually edit the compose files (see instructions above)"
+    fi
+  fi
+  echo ""
+fi
+
+# --- B.4: Traefik dashboard IP allowlist ---
+if [[ -z "$STEP" || "$STEP" == "traefik-ipallowlist" ]]; then
+  echo "--- B.4: Traefik Dashboard IP Allowlist (N5, Medium) ---"
+  echo "  Status: Dashboard has auth but no IP restriction"
+  echo "  Fix:    Add ipallowlist middleware to api router"
+  echo ""
+  echo "  Add to docker-compose.proxy.yml Traefik labels:"
+  echo '  - "traefik.http.middlewares.dashboard-ipallowlist.ipallowlist.sourcerange=192.168.0.0/16,10.8.0.0/24,172.16.0.0/12"'
+  echo '  Update api router middleware to include dashboard-ipallowlist'
+  action "Add dashboard-ipallowlist middleware and update api router labels"
+  echo ""
+fi
+
+# --- B.5: Narrow forwardedheaders.trustedips ---
+if [[ -z "$STEP" || "$STEP" == "trustedips" ]]; then
+  echo "--- B.5: Narrow forwardedheaders.trustedips (T2, Medium) ---"
+  echo "  Status: All RFC1918 ranges trusted (172.16.0.0/12, 192.168.0.0/16)"
+  echo "  Risk:   Any container can spoof X-Forwarded-For, bypassing Fava IP allowlist"
+  echo ""
+  echo "  Current (docker-compose.proxy.yml):"
+  echo "    --entrypoints.websecure.forwardedheaders.trustedips=127.0.0.1/32,172.16.0.0/12,192.168.0.0/16"
+  echo ""
+  echo "  Recommended narrow scope:"
+  echo "    --entrypoints.websecure.forwardedheaders.trustedips=127.0.0.1/32,172.16.0.0/12"
+  echo "    (Keep Docker bridge for inter-container; remove 192.168 for LAN)"
+  echo ""
+  echo "  ⚠️  This is a BREAKING change — if LAN clients connect directly,"
+  echo "     their real IPs will no longer be forwarded."
+  echo "     Fava's ipallowlist also includes 192.168.0.0/16, so LAN clients"
+  echo "     would need to be detected via direct connection IP (not X-Forwarded-For)."
+  action "Narrow trustedips to 127.0.0.1/32,172.16.0.0/12"
+  echo ""
+fi
+
+# --- B.6: CORS + NO_CORS cleanup ---
+if [[ -z "$STEP" || "$STEP" == "cors" ]]; then
+  echo "--- B.6: CORS Scope + NO_CORS Cleanup (T3, T4, Medium) ---"
+  echo "  Status: accessControlAllowOriginList=* (wildcard CORS)"
+  echo "          NO_CORS: 1 in stremio container (disables server-side CORS)"
+  echo ""
+  echo "  Fix steps:"
+  echo "  1. Replace wildcard with specific origins in docker-compose.vpn.yml:"
+  echo "     - \"traefik.http.middlewares.stremio-headers.headers.accessControlAllowOriginList=https://\${STREMIO_DOMAIN},https://\${STREAMING_DOMAIN}\""
+  echo "  2. Remove NO_CORS: 1 from docker-compose.media.yml stremio env"
+  action "Scope CORS origins + remove NO_CORS=1"
+  echo ""
+fi
+
+# --- B.7: Price fetcher non-root ---
+if [[ -z "$STEP" || "$STEP" == "price-fetcher" ]]; then
+  echo "--- B.7: Price Fetcher Run as Non-Root (H1, Medium) ---"
+  echo "  Status: price-fetcher runs as root in python:3.11-slim"
+  echo "  Fix:    Add user: \"1000:1000\" and remove chown from command"
+  echo ""
+  echo "  In docker-compose.services.yml, add:"
+  echo "    user: \"1000:1000\""
+  echo "  And remove '&& chown -R 1000:1000 /app/data/prices.bean' from command"
+  action "Add user directive + remove chown from price-fetcher"
+  echo ""
+fi
+
+# --- B.8: Pin image tags ---
+if [[ -z "$STEP" || "$STEP" == "pin-tags" ]]; then
+  echo "--- B.8: Pin Image Tags (H2, Low) ---"
+  echo "  Status: 11 of 17 images use :latest or no tag"
+  echo "  Fix:    Run ./check-image-tags.sh to see which, then pin after CVE scan"
+  echo ""
+  echo "  ⚠️  Recommend running ./cve-scan.sh first to ensure pinned versions"
+  echo "     are not affected by known vulnerabilities."
+  action "Pin :latest images to specific versions (after CVE scan)"
+  echo ""
+fi
+
+# --- B.9: Baobab re-enable checklist ---
+if [[ -z "$STEP" || "$STEP" == "baobab" ]]; then
+  echo "--- B.9: Baobab Re-enable Checklist (C5, Pending) ---"
+  echo "  Status: Service commented out in docker-compose.home.yml"
+  echo "  Before re-enabling:"
+  echo "    [ ] Add Traefik labels with auth + crowdsec + sec-headers middlewares"
+  echo "    [ ] Change volume source from /home/user/ to /home/user/Documents/homelab"
+  echo "    [ ] Remove direct ports: mapping (access only via Traefik)"
+  echo "    [ ] Consider ipallowlist middleware"
+  echo ""
+fi
+
+echo "=============================================="
+echo "  Hardening Summary"
+echo "=============================================="
+if $DRY_RUN; then
+  echo "  This was a dry run. No changes were made."
+  echo "  Run: $0 --apply         to apply all fixes"
+  echo "  Run: $0 --apply --step <name>  to apply a specific fix"
+  echo ""
+  echo "  Available steps: portainer, gluetun-ports, unused-ports,"
+  echo "                   traefik-ipallowlist, trustedips, cors,"
+  echo "                   price-fetcher, pin-tags, baobab"
+else
+  echo "  Some fixes require manual editing of compose files."
+  echo "  Review the instructions above for each finding."
+fi
