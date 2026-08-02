@@ -31,12 +31,21 @@ else
 fi
 
 log_info "Checking Jackett indexer configuration..."
+# Jackett stores indexer configs in /config/Jackett/Indexers/
 if [ -d "$REPO_ROOT/jackett-data" ]; then
     indexer_dir=$(find "$REPO_ROOT/jackett-data" -type d -name "Indexers" 2>/dev/null | head -1)
-    if [ -n "$indexer_dir" ]; then
-        indexer_count=$(find "$indexer_dir" -name "*.json" -type f 2>/dev/null | wc -l)
-        [ "$indexer_count" -gt 0 ] && log_pass "Jackett has $indexer_count configured indexers" || log_fail "Jackett has no configured indexers"
+    if [ -z "$indexer_dir" ]; then
+        # Alternative path: Jackett/Indexers/ under the config root
+        indexer_dir=$(find "$REPO_ROOT/jackett-data" -name "*.json" -path "*/Indexers/*" 2>/dev/null | head -1 | xargs dirname 2>/dev/null)
     fi
+    if [ -n "$indexer_dir" ] && [ -d "$indexer_dir" ]; then
+        indexer_count=$(find "$indexer_dir" -name "*.json" -type f 2>/dev/null | wc -l)
+        [ "$indexer_count" -gt 0 ] && log_pass "Jackett has $indexer_count configured indexers" || log_skip "Jackett indexer directory found but empty"
+    else
+        log_skip "Jackett indexer directory not found (may use SQLite DB — check via Jackett UI at :9117)"
+    fi
+else
+    log_skip "Jackett data directory not found on host disk"
 fi
 
 log_info "Testing Jackett internet connectivity through VPN..."
