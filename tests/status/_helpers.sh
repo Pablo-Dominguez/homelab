@@ -40,8 +40,9 @@ ENV_FILE="$REPO_ROOT/.env"
 ENV_LOADED=false
 
 if [ -f "$ENV_FILE" ]; then
-    # Check if .env is a regular text file (not git-crypt encrypted binary)
-    if head -c 20 "$ENV_FILE" 2>/dev/null | grep -qE '^[A-Za-z_][A-Za-z0-9_]*='; then
+    # Read first 500 bytes; skip comment/blank lines; look for KEY=VALUE.
+    _env_head=$(head -c 500 "$ENV_FILE" 2>/dev/null)
+    if echo "$_env_head" | grep -vE '^\s*(#|$)' | grep -qE '^[A-Za-z_][A-Za-z0-9_]*='; then
         set -a
         # shellcheck source=/dev/null
         source "$ENV_FILE"
@@ -52,6 +53,17 @@ if [ -f "$ENV_FILE" ]; then
     fi
 else
     echo -e "${YELLOW}[WARN]${NC} .env file not found. Using defaults."
+fi
+
+# --- Auto-detect if Docker needs sudo ---
+if [ "${SUDO_DOCKER:-}" = "1" ] || [ "${SUDO_DOCKER:-}" = "true" ]; then
+    # User explicitly requested sudo
+    _USE_SUDO=true
+elif ! docker ps --format '{{.Names}}' > /dev/null 2>&1; then
+    # Plain docker failed — try sudo with cached credentials
+    if sudo -n docker ps --format '{{.Names}}' > /dev/null 2>&1; then
+        _USE_SUDO=true
+    fi
 fi
 
 # Default DOMAIN fallback — use HOMELAB_HOST if available
@@ -67,10 +79,12 @@ STREMIO_JACKETT_DOMAIN="${STREMIO_JACKETT_DOMAIN:-comet.${DOMAIN}}"
 FAVA_DOMAIN="${FAVA_DOMAIN:-fava.${DOMAIN}}"
 
 # ============================================================
-# Docker command wrapper
+# Docker command wrapper (supports sudo, remote SSH, and DOCKER_HOST)
 # ============================================================
 docker_cmd() {
-    if [ -n "$REMOTE_DOCKER" ]; then
+    if [ "${_USE_SUDO:-false}" = "true" ]; then
+        sudo docker "$@"
+    elif [ -n "$REMOTE_DOCKER" ]; then
         $REMOTE_DOCKER docker "$@"
     else
         docker "$@"
@@ -207,11 +221,13 @@ check_http_unauthorized() {
     local status
     status=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 15 -k "$url" 2>/dev/null)
     if [ "$status" = "$expected" ] || [ "$status" = "403" ] || [ "$status" = "401" ]; then
-        # If we expected 401, 403 is also fine. If we expected 403, 401 is also fine.
         log_pass "Access denied at $url → $status (correctly unauthorized)"
         return 0
     elif [ "$status" = "000" ] && ! $ENV_LOADED; then
         log_skip "Unauthorized check $url → unreachable (.env not loaded)"
+        return 0
+    elif [ "$status" = "404" ] && ! $ENV_LOADED; then
+        log_skip "Unauthorized check $url → 404 (domain mismatch — .env not loaded, using localhost)"
         return 0
     else
         log_fail "Expected unauthorized ($expected) at $url → got $status"

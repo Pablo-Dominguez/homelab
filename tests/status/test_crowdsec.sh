@@ -6,6 +6,13 @@ set_service_name "crowdsec"
 log_header "CrowdSec IDS"
 
 check_container_running "crowdsec"
+
+# Determine if we can actually execute commands in the container
+CROWD_OK=false
+if [ "$SKIP_CONTAINER_CHECKS" != "1" ] && docker_cmd inspect crowdsec --format '{{.State.Status}}' > /dev/null 2>&1; then
+    CROWD_OK=true
+fi
+
 check_port "crowdsec" "8080"
 
 if curl -s --connect-timeout 5 --max-time 10 "http://crowdsec:6060/metrics" 2>/dev/null | grep -q 'crowdsec'; then
@@ -13,8 +20,8 @@ if curl -s --connect-timeout 5 --max-time 10 "http://crowdsec:6060/metrics" 2>/d
 fi
 
 log_info "Checking loaded collections..."
-if [ "$SKIP_CONTAINER_CHECKS" = "1" ]; then
-    log_skip "Collection check — container checks disabled (remote mode)"
+if ! $CROWD_OK; then
+    log_skip "Collection check — cannot access crowdsec container"
 else
     collections=$(docker_exec crowdsec cscli collections list 2>/dev/null)
     if echo "$collections" | grep -q "crowdsecurity/traefik"; then
@@ -30,8 +37,8 @@ else
 fi
 
 log_info "Checking installed scenarios..."
-if [ "$SKIP_CONTAINER_CHECKS" = "1" ]; then
-    log_skip "Scenario check — container checks disabled (remote mode)"
+if ! $CROWD_OK; then
+    log_skip "Scenario check — cannot access crowdsec container"
 else
     scenarios=$(docker_exec crowdsec cscli scenarios list 2>/dev/null)
     echo "$scenarios" | grep -q 'CVE-2021-26086' && log_pass "Scenario: CVE-2021-26086 (Jira)"
@@ -40,23 +47,23 @@ else
 fi
 
 log_info "Checking parsers..."
-if [ "$SKIP_CONTAINER_CHECKS" = "1" ]; then
-    log_skip "Parser check — container checks disabled (remote mode)"
+if ! $CROWD_OK; then
+    log_skip "Parser check — cannot access crowdsec container"
 else
     parsers=$(docker_exec crowdsec cscli parsers list 2>/dev/null)
     echo "$parsers" | grep -q 'traefik' && log_pass "Parser loaded: traefik-logs"
 fi
 
 log_info "Checking acquisition status..."
-if [ "$SKIP_CONTAINER_CHECKS" = "1" ]; then
-    log_skip "Acquisition check — container checks disabled (remote mode)"
+if ! $CROWD_OK; then
+    log_skip "Acquisition check — cannot access crowdsec container"
 elif docker_exec crowdsec cat /etc/crowdsec/acquis.yaml 2>/dev/null | grep -q 'traefik\|syslog'; then
     log_pass "Acquisition config exists"
 fi
 
 log_info "Checking current decisions..."
-if [ "$SKIP_CONTAINER_CHECKS" = "1" ]; then
-    log_skip "Decisions check — container checks disabled (remote mode)"
+if ! $CROWD_OK; then
+    log_skip "Decisions check — cannot access crowdsec container"
 else
     decisions=$(docker_exec crowdsec cscli decisions list 2>/dev/null)
     ban_count=$(echo "$decisions" | grep -c 'ban' 2>/dev/null || echo "0")
@@ -97,9 +104,9 @@ log_info "Waiting 30 seconds for CrowdSec to process logs..."
 sleep 30
 
 log_info "Checking CrowdSec alerts..."
-if [ "$SKIP_CONTAINER_CHECKS" = "1" ]; then
-    log_skip "Alert verification — container checks disabled (remote mode)"
-    log_skip "Check manually: docker exec crowdsec cscli alerts list"
+if ! $CROWD_OK; then
+    log_skip "Alert verification — cannot access crowdsec container"
+    log_skip "Attack probes were sent to ${TRAEFIK_TARGET} but cannot verify detection."
 else
     alerts=$(docker_exec crowdsec cscli alerts list --limit 50 2>/dev/null)
     detection_count=0
@@ -119,7 +126,9 @@ else
 fi
 
 log_info "Checking Traefik bouncer plugin config..."
-if [ "$SKIP_CONTAINER_CHECKS" = "1" ]; then
+if ! $CROWD_OK; then
+    log_skip "Traefik bouncer check — cannot access crowdsec/traefik containers"
+elif [ "$SKIP_CONTAINER_CHECKS" = "1" ]; then
     log_skip "Traefik bouncer check — container checks disabled (remote mode)"
 else
     traefik_config=$(docker_exec traefik wget -qO- --timeout=5 http://localhost:8080/api/http/middlewares 2>/dev/null)

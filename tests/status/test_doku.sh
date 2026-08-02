@@ -13,7 +13,9 @@ check_no_traefik_labels "doku"
 
 log_info "Checking Docker socket mount (read-only)..."
 if [ "$SKIP_DOCKER_CHECKS" = "1" ]; then
-    log_skip "Doku Docker socket — Docker checks disabled (remote mode)"
+    log_skip "Doku Docker socket — Docker checks disabled"
+elif ! docker_cmd inspect doku --format '{{.State.Status}}' > /dev/null 2>&1; then
+    log_skip "Doku Docker socket — container not accessible"
 else
     mounts=$(docker_cmd inspect doku --format '{{json .Mounts}}' 2>/dev/null)
     echo "$mounts" | grep -q 'docker.sock' && log_pass "Docker socket mounted" || log_fail "Docker socket NOT mounted"

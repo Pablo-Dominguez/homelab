@@ -44,13 +44,25 @@ detect_run_mode() {
         return
     fi
 
+    # Determine which docker command works (plain or sudo)
+    _detect_docker="docker"
+    if ! docker ps --format '{{.Names}}' > /dev/null 2>&1; then
+        if sudo -n docker ps --format '{{.Names}}' > /dev/null 2>&1; then
+            _detect_docker="sudo docker"
+        fi
+    fi
+
     # Try local docker
-    if docker ps --format '{{.Names}}' 2>/dev/null | grep -qE 'traefik|adguardhome|portainer'; then
+    if $_detect_docker ps --format '{{.Names}}' 2>/dev/null | grep -qE 'traefik|adguardhome|portainer'; then
         REMOTE_MODE=0
         NETWORK_ONLY=0
         REMOTE_DOCKER=""
         REMOTE_FS=""
-        export REMOTE_MODE NETWORK_ONLY REMOTE_DOCKER REMOTE_FS
+        # If we needed sudo for detection, export the flag for docker_cmd
+        if [ "$_detect_docker" = "sudo docker" ]; then
+            export _USE_SUDO=true
+        fi
+        export REMOTE_MODE NETWORK_ONLY REMOTE_DOCKER REMOTE_FS _USE_SUDO
         return
     fi
 
@@ -164,6 +176,7 @@ detect_run_mode_once() {
         SKIP_FILE_CHECKS="${SKIP_FILE_CHECKS:-0}"
         REMOTE_DOCKER="${REMOTE_DOCKER:-}"
         REMOTE_FS="${REMOTE_FS:-}"
+        _USE_SUDO="${_USE_SUDO:-false}"
         return
     fi
     detect_run_mode

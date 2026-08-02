@@ -25,16 +25,19 @@ if [ -f "$SCRIPT_DIR/_config.sh" ]; then
     detect_run_mode_once
 fi
 
-# Quick check if .env is loaded
+# Quick check if .env is loaded (without sourcing all of _helpers.sh)
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 ENV_FILE="$REPO_ROOT/.env"
 ENV_LOADED=false
-if [ -f "$ENV_FILE" ] && head -c 20 "$ENV_FILE" 2>/dev/null | grep -qE '^[A-Za-z_][A-Za-z0-9_]*='; then
-    ENV_LOADED=true
+if [ -f "$ENV_FILE" ]; then
+    _env_head=$(head -c 500 "$ENV_FILE" 2>/dev/null)
+    if echo "$_env_head" | grep -vE '^\s*(#|$)' | grep -qE '^[A-Za-z_][A-Za-z0-9_]*='; then
+        ENV_LOADED=true
+    fi
 fi
 
 # Export key variables so test subprocesses inherit them
-export REMOTE_MODE NETWORK_ONLY SKIP_DOCKER_CHECKS SKIP_CONTAINER_CHECKS SKIP_FILE_CHECKS HOMELAB_HOST
+export REMOTE_MODE NETWORK_ONLY SKIP_DOCKER_CHECKS SKIP_CONTAINER_CHECKS SKIP_FILE_CHECKS HOMELAB_HOST _USE_SUDO
 
 # --- Colors ---
 RED='\033[0;31m'
@@ -99,11 +102,14 @@ if [ "$REMOTE_MODE" = "1" ]; then
         echo -e "           ${YELLOW}Network-only — Docker + file checks skipped${NC}"
     fi
 else
-    echo -e "Run mode:  ${GREEN}LOCAL${NC}"
+    _sudo_note=""
+    [ "${_USE_SUDO:-false}" = "true" ] && _sudo_note=" (using sudo)"
+    echo -e "Run mode:  ${GREEN}LOCAL${NC}${_sudo_note}"
 fi
 echo -e "Verbose:   ${VERBOSE_FLAG:+${GREEN}ON${NC}}${VERBOSE_FLAG:-${YELLOW}OFF${NC}}"
 if ! $ENV_LOADED; then
     echo -e "           ${YELLOW}⚠ .env not loaded — TLS/domain checks will use fallback values${NC}"
+    echo -e "           ${YELLOW}  → Run 'git-crypt unlock' or set DOMAIN in environment${NC}"
 fi
 echo ""
 
