@@ -49,6 +49,9 @@ detect_run_mode() {
     if ! docker ps --format '{{.Names}}' > /dev/null 2>&1; then
         if sudo -n docker ps --format '{{.Names}}' > /dev/null 2>&1; then
             _detect_docker="sudo docker"
+        else
+            # sudo -n also failed — try sudo anyway (may prompt for password)
+            _detect_docker="sudo docker"
         fi
     fi
 

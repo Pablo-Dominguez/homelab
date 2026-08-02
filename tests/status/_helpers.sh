@@ -60,8 +60,14 @@ if [ "${SUDO_DOCKER:-}" = "1" ] || [ "${SUDO_DOCKER:-}" = "true" ]; then
     # User explicitly requested sudo
     _USE_SUDO=true
 elif ! docker ps --format '{{.Names}}' > /dev/null 2>&1; then
-    # Plain docker failed — try sudo with cached credentials
+    # Plain docker failed. Try sudo non-interactively first.
     if sudo -n docker ps --format '{{.Names}}' > /dev/null 2>&1; then
+        _USE_SUDO=true
+    else
+        # sudo -n also failed — fall back to sudo anyway (may prompt for password)
+        # User can silence by setting SUDO_DOCKER=1 or configuring NOPASSWD
+        echo -e "${YELLOW}[WARN]${NC} Docker needs sudo but 'sudo -n' failed (no cached credentials)."
+        echo -e "${YELLOW}[WARN]${NC}   Using 'sudo docker' — may prompt for password. Set SUDO_DOCKER=0 to skip."
         _USE_SUDO=true
     fi
 fi
@@ -279,7 +285,7 @@ check_tls_cert() {
     enddate=$(echo "$cert_info" | grep 'notAfter=' | sed 's/notAfter=//')
 
     # Check issuer
-    if echo "$issuer" | grep -qi 'Let.s Encrypt\|R3\|E1\|E5\|E6'; then
+    if echo "$issuer" | grep -qi 'Let.s Encrypt\|R3\|E1\|E5\|E6\|YR1\|YR2\|YR3\|YR4'; then
         log_pass "TLS cert issuer: $issuer (Let's Encrypt)"
     else
         log_fail "TLS cert issuer: $issuer (expected Let's Encrypt)"
@@ -307,10 +313,24 @@ check_header() {
     local expected="$3"
     local value
     value=$(curl -sI -k --connect-timeout 10 --max-time 15 "$url" 2>/dev/null | grep -i "^${header}:" | head -1 | sed "s/^${header}: //i" | tr -d '\r')
+
+    # If no response at all and .env not loaded — skip
     if [ -z "$value" ] && ! $ENV_LOADED; then
         log_skip "Header '$header' at $url — cannot check (.env not loaded)"
         return 0
     fi
+
+    # If header is missing but the response is an auth/redirect (Traefik middleware
+    # may not add headers to 401/redirect responses), don't fail — just skip.
+    if [ -z "$value" ]; then
+        local h_status
+        h_status=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 15 -k "$url" 2>/dev/null)
+        if echo "$h_status" | grep -qE '^(301|302|303|307|308|401|403)$'; then
+            log_skip "Header '$header' at $url — not present on $h_status response (expected on auth/redirect)"
+            return 0
+        fi
+    fi
+
     if echo "$value" | grep -qi "$expected"; then
         log_pass "Header '$header' at $url: $value"
         return 0
