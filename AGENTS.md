@@ -1,0 +1,44 @@
+# AGENTS.md
+
+Self-hosted homelab orchestrated with Docker Compose: media streaming (Stremio), DNS/ad-block (AdGuard), reverse proxy (Traefik) + CrowdSec, VPN (Gluetun, WireGuard), and personal finance (Beancount/Fava).
+
+## Secrets: git-crypt is NOT unlocked here
+
+Secrets are tracked in git but encrypted with git-crypt (see `.gitattributes`). On this machine `git-crypt` is not installed/unlocked, so **these files are ciphertext even in the working tree — never read, edit, or write them**:
+
+`.env`, `traefik/acme.json`, `wireguard/*`, `windscribe.ovpn`, `adguard/conf/*`, `crowdsec/config/*credentials.yaml`, `homepage/config/*`, `bean_folder/**/*.bean`, `*.ovpn`
+
+Doing so corrupts them or leaks secrets in plaintext. Any task needing values from `.env` (e.g. verifying compose interpolation) requires the user to unlock git-crypt first. Never commit plaintext secrets and never remove a `git-crypt` attribute from `.gitattributes`.
+
+## Compose layout
+
+The stack is split across 6 compose files, merged in a fixed order:
+
+```
+docker-compose.base.yml
+docker-compose.proxy.yml     # socket-proxy, traefik, crowdsec, whoami
+docker-compose.vpn.yml       # duckdns, wg-easy, gluetun
+docker-compose.media.yml     # stremio, jackett, flaresolverr, comet
+docker-compose.home.yml      # adguardhome, homepage, portainer, doku, (disabled baobab)
+docker-compose.services.yml  # fava, price-fetcher
+```
+
+- `docker-compose.full.yml` is **generated** by `./start-homelab.sh` (`docker compose config --no-interpolate`). Never edit it directly; edit the split files, then regenerate.
+- `./start-homelab.sh` brings the stack up; `./stop-homelab.sh` takes it down. Use these, not `docker compose up` on a single file.
+- Validate the merge without touching runtime or needing decrypted secrets (compose auto-loads `.env` and will hard-fail on the ciphertext, so an empty env file is required): `docker compose --env-file /dev/null -f docker-compose.base.yml -f docker-compose.proxy.yml -f docker-compose.vpn.yml -f docker-compose.media.yml -f docker-compose.home.yml -f docker-compose.services.yml config --no-interpolate -q`. Without `--env-file /dev/null` this fails while `.env` is encrypted; `./start-homelab.sh` / `./stop-homelab.sh` also need `.env` decrypted.
+- Required vars use `${VAR:?msg}`; the value comes from `.env`. Interpolated vars (e.g. `HOMEPAGE_ALLOWED_HOSTS=192.168.1.100:3005`, `HOME_SERVER_IP`-style) reference the host at `192.168.1.100`.
+
+## Service wiring quirks
+
+- Traefik uses `providers.docker.exposedbydefault=false` — services must opt in with `traefik.enable=true` labels. Reverse proxy reaches Docker via `socket-proxy` (TCP `socket-proxy:2375`), never the raw socket directly from app containers.
+- VPN-bound services (`stremio`, `jackett`, `flaresolverr`, `comet`) use `network_mode: service:gluetun`; their traffic exits through the VPN tunnel. All their ports are reachable only via the gluetun container.
+- `homepage` (port 3005) and `portainer` intentionally have **no Traefik labels** — LAN-only. `adguardhome` runs `53`, `3001` (one-time setup wizard), `3002` (dashboard).
+- `stremio` is built from the repo `Dockerfile` (custom ffmpeg/VA-API build, expects host GPU at `/dev/dri`, `/dev/kfd`; `group_add` 44/992).
+- `fava` serves the Beancount ledger from `bean_folder/`; `price-fetcher` regenerates `bean_folder/**/prices.bean` on a 24h loop (Yahoo Finance via `pricehist`). `prices.bean` is gitignored.
+
+## Workflow
+
+- There are **no tests**. Validation is `docker compose ... config -q` plus reading merged output.
+- Repo uses OpenSpec spec-driven changes under `openspec/`. Active change: `openspec/changes/homelab-security-audit/` (in-progress security review; current branch `feature/openspec_sec_review`). Workflow prompts/skills live in `.github/prompts` + `.github/skills` (and a stale duplicate in `.continue/`).
+- `README.md` is a from-scratch deployment manual and predates the split-compose layout — treat it as context, not as the current ground truth.
+- `SECURITY.md` tracks the security posture; keep it updated when access control changes.
