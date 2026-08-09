@@ -68,7 +68,7 @@ services:
 
   immich-postgres:
     container_name: immich-postgres
-    image: tensorchord/pgvecto-rs:pg14-v0.2.0
+    image: pgvector/pgvector:pg17
     restart: unless-stopped
     volumes:
       - ./immich-data/postgres:/var/lib/postgresql/data
