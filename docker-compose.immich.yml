@@ -36,7 +36,7 @@ services:
       # IP allowlist: LAN + WireGuard VPN + Docker networks only
       - traefik.http.middlewares.immich-local-only.ipallowlist.sourcerange=127.0.0.1/32,192.168.0.0/16,10.8.0.0/24,172.16.0.0/12
       # Strip /immich prefix before forwarding to Immich (which expects root paths)
-      - traefik.http.middlewares.immich-strip-prefix.stripprefix.prefixes=/immich
+      - traefik.http.middlewares.immich-strip-prefix.stripPrefix.prefixes=/immich
       # Same strict security chain as Fava, with prefix stripping at the end
       - traefik.http.routers.immich.middlewares=immich-local-only,auth,sec-headers,crowdsec,immich-strip-prefix
     deploy:
