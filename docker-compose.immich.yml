@@ -28,6 +28,8 @@ services:
     labels:
       - traefik.enable=true
       # Path-based routing — reuses existing ${DOMAIN}, no new DuckDNS subdomain needed
+      # Priority 100 ensures this wins over Stremio/streaming routers on the same domain (default priority=0)
+      - traefik.http.routers.immich.priority=100
       - traefik.http.routers.immich.rule=Host(`${DOMAIN}`) && PathPrefix(`/immich`)
       - traefik.http.routers.immich.entrypoints=websecure
       - traefik.http.routers.immich.tls=true
@@ -43,7 +45,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 512M
+          memory: 1G
 
   immich-machine-learning:
     container_name: immich-machine-learning
