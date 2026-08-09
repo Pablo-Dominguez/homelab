@@ -1,0 +1,103 @@
+# Immich — Self-hosted photo and video management
+# ---------------------------------------------------------------------------
+# Photo library path: ${IMMICH_UPLOAD_LOCATION} (defaults to /mnt/disk1/immich/library)
+# Access: https://${IMMICH_DOMAIN} (LAN + WireGuard only, same strict chain as Fava)
+# ---------------------------------------------------------------------------
+services:
+  immich-server:
+    container_name: immich-server
+    image: ghcr.io/immich-app/immich-server:release
+    restart: unless-stopped
+    volumes:
+      - ${IMMICH_UPLOAD_LOCATION:-/mnt/disk1/immich/library}:/usr/src/app/upload
+      - /etc/localtime:/etc/localtime:ro
+    environment:
+      DB_HOSTNAME: immich-postgres
+      DB_USERNAME: postgres
+      DB_PASSWORD: ${IMMICH_DB_PASSWORD:?Immich DB password not set}
+      DB_DATABASE_NAME: immich
+      REDIS_HOSTNAME: immich-redis
+    networks:
+      - proxy
+    depends_on:
+      immich-postgres:
+        condition: service_healthy
+      immich-redis:
+        condition: service_healthy
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.immich.rule=Host(`${IMMICH_DOMAIN:?Immich domain not set}`)
+      - traefik.http.routers.immich.entrypoints=websecure
+      - traefik.http.routers.immich.tls=true
+      - traefik.http.routers.immich.tls.certresolver=letsencrypt
+      - traefik.http.services.immich.loadbalancer.server.port=2283
+      # IP allowlist: LAN + WireGuard VPN + Docker networks only
+      - traefik.http.middlewares.immich-local-only.ipallowlist.sourcerange=127.0.0.1/32,192.168.0.0/16,10.8.0.0/24,172.16.0.0/12
+      # Same strict security chain as Fava
+      - traefik.http.routers.immich.middlewares=immich-local-only,auth,sec-headers,crowdsec
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
+  immich-machine-learning:
+    container_name: immich-machine-learning
+    image: ghcr.io/immich-app/immich-machine-learning:release
+    restart: unless-stopped
+    volumes:
+      - ./immich-data/model-cache:/cache
+    environment:
+      MACHINE_LEARNING_CACHE_FOLDER: /cache
+    networks:
+      - proxy
+    # --- GPU passthrough (optional — uncomment if AMD GPU available on target host) ---
+    # devices:
+    #   - /dev/dri:/dev/dri
+    #   - /dev/kfd:/dev/kfd
+    # group_add:
+    #   - "44"   # video
+    #   - "992"  # render
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+
+  immich-postgres:
+    container_name: immich-postgres
+    image: tensorchord/pgvecto-rs:pg14-v0.3.0
+    restart: unless-stopped
+    volumes:
+      - ./immich-data/postgres:/var/lib/postgresql/data
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${IMMICH_DB_PASSWORD:?Immich DB password not set}
+      POSTGRES_DB: immich
+    networks:
+      - proxy
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d immich"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+
+  immich-redis:
+    container_name: immich-redis
+    image: redis:7-alpine
+    restart: unless-stopped
+    networks:
+      - proxy
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 128M

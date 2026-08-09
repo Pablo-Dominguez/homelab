@@ -9,6 +9,7 @@ COMPOSE_FILES=(
   -f docker-compose.media.yml
   -f docker-compose.home.yml
   -f docker-compose.services.yml
+  -f docker-compose.immich.yml
 )
 
 # 2. Merge all files into a single backup file
