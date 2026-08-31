@@ -42,31 +42,6 @@ services:
         source: /home/user/Documents/homelab/adguard/conf
         target: /opt/adguardhome/conf
         type: bind
-  baobab-web:
-    build:
-      context: /home/user/Documents/homelab/baobab
-      dockerfile: Dockerfile
-    container_name: baobab-web
-    networks:
-      proxy: null
-    ports:
-      - mode: ingress
-        protocol: tcp
-        published: "5800"
-        target: 5800
-    restart: unless-stopped
-    volumes:
-      - bind:
-          create_host_path: true
-        source: /home/user/Documents/homelab/baobab/config
-        target: /config
-        type: bind
-      - bind:
-          create_host_path: true
-        read_only: true
-        source: /home/user/
-        target: /storage
-        type: bind
   comet:
     container_name: comet
     environment:
@@ -83,6 +58,7 @@ services:
       - traefik.http.routers.comet.rule=Host(`${STREMIO_JACKETT_DOMAIN:?Domain not set}`)
       - traefik.http.routers.comet.entrypoints=websecure
       - traefik.http.routers.comet.tls.certresolver=letsencrypt
+      - traefik.http.routers.comet.middlewares=crowdsec,ratelimit,sec-headers,auth
       - traefik.http.services.comet.loadbalancer.server.port=3000
     networks:
       proxy: null
@@ -101,7 +77,7 @@ services:
           memory: 256M
     environment:
       - COLLECTIONS=crowdsecurity/traefik crowdsecurity/http-cve
-    image: crowdsecurity/crowdsec
+    image: crowdsecurity/crowdsec:v1.7.8
     networks:
       proxy: null
     restart: unless-stopped
@@ -143,8 +119,8 @@ services:
       - bind:
           create_host_path: true
         read_only: true
-        source: /
-        target: /hostroot
+        source: /var/lib/docker
+        target: /hostroot/var/lib/docker
         type: bind
   duckdns:
     container_name: duckdns
@@ -216,7 +192,7 @@ services:
       VPN_SERVICE_PROVIDER: custom
       VPN_TYPE: openvpn
     extra_hosts:
-      - example.duckdns.org:192.168.1.100
+      - ${STREAMING_DOMAIN}:192.168.1.100
     image: qmcgaw/gluetun:latest
     labels:
       - traefik.enable=true
@@ -226,7 +202,7 @@ services:
       - traefik.http.routers.stremio-web.tls.certresolver=letsencrypt
       - traefik.http.routers.stremio-web.service=stremio-web
       - traefik.http.services.stremio-web.loadbalancer.server.port=11470
-      - traefik.http.routers.stremio-web.middlewares=stremio-headers
+      - traefik.http.routers.stremio-web.middlewares=crowdsec,ratelimit,sec-headers,auth,stremio-headers
       - traefik.http.routers.stremio-api.rule=Host(`${STREAMING_DOMAIN:?Domain not set}`)
       - traefik.http.routers.stremio-api.entrypoints=websecure
       - traefik.http.routers.stremio-api.tls.certresolver=letsencrypt
@@ -238,7 +214,7 @@ services:
       - traefik.http.middlewares.stremio-headers.headers.accessControlAllowHeaders=Content-Type,Range
       - traefik.http.middlewares.stremio-headers.headers.accessControlMaxAge=100
       - traefik.http.middlewares.stremio-headers.headers.addVaryHeader=true
-      - traefik.http.routers.stremio-api.middlewares=stremio-headers
+      - traefik.http.routers.stremio-api.middlewares=crowdsec,ratelimit,sec-headers,auth,stremio-headers
     networks:
       proxy: null
     ports:
@@ -281,6 +257,114 @@ services:
           create_host_path: true
         source: /home/user/Documents/homelab/homepage/config
         target: /app/config
+        type: bind
+  immich-machine-learning:
+    container_name: immich-machine-learning
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+    environment:
+      MACHINE_LEARNING_CACHE_FOLDER: /cache
+    image: ghcr.io/immich-app/immich-machine-learning:release
+    networks:
+      proxy: null
+    restart: unless-stopped
+    volumes:
+      - bind:
+          create_host_path: true
+        source: /home/user/Documents/homelab/immich-data/model-cache
+        target: /cache
+        type: bind
+  immich-postgres:
+    container_name: immich-postgres
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    environment:
+      POSTGRES_DB: immich
+      POSTGRES_PASSWORD: ${IMMICH_DB_PASSWORD:?Immich DB password not set}
+      POSTGRES_USER: postgres
+    healthcheck:
+      interval: 10s
+      retries: 5
+      start_period: 30s
+      test:
+        - CMD-SHELL
+        - pg_isready -U postgres -d immich
+      timeout: 5s
+    image: pgvector/pgvector:pg17
+    networks:
+      proxy: null
+    restart: unless-stopped
+    volumes:
+      - bind:
+          create_host_path: true
+        source: /home/user/Documents/homelab/immich-data/postgres
+        target: /var/lib/postgresql/data
+        type: bind
+  immich-redis:
+    container_name: immich-redis
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+    healthcheck:
+      interval: 10s
+      retries: 5
+      start_period: 10s
+      test:
+        - CMD
+        - redis-cli
+        - ping
+      timeout: 5s
+    image: redis:7-alpine
+    networks:
+      proxy: null
+    restart: unless-stopped
+  immich-server:
+    container_name: immich-server
+    depends_on:
+      immich-postgres:
+        condition: service_healthy
+        required: true
+      immich-redis:
+        condition: service_healthy
+        required: true
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+    environment:
+      DB_DATABASE_NAME: immich
+      DB_HOSTNAME: immich-postgres
+      DB_PASSWORD: ${IMMICH_DB_PASSWORD:?Immich DB password not set}
+      DB_USERNAME: postgres
+      REDIS_HOSTNAME: immich-redis
+    image: ghcr.io/immich-app/immich-server:release
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.immich.rule=Host(`${IMMICH_DOMAIN:?Immich domain not set}`)
+      - traefik.http.routers.immich.entrypoints=websecure
+      - traefik.http.routers.immich.tls=true
+      - traefik.http.routers.immich.tls.certresolver=letsencrypt
+      - traefik.http.services.immich.loadbalancer.server.port=2283
+      - traefik.http.middlewares.immich-local-only.ipallowlist.sourcerange=127.0.0.1/32,192.168.0.0/16,10.8.0.0/24,172.16.0.0/12
+      - traefik.http.routers.immich.middlewares=immich-local-only,auth,sec-headers,crowdsec
+    networks:
+      proxy: null
+    restart: unless-stopped
+    volumes:
+      - source: ${IMMICH_UPLOAD_LOCATION:-/mnt/disk1/immich/library}
+        target: /usr/src/app/upload
+        type: volume
+        volume: {}
+      - bind:
+          create_host_path: true
+        read_only: true
+        source: /etc/localtime
+        target: /etc/localtime
         type: bind
   jackett:
     container_name: jackett
@@ -327,6 +411,101 @@ services:
         source: /home/user/Documents/homelab/komga/config
         target: /config
         type: bind
+  nextcloud-app:
+    container_name: nextcloud-app
+    depends_on:
+      nextcloud-postgres:
+        condition: service_healthy
+        required: true
+      nextcloud-redis:
+        condition: service_healthy
+        required: true
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    environment:
+      NEXTCLOUD_TRUSTED_DOMAINS: ${DOMAIN}
+      OVERWRITECLIURL: https://${DOMAIN}/nextcloud
+      OVERWRITEHOST: ${DOMAIN}
+      OVERWRITEPROTOCOL: https
+      OVERWRITEWEBROOT: /nextcloud
+      PHP_MEMORY_LIMIT: 512M
+      PHP_UPLOAD_LIMIT: 10G
+      POSTGRES_DB: nextcloud
+      POSTGRES_HOST: nextcloud-postgres
+      POSTGRES_PASSWORD: ${NEXTCLOUD_DB_PASSWORD:?Nextcloud DB password not set}
+      POSTGRES_USER: nextcloud
+      REDIS_HOST: nextcloud-redis
+    image: nextcloud:30-apache
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.nextcloud.priority=100
+      - traefik.http.routers.nextcloud.rule=Host(`${DOMAIN}`) && PathPrefix(`/nextcloud`)
+      - traefik.http.routers.nextcloud.entrypoints=websecure
+      - traefik.http.routers.nextcloud.tls=true
+      - traefik.http.routers.nextcloud.tls.certresolver=letsencrypt
+      - traefik.http.services.nextcloud.loadbalancer.server.port=80
+      - traefik.http.middlewares.nextcloud-headers.headers.browserXssFilter=true
+      - traefik.http.middlewares.nextcloud-headers.headers.contentTypeNosniff=true
+      - traefik.http.middlewares.nextcloud-headers.headers.forceSTSHeader=true
+      - traefik.http.middlewares.nextcloud-headers.headers.stsSeconds=31536000
+      - traefik.http.middlewares.nextcloud-strip-prefix.stripprefix.prefixes=/nextcloud
+      - traefik.http.routers.nextcloud.middlewares=crowdsec,ratelimit,nextcloud-headers,nextcloud-strip-prefix
+    networks:
+      proxy: null
+    restart: unless-stopped
+    volumes:
+      - source: ${NEXTCLOUD_DATA_DIR:-/mnt/disk1/nextcloud/data}
+        target: /var/www/html/data
+        type: volume
+        volume: {}
+  nextcloud-postgres:
+    container_name: nextcloud-postgres
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    environment:
+      POSTGRES_DB: nextcloud
+      POSTGRES_PASSWORD: ${NEXTCLOUD_DB_PASSWORD:?Nextcloud DB password not set}
+      POSTGRES_USER: nextcloud
+    healthcheck:
+      interval: 10s
+      retries: 5
+      start_period: 30s
+      test:
+        - CMD-SHELL
+        - pg_isready -U nextcloud -d nextcloud
+      timeout: 5s
+    image: postgres:16-alpine
+    networks:
+      proxy: null
+    restart: unless-stopped
+    volumes:
+      - bind:
+          create_host_path: true
+        source: /home/user/Documents/homelab/nextcloud-data/postgres
+        target: /var/lib/postgresql/data
+        type: bind
+  nextcloud-redis:
+    container_name: nextcloud-redis
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+    healthcheck:
+      interval: 10s
+      retries: 5
+      test:
+        - CMD
+        - redis-cli
+        - ping
+      timeout: 5s
+    image: redis:7-alpine
+    networks:
+      proxy: null
+    restart: unless-stopped
   portainer:
     container_name: portainer
     image: portainer/portainer-ce:latest
@@ -382,7 +561,7 @@ services:
           memory: 64M
     environment:
       CONTAINERS: 1
-    image: tecnativa/docker-socket-proxy
+    image: tecnativa/docker-socket-proxy:v0.5.0
     networks:
       docker-socket: null
     restart: unless-stopped
@@ -443,12 +622,11 @@ services:
       - --entrypoints.web.http.redirections.entryPoint.to=websecure
       - --entrypoints.web.http.redirections.entryPoint.scheme=https
       - --entrypoints.websecure.forwardedheaders.trustedips=127.0.0.1/32,172.16.0.0/12,192.168.0.0/16
-      - --certificatesresolvers.letsencrypt.acme.httpchallenge=true
       - --certificatesresolvers.letsencrypt.acme.httpchallenge.entrypoint=web
       - --certificatesresolvers.letsencrypt.acme.email=${EMAIL}
       - --certificatesresolvers.letsencrypt.acme.storage=/acme.json
       - --accesslog=true
-      - --log.level=DEBUG
+      - --log.level=WARN
       - --accesslog.filepath=/var/log/traefik/access.log
       - --experimental.plugins.bouncer.modulename=github.com/maxlerebourg/crowdsec-bouncer-traefik-plugin
       - --experimental.plugins.bouncer.version=v1.3.3
@@ -459,7 +637,7 @@ services:
           memory: 256M
     environment:
       - DOCKER_API_VERSION=1.50
-    image: traefik:v3.6
+    image: traefik:v3.6.19
     labels:
       - traefik.enable=true
       - traefik.http.routers.api.rule=Host(`${DOMAIN:?Domain not set}`) && (PathPrefix(`/dashboard`) || PathPrefix(`/api`))

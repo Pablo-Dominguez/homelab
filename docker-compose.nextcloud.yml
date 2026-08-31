@@ -56,7 +56,10 @@ services:
       - traefik.http.middlewares.nextcloud-headers.headers.contentTypeNosniff=true
       - traefik.http.middlewares.nextcloud-headers.headers.forceSTSHeader=true
       - traefik.http.middlewares.nextcloud-headers.headers.stsSeconds=31536000
-      - traefik.http.routers.nextcloud.middlewares=crowdsec,ratelimit,nextcloud-headers
+            # Strip /nextcloud prefix before forwarding to Nextcloud Apache (which serves at root).
+      # OVERWRITEWEBROOT=/nextcloud (set in env) makes Nextcloud generate URLs with the prefix.
+      - traefik.http.middlewares.nextcloud-strip-prefix.stripprefix.prefixes=/nextcloud
+      - traefik.http.routers.nextcloud.middlewares=crowdsec,ratelimit,nextcloud-headers,nextcloud-strip-prefix
     deploy:
       resources:
         limits:
