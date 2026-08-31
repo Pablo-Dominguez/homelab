@@ -9,6 +9,7 @@ COMPOSE_FILES=(
   -f docker-compose.home.yml
   -f docker-compose.services.yml
   -f docker-compose.immich.yml
+  -f docker-compose.nextcloud.yml
 )
 
 # 3. Start the homelab

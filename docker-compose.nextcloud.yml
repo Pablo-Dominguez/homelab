@@ -1,0 +1,102 @@
+# Nextcloud — Self-hosted cloud drive (Google Drive / Dropbox replacement)
+# ---------------------------------------------------------------------------
+# Access: https://${DOMAIN}/nextcloud  (reuses existing DuckDNS domain — no new subdomain)
+# Data:   ${NEXTCLOUD_DATA_DIR} (defaults to /mnt/disk1/nextcloud/data)
+# Auth:   Nextcloud handles its own login — no Traefik basic auth double-prompt
+# ---------------------------------------------------------------------------
+services:
+  nextcloud-app:
+    container_name: nextcloud-app
+    image: nextcloud:30-apache
+    restart: unless-stopped
+    volumes:
+      - ${NEXTCLOUD_DATA_DIR:-/mnt/disk1/nextcloud/data}:/var/www/html/data
+      # --- External storage mounts (uncomment once drives are connected) ---
+      # - /mnt/disk1:/mnt/disk1:ro
+      # - /mnt/disk2:/mnt/disk2:ro
+      # - /mnt/ssd1:/mnt/ssd1:ro
+    environment:
+      POSTGRES_HOST: nextcloud-postgres
+      POSTGRES_DB: nextcloud
+      POSTGRES_USER: nextcloud
+      POSTGRES_PASSWORD: ${NEXTCLOUD_DB_PASSWORD:?Nextcloud DB password not set}
+      REDIS_HOST: nextcloud-redis
+      NEXTCLOUD_TRUSTED_DOMAINS: ${DOMAIN}
+      OVERWRITEHOST: ${DOMAIN}
+      OVERWRITEPROTOCOL: https
+      OVERWRITEWEBROOT: /nextcloud
+      OVERWRITECLIURL: https://${DOMAIN}/nextcloud
+      PHP_MEMORY_LIMIT: 512M
+      PHP_UPLOAD_LIMIT: 10G
+    networks:
+      - proxy
+    depends_on:
+      nextcloud-postgres:
+        condition: service_healthy
+      nextcloud-redis:
+        condition: service_healthy
+    labels:
+      - traefik.enable=true
+      # Path-based routing — reuses existing ${DOMAIN}, no new DuckDNS subdomain needed
+      # Priority 100 ensures this wins over Stremio/streaming routers on the same domain (default priority=0)
+      - traefik.http.routers.nextcloud.priority=100
+      - traefik.http.routers.nextcloud.rule=Host(`${DOMAIN}`) && PathPrefix(`/nextcloud`)
+      - traefik.http.routers.nextcloud.entrypoints=websecure
+      - traefik.http.routers.nextcloud.tls=true
+      - traefik.http.routers.nextcloud.tls.certresolver=letsencrypt
+      - traefik.http.services.nextcloud.loadbalancer.server.port=80
+
+      # Security middleware chain for Nextcloud:
+      #   crowdsec     — blocks malicious IPs
+      #   ratelimit    — 20 req/s average, 50 burst (prevents brute-force)
+      #   nextcloud-headers — security headers WITHOUT frameDeny (Nextcloud embeds content)
+      # No 'auth' middleware — Nextcloud handles its own login
+      # No IP allowlist — this is a cloud drive, needs to be reachable from anywhere
+      - traefik.http.middlewares.nextcloud-headers.headers.browserXssFilter=true
+      - traefik.http.middlewares.nextcloud-headers.headers.contentTypeNosniff=true
+      - traefik.http.middlewares.nextcloud-headers.headers.forceSTSHeader=true
+      - traefik.http.middlewares.nextcloud-headers.headers.stsSeconds=31536000
+      - traefik.http.routers.nextcloud.middlewares=crowdsec,ratelimit,nextcloud-headers
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
+  nextcloud-postgres:
+    container_name: nextcloud-postgres
+    image: postgres:16-alpine
+    restart: unless-stopped
+    volumes:
+      - ./nextcloud-data/postgres:/var/lib/postgresql/data
+    environment:
+      POSTGRES_USER: nextcloud
+      POSTGRES_PASSWORD: ${NEXTCLOUD_DB_PASSWORD:?Nextcloud DB password not set}
+      POSTGRES_DB: nextcloud
+    networks:
+      - proxy
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U nextcloud -d nextcloud"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+
+  nextcloud-redis:
+    container_name: nextcloud-redis
+    image: redis:7-alpine
+    restart: unless-stopped
+    networks:
+      - proxy
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 128M

@@ -1,7 +1,7 @@
 # Immich — Self-hosted photo and video management
 # ---------------------------------------------------------------------------
 # Photo library path: ${IMMICH_UPLOAD_LOCATION} (defaults to /mnt/disk1/immich/library)
-# Access: https://${DOMAIN}/immich  (path-based — reuses existing DuckDNS domain)
+# Access: https://${IMMICH_DOMAIN}  (host-based sub-subdomain — e.g. photos.example.duckdns.org)
 #         LAN + WireGuard only, same strict chain as Fava
 # ---------------------------------------------------------------------------
 services:
@@ -27,21 +27,15 @@ services:
         condition: service_healthy
     labels:
       - traefik.enable=true
-      # Path-based routing — reuses existing ${DOMAIN}, no new DuckDNS subdomain needed
-      # Priority 100 ensures this wins over Stremio/streaming routers on the same domain (default priority=0)
-      - traefik.http.routers.immich.priority=100
-      - traefik.http.routers.immich.rule=Host(`${DOMAIN}`) && PathPrefix(`/immich`)
+      - traefik.http.routers.immich.rule=Host(`${IMMICH_DOMAIN:?Immich domain not set}`)
       - traefik.http.routers.immich.entrypoints=websecure
       - traefik.http.routers.immich.tls=true
       - traefik.http.routers.immich.tls.certresolver=letsencrypt
       - traefik.http.services.immich.loadbalancer.server.port=2283
       # IP allowlist: LAN + WireGuard VPN + Docker networks only
       - traefik.http.middlewares.immich-local-only.ipallowlist.sourcerange=127.0.0.1/32,192.168.0.0/16,10.8.0.0/24,172.16.0.0/12
-      # Strip /immich prefix before forwarding to Immich (which expects root paths)
-      - traefik.http.middlewares.immich-strip-prefix.replacepathregex.regex=^/immich(.*)
-      - traefik.http.middlewares.immich-strip-prefix.replacepathregex.replacement=$1
-      # Same strict security chain as Fava, with prefix stripping at the end
-      - traefik.http.routers.immich.middlewares=immich-local-only,auth,sec-headers,crowdsec,immich-strip-prefix
+      # Same strict security chain as Fava
+      - traefik.http.routers.immich.middlewares=immich-local-only,auth,sec-headers,crowdsec
     deploy:
       resources:
         limits:

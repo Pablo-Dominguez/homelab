@@ -43,7 +43,7 @@ services:
     volumes:
       - ./windscribe.ovpn:/gluetun/custom.conf:ro
     extra_hosts:
-      - "example.duckdns.org:192.168.1.100"
+      - "${STREAMING_DOMAIN}:192.168.1.100"
     ports:
     #   # --- UPDATED: REPLACED PORT 7000 WITH 9117 AND 3000 ---
       - "11470:11470" # Stremio
