@@ -9,9 +9,9 @@ COMPOSE_FILES=(
   -f docker-compose.home.yml
   -f docker-compose.services.yml
   -f docker-compose.immich.yml
-  -f docker-compose.nextcloud.yml
+  # -f docker-compose.nextcloud.yml
 )
 
-# 3. Start the homelab
-echo "Starting homelab..."
+# 2. Take the stack down
+echo "Stopping homelab..."
 docker compose "${COMPOSE_FILES[@]}" down

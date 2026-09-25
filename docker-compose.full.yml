@@ -356,7 +356,7 @@ services:
       proxy: null
     restart: unless-stopped
     volumes:
-      - source: ${IMMICH_UPLOAD_LOCATION:-/mnt/disk1/immich/library}
+      - source: ${IMMICH_UPLOAD_LOCATION:-/mnt/disk1/immich}
         target: /usr/src/app/upload
         type: volume
         volume: {}
@@ -365,6 +365,11 @@ services:
         read_only: true
         source: /etc/localtime
         target: /etc/localtime
+        type: bind
+      - bind:
+          create_host_path: true
+        source: /mnt/disk1/external_libraries
+        target: /mnt/external
         type: bind
   jackett:
     container_name: jackett
@@ -411,101 +416,6 @@ services:
         source: /home/user/Documents/homelab/komga/config
         target: /config
         type: bind
-  nextcloud-app:
-    container_name: nextcloud-app
-    depends_on:
-      nextcloud-postgres:
-        condition: service_healthy
-        required: true
-      nextcloud-redis:
-        condition: service_healthy
-        required: true
-    deploy:
-      resources:
-        limits:
-          memory: 512M
-    environment:
-      NEXTCLOUD_TRUSTED_DOMAINS: ${DOMAIN}
-      OVERWRITECLIURL: https://${DOMAIN}/nextcloud
-      OVERWRITEHOST: ${DOMAIN}
-      OVERWRITEPROTOCOL: https
-      OVERWRITEWEBROOT: /nextcloud
-      PHP_MEMORY_LIMIT: 512M
-      PHP_UPLOAD_LIMIT: 10G
-      POSTGRES_DB: nextcloud
-      POSTGRES_HOST: nextcloud-postgres
-      POSTGRES_PASSWORD: ${NEXTCLOUD_DB_PASSWORD:?Nextcloud DB password not set}
-      POSTGRES_USER: nextcloud
-      REDIS_HOST: nextcloud-redis
-    image: nextcloud:30-apache
-    labels:
-      - traefik.enable=true
-      - traefik.http.routers.nextcloud.priority=100
-      - traefik.http.routers.nextcloud.rule=Host(`${DOMAIN}`) && PathPrefix(`/nextcloud`)
-      - traefik.http.routers.nextcloud.entrypoints=websecure
-      - traefik.http.routers.nextcloud.tls=true
-      - traefik.http.routers.nextcloud.tls.certresolver=letsencrypt
-      - traefik.http.services.nextcloud.loadbalancer.server.port=80
-      - traefik.http.middlewares.nextcloud-headers.headers.browserXssFilter=true
-      - traefik.http.middlewares.nextcloud-headers.headers.contentTypeNosniff=true
-      - traefik.http.middlewares.nextcloud-headers.headers.forceSTSHeader=true
-      - traefik.http.middlewares.nextcloud-headers.headers.stsSeconds=31536000
-      - traefik.http.middlewares.nextcloud-strip-prefix.stripprefix.prefixes=/nextcloud
-      - traefik.http.routers.nextcloud.middlewares=crowdsec,ratelimit,nextcloud-headers,nextcloud-strip-prefix
-    networks:
-      proxy: null
-    restart: unless-stopped
-    volumes:
-      - source: ${NEXTCLOUD_DATA_DIR:-/mnt/disk1/nextcloud/data}
-        target: /var/www/html/data
-        type: volume
-        volume: {}
-  nextcloud-postgres:
-    container_name: nextcloud-postgres
-    deploy:
-      resources:
-        limits:
-          memory: 256M
-    environment:
-      POSTGRES_DB: nextcloud
-      POSTGRES_PASSWORD: ${NEXTCLOUD_DB_PASSWORD:?Nextcloud DB password not set}
-      POSTGRES_USER: nextcloud
-    healthcheck:
-      interval: 10s
-      retries: 5
-      start_period: 30s
-      test:
-        - CMD-SHELL
-        - pg_isready -U nextcloud -d nextcloud
-      timeout: 5s
-    image: postgres:16-alpine
-    networks:
-      proxy: null
-    restart: unless-stopped
-    volumes:
-      - bind:
-          create_host_path: true
-        source: /home/user/Documents/homelab/nextcloud-data/postgres
-        target: /var/lib/postgresql/data
-        type: bind
-  nextcloud-redis:
-    container_name: nextcloud-redis
-    deploy:
-      resources:
-        limits:
-          memory: 128M
-    healthcheck:
-      interval: 10s
-      retries: 5
-      test:
-        - CMD
-        - redis-cli
-        - ping
-      timeout: 5s
-    image: redis:7-alpine
-    networks:
-      proxy: null
-    restart: unless-stopped
   portainer:
     container_name: portainer
     image: portainer/portainer-ce:latest
@@ -622,6 +532,7 @@ services:
       - --entrypoints.web.http.redirections.entryPoint.to=websecure
       - --entrypoints.web.http.redirections.entryPoint.scheme=https
       - --entrypoints.websecure.forwardedheaders.trustedips=127.0.0.1/32,172.16.0.0/12,192.168.0.0/16
+      - --certificatesresolvers.letsencrypt.acme.httpchallenge=true
       - --certificatesresolvers.letsencrypt.acme.httpchallenge.entrypoint=web
       - --certificatesresolvers.letsencrypt.acme.email=${EMAIL}
       - --certificatesresolvers.letsencrypt.acme.storage=/acme.json

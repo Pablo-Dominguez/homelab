@@ -57,9 +57,10 @@ services:
 
       - --entrypoints.websecure.forwardedheaders.trustedips=127.0.0.1/32,172.16.0.0/12,192.168.0.0/16
 
-      # --- CHANGED: Let's Encrypt Resolver (Matches your reference) ---
-      # We renamed 'myresolver' to 'letsencrypt'
-      # --- Use HTTP Challenge instead of TLS ---
+      # --- Let's Encrypt Resolver ---
+      # HTTP-01 must be enabled explicitly; otherwise Traefik logs "HTTP challenge is not enabled"
+      # and routers report the resolver as nonexistent.
+      - --certificatesresolvers.letsencrypt.acme.httpchallenge=true
       - --certificatesresolvers.letsencrypt.acme.httpchallenge.entrypoint=web
       - --certificatesresolvers.letsencrypt.acme.email=${EMAIL}
       - --certificatesresolvers.letsencrypt.acme.storage=/acme.json

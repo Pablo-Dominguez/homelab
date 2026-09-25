@@ -1,6 +1,9 @@
 # Immich — Self-hosted photo and video management
 # ---------------------------------------------------------------------------
-# Photo library path: ${IMMICH_UPLOAD_LOCATION} (defaults to /mnt/disk1/immich/library)
+# Photo library path: ${IMMICH_UPLOAD_LOCATION} (defaults to /mnt/disk1/immich)
+#   This is the upload ROOT: Immich creates library/, upload/, thumbs/,
+#   encoded-video/, profile/ and backups/ inside it.
+# Existing collections: /mnt/disk1/external_libraries via /mnt/external (RO)
 # Access: https://${IMMICH_DOMAIN}  (host-based sub-subdomain — e.g. photos.example.duckdns.org)
 #         LAN + WireGuard only, same strict chain as Fava
 # ---------------------------------------------------------------------------
@@ -10,8 +13,13 @@ services:
     image: ghcr.io/immich-app/immich-server:release
     restart: unless-stopped
     volumes:
-      - ${IMMICH_UPLOAD_LOCATION:-/mnt/disk1/immich/library}:/usr/src/app/upload
+      - ${IMMICH_UPLOAD_LOCATION:-/mnt/disk1/immich}:/usr/src/app/upload
       - /etc/localtime:/etc/localtime:ro
+      # Pre-existing photo collections, indexed in place as Immich External
+      # Libraries. Read-only so Immich can never move or rename the originals,
+      # and deliberately scoped so the upload root, DB dumps and the desktop
+      # trash folder are NOT exposed.
+      - /mnt/disk1/external_libraries:/mnt/external
     environment:
       DB_HOSTNAME: immich-postgres
       DB_USERNAME: postgres
