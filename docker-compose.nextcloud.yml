@@ -1,7 +1,7 @@
 # Nextcloud — Self-hosted cloud drive (Google Drive / Dropbox replacement)
 # ---------------------------------------------------------------------------
 # Access: https://${DOMAIN}/nextcloud  (reuses existing DuckDNS domain — no new subdomain)
-# Data:   ${NEXTCLOUD_DATA_DIR} (defaults to /mnt/disk1/nextcloud/data)
+# Data:   ${NEXTCLOUD_DATA_DIR} (defaults to /mnt/disk2/nextcloud)
 # Auth:   Nextcloud handles its own login — no Traefik basic auth double-prompt
 # ---------------------------------------------------------------------------
 services:
@@ -10,7 +10,19 @@ services:
     image: nextcloud:30-apache
     restart: unless-stopped
     volumes:
-      - ${NEXTCLOUD_DATA_DIR:-/mnt/disk1/nextcloud/data}:/var/www/html/data
+      # The whole Nextcloud webroot (config/config.php, apps/, themes/, updater/)
+      # must be on a NAMED volume. With no volume here Docker creates a throwaway
+      # *anonymous* volume instead, which `docker compose down` (stop-homelab.sh)
+      # orphans - the next `up` then starts on an empty volume and the instance
+      # silently loses config.php and its install state.
+      - nextcloud-html:/var/www/html
+      # Only the (large) user data lives on the data drive.
+      # This directory must ALREADY exist and be owned by www-data (uid 33):
+      # Apache runs as www-data, and Nextcloud cannot create its own data dir -
+      # if it is missing or root-owned the install wizard fails with
+      #   "Cannot create or write into the data directory /var/www/html/data"
+      # start-homelab.sh preflights this path before the stack starts.
+      - ${NEXTCLOUD_DATA_DIR:-/mnt/disk2/nextcloud}:/var/www/html/data
       # --- External storage mounts (uncomment once drives are connected) ---
       # - /mnt/disk1:/mnt/disk1:ro
       # - /mnt/disk2:/mnt/disk2:ro
@@ -103,3 +115,9 @@ services:
       resources:
         limits:
           memory: 128M
+
+volumes:
+  # Explicit name so the volume is stable regardless of the compose project name
+  # (same reasoning as `proxy_network` in docker-compose.base.yml).
+  nextcloud-html:
+    name: nextcloud-html

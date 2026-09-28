@@ -19,7 +19,10 @@ services:
       # Libraries. Read-only so Immich can never move or rename the originals,
       # and deliberately scoped so the upload root, DB dumps and the desktop
       # trash folder are NOT exposed.
-      - /mnt/disk1/external_libraries:/mnt/external
+      # The trailing :ro is load-bearing - without it Docker mounts the
+      # collection read-write and Immich's sidecar/trash cleanup can delete
+      # originals in place.
+      - /mnt/disk1/external_libraries:/mnt/external:ro
     environment:
       DB_HOSTNAME: immich-postgres
       DB_USERNAME: postgres

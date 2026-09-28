@@ -92,7 +92,7 @@ services:
       - INDEXER_MANAGER_TYPE=jackett  # or 'prowlarr'
       - INDEXER_MANAGER_URL=http://gluetun:9117
       - INDEXER_MANAGER_API_KEY=${INDEXER_MANAGER_API_KEY}
-      - INDEXER_MANAGER_INDEXERS=["1337x", "torrentgalaxyclone", "yts", "mejortorrent", "divxtotal"]
+      - INDEXER_MANAGER_INDEXERS=[] # "1337x", "torrentgalaxyclone", "yts", "mejortorrent", "divxtotal"
     volumes:
       - ./comet-data:/app/data
     labels:
