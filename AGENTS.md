@@ -12,7 +12,7 @@ Doing so corrupts them or leaks secrets in plaintext. Any task needing values fr
 
 ## Compose layout
 
-The stack is split across 6 compose files, merged in a fixed order:
+The stack is split across 8 compose files, merged in a fixed order:
 
 ```
 docker-compose.base.yml
@@ -21,12 +21,16 @@ docker-compose.vpn.yml       # duckdns, wg-easy, gluetun
 docker-compose.media.yml     # stremio, jackett, flaresolverr, comet
 docker-compose.home.yml      # adguardhome, homepage, portainer, doku, (disabled baobab)
 docker-compose.services.yml  # fava, price-fetcher
+docker-compose.immich.yml    # immich-server, -machine-learning, -postgres, -redis
+docker-compose.nextcloud.yml # nextcloud-app, -postgres, -redis
 ```
 
 - `docker-compose.full.yml` is **generated** by `./start-homelab.sh` (`docker compose config --no-interpolate`). Never edit it directly; edit the split files, then regenerate.
 - `./start-homelab.sh` brings the stack up; `./stop-homelab.sh` takes it down. Use these, not `docker compose up` on a single file.
-- Validate the merge without touching runtime or needing decrypted secrets (compose auto-loads `.env` and will hard-fail on the ciphertext, so an empty env file is required): `docker compose --env-file /dev/null -f docker-compose.base.yml -f docker-compose.proxy.yml -f docker-compose.vpn.yml -f docker-compose.media.yml -f docker-compose.home.yml -f docker-compose.services.yml config --no-interpolate -q`. Without `--env-file /dev/null` this fails while `.env` is encrypted; `./start-homelab.sh` / `./stop-homelab.sh` also need `.env` decrypted.
+- Validate the merge without touching runtime or needing decrypted secrets (compose auto-loads `.env` and will hard-fail on the ciphertext, so an empty env file is required): `docker compose --env-file /dev/null -f docker-compose.base.yml -f docker-compose.proxy.yml -f docker-compose.vpn.yml -f docker-compose.media.yml -f docker-compose.home.yml -f docker-compose.services.yml -f docker-compose.immich.yml -f docker-compose.nextcloud.yml config --no-interpolate -q`. Without `--env-file /dev/null` this fails while `.env` is encrypted; `./start-homelab.sh` / `./stop-homelab.sh` also need `.env` decrypted.
 - Required vars use `${VAR:?msg}`; the value comes from `.env`. Interpolated vars (e.g. `HOMEPAGE_ALLOWED_HOSTS=192.168.1.100:3005`, `HOME_SERVER_IP`-style) reference the host at `192.168.1.100`.
+- Container data for Immich lives **outside the repo** on the data drive, and is not git-crypt encrypted: `${IMMICH_UPLOAD_LOCATION}` (default `/mnt/disk1/immich`, the upload root) and `/mnt/disk1/external_libraries` (mounted read-only via `/mnt/external`, pre-existing collections). `./start-homelab.sh` preflights these paths — it refuses to start unless `/mnt/disk1` is a real mount and each path resolves onto it, so a missing drive cannot make Docker write into the root filesystem instead.
+- Nextcloud splits state: the webroot (`config/config.php`, `apps/`) is the named volume `nextcloud-html`, while the user data is the bind mount `${NEXTCLOUD_DATA_DIR:-/mnt/disk2/nextcloud}` → `/var/www/html/data`. That directory must exist and be owned by `www-data` (uid 33) *before* starting — Nextcloud cannot create it, and Apache writing as www-data is what the install wizard needs. `./start-homelab.sh` preflights it too (exists, on a real mount, owned by uid 33), because the failure otherwise only surfaces as "Cannot create or write into the data directory /var/www/html/data" in the browser.
 
 ## Service wiring quirks
 
@@ -38,6 +42,7 @@ docker-compose.services.yml  # fava, price-fetcher
 
 ## Workflow
 
-- There are **no tests**. Validation is `docker compose ... config -q` plus reading merged output.
+- Nextcloud major upgrades use `./upgrade-nextcloud.sh [TARGET_MAJOR]` (default `35`). Nextcloud only allows **one major version per upgrade**, so the script hops 30→31→…→TARGET, pulling each `nextcloud:<N>-apache` tag, waiting for the entrypoint's `occ upgrade` to finish (polling `occ status`), then regenerating `docker-compose.full.yml`. Needs a decrypted `.env` and sudo.
+- Validation for compose changes is `docker compose ... config -q` plus reading merged output. Runtime status scripts live in `tests/status/` (driven by `tests/status/run_all.sh`) and security checks in `audit/` (driven by `audit/run-all.sh`) — both are manual, not wired into `start-homelab.sh`.
 - `README.md` is a from-scratch deployment manual and predates the split-compose layout — treat it as context, not as the current ground truth.
 - `SECURITY.md` tracks the security posture; keep it updated when access control changes.

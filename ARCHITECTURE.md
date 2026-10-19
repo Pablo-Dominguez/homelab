@@ -315,6 +315,8 @@ fava-local-only → auth → sec-headers → crowdsec
 | `/dev/net/tun` | `/dev/net/tun` | gluetun | RW | VPN tunnel device |
 | `./bean_folder` | `/app/data` | fava | RW | Beancount ledger files |
 | `./portainer/data` | `/data` | portainer | RW | Portainer state |
+| `${IMMICH_UPLOAD_LOCATION:-/mnt/disk1/immich}` | `/usr/src/app/upload` | immich-server | RW | Immich upload root on the `sda1` data drive (`/mnt/disk1`). Immich creates `library/`, `upload/`, `thumbs/`, `encoded-video/`, `profile/`, `backups/` inside it |
+| `/mnt/disk1/external_libraries` | `/mnt/external` | immich-server | RO | Pre-existing photo collections indexed in place as Immich External Libraries |
 
 ---
 

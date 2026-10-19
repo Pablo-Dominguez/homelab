@@ -1,63 +1,86 @@
 #!/usr/bin/env bash
 # check-image-tags.sh — Audit image tag hygiene across the homelab
 #
-# Reports which images use :latest, which are pinned, and compares against
-# remote digests to detect drift.
+# Reports which images use :latest or an unpinned reference, and whether each
+# image is present locally.
 #
 # Usage: ./check-image-tags.sh [--json]
 
 set -euo pipefail
 
-# All images used in docker-compose.*.yml files
-IMAGES=(
-  "tecnativa/docker-socket-proxy"
-  "traefik:v3.6"
-  "crowdsecurity/crowdsec"
-  "traefik/whoami"
-  "linuxserver/duckdns"
-  "ghcr.io/wg-easy/wg-easy"
-  "qmcgaw/gluetun:latest"
-  "ghcr.io/flaresolverr/flaresolverr:latest"
-  "lscr.io/linuxserver/jackett:latest"
-  "g0ldyy/comet:latest"
-  "gotson/komga:latest"
-  "adguard/adguardhome"
-  "ghcr.io/gethomepage/homepage:latest"
-  "portainer/portainer-ce:latest"
-  "amerkurev/doku:latest"
-  "yegle/fava"
-  "python:3.11-slim"
-)
+# Single source of truth for the image list (derived from the split compose
+# files at runtime, so it can't drift from the stack).
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(dirname "$SCRIPT_DIR")"
+cd "$REPO_ROOT"
+source "$SCRIPT_DIR/lib-images.sh"
+mapfile -t IMAGES < <(derive_images)
 
 OUTPUT_JSON=false
 [[ "${1:-}" == "--json" ]] && OUTPUT_JSON=true
 
-echo "=== Image Tag Hygiene Audit — $(date +%Y-%m-%d) ==="
-echo ""
+if [[ "$OUTPUT_JSON" != true ]]; then
+  echo "=== Image Tag Hygiene Audit — $(date +%Y-%m-%d) ==="
+  echo ""
+fi
 
 PINNED=()
 UNPINNED=()
-DRIFT=()
+JSON_ROWS=()
 
 for image in "${IMAGES[@]}"; do
-  # Determine if image uses a specific tag or :latest/no-tag
-  if [[ "$image" == *":latest" ]] || [[ "$image" != *":"* ]]; then
-    UNPINNED+=("$image")
-    status="⚠️  UNPINNED"
-  else
+  # Only a colon in the final path component introduces an image tag.
+  reference="${image##*/}"
+  if [[ "$image" == *@* ]]; then
     PINNED+=("$image")
+    tag_status="pinned"
     status="✅ PINNED"
+  elif [[ "$reference" == *:* && "${reference##*:}" != "latest" ]]; then
+    PINNED+=("$image")
+    tag_status="pinned"
+    status="✅ PINNED"
+  else
+    UNPINNED+=("$image")
+    tag_status="unpinned"
+    status="⚠️  UNPINNED"
   fi
 
-  # Check local image digest vs remote
-  if docker image inspect "$image" &>/dev/null 2>&1; then
-    local_digest=$(docker image inspect "$image" --format='{{.RepoDigests}}' 2>/dev/null || echo "unknown")
-    local_id=$(docker image inspect "$image" --format='{{.ID}}' 2>/dev/null || echo "unknown")
+  if local_id=$(docker image inspect "$image" --format='{{.ID}}' 2>/dev/null); then
+    :
+  else
+    local_id=""
+  fi
+
+  if [[ "$OUTPUT_JSON" == true ]]; then
+    JSON_ROWS+=( "$image"$'\t'"$tag_status"$'\t'"$local_id" )
+  elif [[ -n "$local_id" ]]; then
     printf "  %-50s %-14s local=%s\n" "$image" "$status" "${local_id:0:12}"
   else
     printf "  %-50s %-14s (not pulled locally)\n" "$image" "$status"
   fi
 done
+
+if [[ "$OUTPUT_JSON" == true ]]; then
+  printf '%s\n' "${JSON_ROWS[@]}" | python3 -c '
+import json, sys
+
+images = []
+for row in sys.stdin:
+    image, tag_status, local_id = row.rstrip("\n").split("\t", 2)
+    images.append({
+        "image": image,
+        "tag_status": tag_status,
+        "local_image_id": local_id or None,
+    })
+
+print(json.dumps({
+    "images": images,
+    "pinned_count": sum(i["tag_status"] == "pinned" for i in images),
+    "unpinned_count": sum(i["tag_status"] == "unpinned" for i in images),
+}, indent=2))
+'
+  exit 0
+fi
 
 echo ""
 echo "=== Summary ==="

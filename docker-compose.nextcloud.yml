@@ -1,0 +1,143 @@
+# Nextcloud — Self-hosted cloud drive (Google Drive / Dropbox replacement)
+# ---------------------------------------------------------------------------
+# Access: https://${DOMAIN}/nextcloud  (reuses existing DuckDNS domain — no new subdomain)
+# Data:   ${NEXTCLOUD_DATA_DIR} (defaults to /mnt/disk2/nextcloud)
+# Auth:   Nextcloud handles its own login — no Traefik basic auth double-prompt
+# ---------------------------------------------------------------------------
+services:
+  nextcloud-app:
+    container_name: nextcloud-app
+    image: nextcloud:35-apache
+    restart: unless-stopped
+    volumes:
+      # The whole Nextcloud webroot (config/config.php, apps/, themes/, updater/)
+      # must be on a NAMED volume. With no volume here Docker creates a throwaway
+      # *anonymous* volume instead, which `docker compose down` (stop-homelab.sh)
+      # orphans - the next `up` then starts on an empty volume and the instance
+      # silently loses config.php and its install state.
+      - nextcloud-html:/var/www/html
+      # Only the (large) user data lives on the data drive.
+      # This directory must ALREADY exist and be owned by www-data (uid 33):
+      # Apache runs as www-data, and Nextcloud cannot create its own data dir -
+      # if it is missing or root-owned the install wizard fails with
+      #   "Cannot create or write into the data directory /var/www/html/data"
+      # start-homelab.sh preflights this path before the stack starts.
+      - ${NEXTCLOUD_DATA_DIR:-/mnt/disk2/nextcloud}:/var/www/html/data
+      # --- External storage mounts (uncomment once drives are connected) ---
+      # - /mnt/disk1:/mnt/disk1:ro
+      # - /mnt/disk2:/mnt/disk2:ro
+      # - /mnt/ssd1:/mnt/ssd1:ro
+    environment:
+      POSTGRES_HOST: nextcloud-postgres
+      POSTGRES_DB: nextcloud
+      POSTGRES_USER: nextcloud
+      POSTGRES_PASSWORD: ${NEXTCLOUD_DB_PASSWORD:?Nextcloud DB password not set}
+      REDIS_HOST: nextcloud-redis
+      NEXTCLOUD_TRUSTED_DOMAINS: ${DOMAIN}
+      OVERWRITEHOST: ${DOMAIN}
+      OVERWRITEPROTOCOL: https
+      OVERWRITEWEBROOT: /nextcloud
+      OVERWRITECLIURL: https://${DOMAIN}/nextcloud
+      PHP_MEMORY_LIMIT: 512M
+      PHP_UPLOAD_LIMIT: 10G
+    networks:
+      - proxy
+    depends_on:
+      nextcloud-postgres:
+        condition: service_healthy
+      nextcloud-redis:
+        condition: service_healthy
+    labels:
+      - traefik.enable=true
+      # Path-based routing — reuses existing ${DOMAIN}, no new DuckDNS subdomain needed
+      # Priority 100 ensures this wins over Stremio/streaming routers on the same domain (default priority=0)
+      - traefik.http.routers.nextcloud.priority=100
+      - traefik.http.routers.nextcloud.rule=Host(`${DOMAIN}`) && PathPrefix(`/nextcloud`)
+      - traefik.http.routers.nextcloud.entrypoints=websecure
+      - traefik.http.routers.nextcloud.tls=true
+      - traefik.http.routers.nextcloud.tls.certresolver=letsencrypt
+      - traefik.http.services.nextcloud.loadbalancer.server.port=80
+
+      # Security middleware chain for Nextcloud:
+      #   crowdsec     — blocks malicious IPs
+      #   nextcloud-ratelimit — generous flood guard (see below). The shared
+      #                         `ratelimit` (20 req/s, burst 50) is far too
+      #                         tight for a file-sync service and silently
+      #                         drops WebDAV uploads with HTTP 429.
+      #   nextcloud-headers — security headers WITHOUT frameDeny (Nextcloud embeds content)
+      # No 'auth' middleware — Nextcloud handles its own login.
+      # nextcloud-local-only locks access to LAN + WireGuard only: the phone must
+      # be on the VPN to reach Nextcloud (matches the Fava/Immich allowlist).
+      - traefik.http.middlewares.nextcloud-local-only.ipallowlist.sourcerange=127.0.0.1/32,192.168.0.0/16,10.8.0.0/24,172.16.0.0/12
+      - traefik.http.middlewares.nextcloud-headers.headers.browserXssFilter=true
+      - traefik.http.middlewares.nextcloud-headers.headers.contentTypeNosniff=true
+      - traefik.http.middlewares.nextcloud-headers.headers.forceSTSHeader=true
+      - traefik.http.middlewares.nextcloud-headers.headers.stsSeconds=31536000
+            # Strip /nextcloud prefix before forwarding to Nextcloud Apache (which serves at root).
+      # OVERWRITEWEBROOT=/nextcloud (set in env) makes Nextcloud generate URLs with the prefix.
+      - traefik.http.middlewares.nextcloud-strip-prefix.stripprefix.prefixes=/nextcloud
+
+      # Dedicated, generous rate limit for a file-sync service.
+      # The shared `ratelimit` middleware (average=20/s, burst=50) is far too
+      # tight here: opening the Files app alone pulls in ~80 JS chunks, and a
+      # folder upload fires dozens of parallel MKCOL/PUT requests. Every
+      # request over the limit is answered "429 Too Many Requests" by Traefik
+      # BEFORE it reaches Nextcloud, so upload/sync chunks are lost - the
+      # client reports "some files did not upload" while Nextcloud's own log
+      # stays clean. Observed 2026-09-28: 12x PUT 429 + 10x MKCOL 429 during a
+      # single folder upload, plus 31x GET 429 for UI assets - all logged with
+      # service "-", i.e. rejected by Traefik, not by Nextcloud.
+      # crowdsec and Nextcloud's own bruteforce protection remain the
+      # brute-force defence; this limiter is only a coarse flood guard.
+      - traefik.http.middlewares.nextcloud-ratelimit.ratelimit.average=100
+      - traefik.http.middlewares.nextcloud-ratelimit.ratelimit.burst=500
+      - traefik.http.routers.nextcloud.middlewares=nextcloud-local-only,crowdsec,nextcloud-ratelimit,nextcloud-headers,nextcloud-strip-prefix
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
+  nextcloud-postgres:
+    container_name: nextcloud-postgres
+    image: postgres:16-alpine
+    restart: unless-stopped
+    volumes:
+      - ./nextcloud-data/postgres:/var/lib/postgresql/data
+    environment:
+      POSTGRES_USER: nextcloud
+      POSTGRES_PASSWORD: ${NEXTCLOUD_DB_PASSWORD:?Nextcloud DB password not set}
+      POSTGRES_DB: nextcloud
+    networks:
+      - proxy
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U nextcloud -d nextcloud"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+
+  nextcloud-redis:
+    container_name: nextcloud-redis
+    image: redis:7-alpine
+    restart: unless-stopped
+    networks:
+      - proxy
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+
+volumes:
+  # Explicit name so the volume is stable regardless of the compose project name
+  # (same reasoning as `proxy_network` in docker-compose.base.yml).
+  nextcloud-html:
+    name: nextcloud-html

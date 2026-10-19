@@ -9,7 +9,8 @@ services:
     ports:
       - "53:53/tcp"
       - "53:53/udp"
-      - "3001:3000/tcp" # Used ONLY for the initial setup wizard
+      # 3001 is the one-time AdGuard setup wizard. It is only needed while (re)running
+      # the wizard — re-add temporarily if required:  - "3001:3000/tcp"
       - "3002:80/tcp"   # Used for the dashboard AFTER setup is complete
     volumes:
       - ./adguard/work:/opt/adguardhome/work
