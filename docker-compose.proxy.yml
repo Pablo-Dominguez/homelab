@@ -18,7 +18,7 @@ services:
 
   # 2. Traefik (The Gateway)
   traefik:
-    image: traefik:v3.6.19
+    image: traefik:v3.7.13
     container_name: traefik
     restart: unless-stopped
     environment:
@@ -37,12 +37,18 @@ services:
     networks:
       - proxy
       - docker-socket
+    # Pin the working directory so Traefik's relative plugin dir ("./plugins-storage")
+    # is deterministically /plugins-storage, regardless of the image default.
+    working_dir: /
     volumes:
       # Note: We map to /data/acme.json to match the reference style,
       # but sticking to your existing /acme.json is fine too.
       # Let's keep your path to avoid confusion:
       - ./traefik/acme.json:/acme.json
       - ./traefik/logs:/var/log/traefik
+      # Persist downloaded plugins so a restart/recreate does not depend on an
+      # internet download (a DNS blip previously left every router invalid).
+      - traefik-plugins:/plugins-storage
     command:
       - --api.dashboard=true
       - --providers.docker=true
@@ -103,12 +109,16 @@ services:
       - "traefik.http.middlewares.ratelimit.ratelimit.average=20"
       - "traefik.http.middlewares.ratelimit.ratelimit.burst=50"
 
-      - "traefik.http.routers.api.middlewares=crowdsec,ratelimit,sec-headers,auth" #
+      # Restrict the dashboard/API to LAN + WireGuard only (defence in depth
+      # behind the shared `auth` middleware). Matches the Fava/Immich allowlist.
+      - "traefik.http.middlewares.traefik-dashboard-local-only.ipallowlist.sourcerange=127.0.0.1/32,192.168.0.0/16,10.8.0.0/24,172.16.0.0/12"
+
+      - "traefik.http.routers.api.middlewares=traefik-dashboard-local-only,crowdsec,ratelimit,sec-headers,auth"
       # - "traefik.http.routers.api.middlewares=ratelimit,sec-headers"
 
   # 3. CrowdSec (The Brains/IDS)
   crowdsec:
-    image: crowdsecurity/crowdsec:v1.7.8
+    image: crowdsecurity/crowdsec:v1.8.1
     container_name: crowdsec
     restart: unless-stopped
     environment:
@@ -143,3 +153,8 @@ services:
       
       # Tell Traefik which port the container uses internally
       - "traefik.http.services.whoami.loadbalancer.server.port=80"
+
+volumes:
+  # Stable name so the plugin cache survives compose project renames.
+  traefik-plugins:
+    name: traefik-plugins

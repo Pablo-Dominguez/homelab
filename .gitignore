@@ -19,3 +19,6 @@ baobab/config/*
 immich-data/
 nextcloud-data/
 storage-analyzer/
+vulnerabilities-report*.txt
+vulnerabilities-report*.json
+vulnerabilities-report*.stderr.log

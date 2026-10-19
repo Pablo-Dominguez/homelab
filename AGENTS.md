@@ -42,6 +42,7 @@ docker-compose.nextcloud.yml # nextcloud-app, -postgres, -redis
 
 ## Workflow
 
+- Nextcloud major upgrades use `./upgrade-nextcloud.sh [TARGET_MAJOR]` (default `35`). Nextcloud only allows **one major version per upgrade**, so the script hops 30→31→…→TARGET, pulling each `nextcloud:<N>-apache` tag, waiting for the entrypoint's `occ upgrade` to finish (polling `occ status`), then regenerating `docker-compose.full.yml`. Needs a decrypted `.env` and sudo.
 - Validation for compose changes is `docker compose ... config -q` plus reading merged output. Runtime status scripts live in `tests/status/` (driven by `tests/status/run_all.sh`) and security checks in `audit/` (driven by `audit/run-all.sh`) — both are manual, not wired into `start-homelab.sh`.
 - `README.md` is a from-scratch deployment manual and predates the split-compose layout — treat it as context, not as the current ground truth.
 - `SECURITY.md` tracks the security posture; keep it updated when access control changes.

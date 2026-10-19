@@ -1,6 +1,6 @@
 # Homelab Security Report
 
-_Last reviewed: 2026-06-01_
+_Last reviewed: 2026-10-19_
 
 ---
 
@@ -44,13 +44,14 @@ _Last reviewed: 2026-06-01_
 
 | # | Finding | Severity | Status | Recommendation |
 |---|---------|----------|--------|----------------|
-| N1 | **Jackett** (port 9117) and **Stremio addon** (port 8080) published directly on the host via `gluetun` — bypass Traefik auth chain | High | ⚠️ Open | Firewall these ports to LAN only (e.g. `iptables` or router rules). They are media-only services and should never be internet-facing. |
-| N2 | **`comet`** router has no auth middleware — publicly accessible over HTTPS | High | ✅ Fixed | Added `traefik.http.routers.comet.middlewares=crowdsec,ratelimit,sec-headers,auth` in `docker-compose.media.yml` |
-| N3 | **`wg-easy`** admin UI published on port 51821 with no enforced LAN restriction | Medium | ⚠️ Open | Remove port 51821 from `docker-compose.vpn.yml` once initial setup is complete, or firewall to LAN only |
-| N4 | **AdGuard** setup wizard port 3001 still published | Medium | ⚠️ Open | Remove `"3001:3000/tcp"` from `docker-compose.home.yml` if initial setup is complete |
-| N5 | **Traefik dashboard** has no IP allowlist — only basic auth protects it | Medium | ⚠️ Open | Add `fava`-style `ipallowlist` middleware restricted to `192.168.0.0/16,10.8.0.0/24` |
-| N6 | **`portainer`** and **`homepage`** on ports 9000 / 3005 with no firewall enforcement in compose | 🔵 Low | 🔵 Accepted | These intentionally have no Traefik labels. Ensure host firewall (UFW/iptables) blocks them from WAN. |
-| N7 | **Stremio Web UI** (11470) and **Stremio API** routers had no auth — publicly accessible over HTTPS | High | ✅ Fixed | Added `auth` middleware chain (`crowdsec,ratelimit,sec-headers,auth,stremio-headers`) to both routers in `docker-compose.vpn.yml` |
+| N1 | **Jackett** (9117) and **Stremio** (8080/11470) are published directly via `gluetun`, bypassing Traefik | High | ⚠️ Open | `firewall-docker-user.sh` can restrict published ports to LAN/VPN, but it must be installed and verified on the host. |
+| N2 | **`comet`** router previously lacked auth middleware | High | ✅ Fixed | Added `traefik.http.routers.comet.middlewares=crowdsec,ratelimit,sec-headers,auth` in `docker-compose.media.yml` |
+| N3 | **`wg-easy`** admin UI is published on port 51821 | Medium | ⚠️ Open | The firewall script includes this port; install and verify the host rules, or remove the mapping when no longer needed. |
+| N4 | **AdGuard** setup wizard port 3001 was published | Medium | ✅ Fixed | Removed `3001:3000/tcp` from `docker-compose.home.yml`; temporarily restore only if the setup wizard is needed. |
+| N5 | **Traefik dashboard** previously lacked an IP allowlist | Medium | ✅ Fixed | Added an IP allowlist for localhost, LAN, WireGuard, and Docker bridge source ranges in `docker-compose.proxy.yml`. |
+| N6 | **`portainer`**, **`homepage`**, and other LAN-only services use host-published ports | High | ⚠️ Open | Host port publishing is not LAN-only by itself. Install `firewall-docker-user.sh` and verify reachability from outside the allowed networks. |
+| N7 | **Stremio Web UI** and **Stremio API** routers previously lacked auth | High | ✅ Fixed | Added `auth` middleware chain (`crowdsec,ratelimit,sec-headers,auth,stremio-headers`) to both routers in `docker-compose.vpn.yml` |
+| N8 | **Nextcloud** previously had no network allowlist | High | ✅ Fixed | Added a Traefik IP allowlist for LAN and WireGuard clients in `docker-compose.nextcloud.yml`; access from outside those networks requires VPN. |
 
 ---
 
@@ -62,7 +63,7 @@ _Last reviewed: 2026-06-01_
 | T2 | `forwardedheaders.trustedips` covers all RFC1918 (`172.16.0.0/12`, `192.168.0.0/16`) — any LAN host or Docker container can forge `X-Forwarded-For` | Medium | ⚠️ Open | Narrow to the actual upstream proxy IP or the specific Docker bridge subnet. This can undermine `fava`'s `ipallowlist` middleware. |
 | T3 | `stremio-headers` middleware uses `accessControlAllowOriginList=*` (wildcard CORS) | Medium | ⚠️ Open | Scope to specific origins (e.g. `https://${STREMIO_DOMAIN}`) once streaming setup is stable |
 | T4 | `NO_CORS: 1` in Stremio container disables CORS server-side | Medium | ⚠️ Open | Remove once `accessControlAllowOriginList` is properly scoped (T3) |
-| T5 | **All Traefik-exposed routers now use the centralized `auth` middleware chain** — `stremio-web`, `stremio-api`, `comet` previously had no auth | High | ✅ Fixed | All six routers now enforce `crowdsec,ratelimit,sec-headers,auth` (stremio routes additionally keep `stremio-headers`). Centralized `auth` = Basic Auth from `TRAEFIK_BASIC_AUTH_USERS`. |
+| T5 | **Stremio and Comet routers previously had no authentication** | High | ✅ Fixed | Auth-protected Traefik routers use the shared Basic Auth chain; Nextcloud intentionally uses its own login. |
 
 ---
 
@@ -78,29 +79,30 @@ _Last reviewed: 2026-06-01_
 
 ## Audit & Vulnerability Scanning
 
-### 2026-07-25 — Security Audit Completed
+### 2026-10-19 — Security Configuration Review
 
-A full configuration review was performed against all six `docker-compose.*.yml` files. Results live in [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md).
+A configuration review was performed against the split Compose files. Results live in [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md).
 
 **What was fixed during this audit:**
 
 | Finding | Change |
 |---------|--------|
-| Comet router had **no** middleware chain | Added `traefik.http.routers.comet.middlewares=crowdsec,ratelimit,sec-headers,auth` in `docker-compose.media.yml` |
-| Stremio Web UI / API routers had no authentication | Added chain `crowdsec,ratelimit,sec-headers,auth,stremio-headers` to both in `docker-compose.vpn.yml` |
+| AdGuard setup wizard was host-published | Removed the `3001:3000/tcp` mapping from `docker-compose.home.yml` |
+| Traefik dashboard was missing an IP allowlist | Added a LAN/WireGuard allowlist in `docker-compose.proxy.yml` |
+| Nextcloud was reachable from the public internet | Added a LAN/WireGuard allowlist in `docker-compose.nextcloud.yml` |
+| LAN-only Docker-published ports had no repository firewall helper | Added `firewall-docker-user.sh`; it must still be installed and verified on the host |
 
-**Still open (tracked in SECURITY_AUDIT.md §5):**
-- Restrict gluetun host ports (9117/11470/8080) to LAN via firewall (H3)
-- Remove AdGuard 3001 + wg-easy 51821 port mappings (M2/M3)
-- Add IP allowlist to Traefik dashboard (M1)
-- Narrow `forwardedheaders.trustedips` (M4)
-- Firewall Portainer 9000 / Homepage 3005 to LAN (H2)
+**Still open:**
+- Install the host firewall helper to restrict LAN-only published ports, including 9117/11470/8080, 51821, 9000, and 3005.
+- Narrow `forwardedheaders.trustedips` (T2).
+- Scope Stremio's wildcard CORS configuration and revisit `NO_CORS` (T3/T4).
+- Review Portainer's direct Docker socket mount (C1).
 
 ### Vulnerability Scanning Workflow
 
 A periodic CVE scanner is available:
 
-- **`scan-vulnerabilities.sh`** — scans all 17 compose images with Trivy (default) or Grype. Writes `vulnerabilities-report.txt`.
+- **`scan-vulnerabilities.sh`** — scans registry images derived from the split Compose files with Trivy (default) or Grype. JSON reports are supported by the parser; failed image scans now fail the run rather than silently producing an incomplete report. Generated reports and stderr logs are ignored by Git.
 - **`SECURITY_CVE_TRACKER.md`** — persistent record of CVEs (ID, severity, affected image/service, detection date, remediation status) + full remediation workflow.
 - Recommended cron: weekly — see `SECURITY_CVE_TRACKER.md §4.4`.
 
@@ -126,8 +128,8 @@ Before uncommenting the service in `docker-compose.home.yml`:
 |----------|-------|-------------|---------|------------|
 | Secrets in git | 5 | 5 | 0 | 0 |
 | Container isolation | 5 | 2 | 2 | 1 |
-| Network exposure | 7 | 2 | 4 | 1 |
+| Network exposure | 8 | 5 | 3 | 0 |
 | Traefik config | 5 | 2 | 3 | 0 |
 | Container hardening | 3 | 0 | 2 | 1 |
 | CVE scanning | 13 | 10 | 0 | 3 |
-| **Total** | **38** | **21** | **11** | **6** |
+| **Total** | **39** | **24** | **10** | **5** |

@@ -7,7 +7,7 @@
 services:
   nextcloud-app:
     container_name: nextcloud-app
-    image: nextcloud:30-apache
+    image: nextcloud:35-apache
     restart: unless-stopped
     volumes:
       # The whole Nextcloud webroot (config/config.php, apps/, themes/, updater/)
@@ -60,10 +60,15 @@ services:
 
       # Security middleware chain for Nextcloud:
       #   crowdsec     — blocks malicious IPs
-      #   ratelimit    — 20 req/s average, 50 burst (prevents brute-force)
+      #   nextcloud-ratelimit — generous flood guard (see below). The shared
+      #                         `ratelimit` (20 req/s, burst 50) is far too
+      #                         tight for a file-sync service and silently
+      #                         drops WebDAV uploads with HTTP 429.
       #   nextcloud-headers — security headers WITHOUT frameDeny (Nextcloud embeds content)
-      # No 'auth' middleware — Nextcloud handles its own login
-      # No IP allowlist — this is a cloud drive, needs to be reachable from anywhere
+      # No 'auth' middleware — Nextcloud handles its own login.
+      # nextcloud-local-only locks access to LAN + WireGuard only: the phone must
+      # be on the VPN to reach Nextcloud (matches the Fava/Immich allowlist).
+      - traefik.http.middlewares.nextcloud-local-only.ipallowlist.sourcerange=127.0.0.1/32,192.168.0.0/16,10.8.0.0/24,172.16.0.0/12
       - traefik.http.middlewares.nextcloud-headers.headers.browserXssFilter=true
       - traefik.http.middlewares.nextcloud-headers.headers.contentTypeNosniff=true
       - traefik.http.middlewares.nextcloud-headers.headers.forceSTSHeader=true
@@ -71,7 +76,22 @@ services:
             # Strip /nextcloud prefix before forwarding to Nextcloud Apache (which serves at root).
       # OVERWRITEWEBROOT=/nextcloud (set in env) makes Nextcloud generate URLs with the prefix.
       - traefik.http.middlewares.nextcloud-strip-prefix.stripprefix.prefixes=/nextcloud
-      - traefik.http.routers.nextcloud.middlewares=crowdsec,ratelimit,nextcloud-headers,nextcloud-strip-prefix
+
+      # Dedicated, generous rate limit for a file-sync service.
+      # The shared `ratelimit` middleware (average=20/s, burst=50) is far too
+      # tight here: opening the Files app alone pulls in ~80 JS chunks, and a
+      # folder upload fires dozens of parallel MKCOL/PUT requests. Every
+      # request over the limit is answered "429 Too Many Requests" by Traefik
+      # BEFORE it reaches Nextcloud, so upload/sync chunks are lost - the
+      # client reports "some files did not upload" while Nextcloud's own log
+      # stays clean. Observed 2026-09-28: 12x PUT 429 + 10x MKCOL 429 during a
+      # single folder upload, plus 31x GET 429 for UI assets - all logged with
+      # service "-", i.e. rejected by Traefik, not by Nextcloud.
+      # crowdsec and Nextcloud's own bruteforce protection remain the
+      # brute-force defence; this limiter is only a coarse flood guard.
+      - traefik.http.middlewares.nextcloud-ratelimit.ratelimit.average=100
+      - traefik.http.middlewares.nextcloud-ratelimit.ratelimit.burst=500
+      - traefik.http.routers.nextcloud.middlewares=nextcloud-local-only,crowdsec,nextcloud-ratelimit,nextcloud-headers,nextcloud-strip-prefix
     deploy:
       resources:
         limits:
