@@ -74,7 +74,7 @@ Addresses the 11 open findings from `SECURITY.md`. Runs in dry-run mode by defau
 
 ### Track C — VPN Privacy / ISP Leak Verification 🔐
 
-Verifies that all media/torrent traffic is hidden from your ISP. Services using `network_mode: service:gluetun`: stremio, jackett, flaresolverr, comet.
+Verifies that all media/torrent traffic is hidden from your ISP. Services using `network_mode: service:gluetun`: stremio, jackett, flaresolverr. (`comet` runs on `proxy_network` and only queries Jackett via `gluetun:9117`; the torrents themselves are fetched by the Stremio server inside the VPN.)
 
 | Script | Purpose |
 |--------|---------|

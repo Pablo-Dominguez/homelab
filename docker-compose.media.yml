@@ -77,6 +77,16 @@ services:
       - TZ=Etc/UTC
     volumes:
       - ./jackett-data:/config
+    # Comet asks Jackett for its indexer list at startup and only retries every
+    # INDEXER_MANAGER_UPDATE_INTERVAL (900s by default). Jackett needs ~6s to
+    # bind :9117 after start, so without this healthcheck Comet can win the race,
+    # get ECONNREFUSED and scrape nothing until the next refresh.
+    healthcheck:
+      test: ["CMD-SHELL", "/usr/bin/wget -q -O /dev/null http://127.0.0.1:9117/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
     restart: unless-stopped
 
   comet:
@@ -93,14 +103,31 @@ services:
       - INDEXER_MANAGER_URL=http://gluetun:9117
       - INDEXER_MANAGER_API_KEY=${INDEXER_MANAGER_API_KEY}
       - INDEXER_MANAGER_INDEXERS=[] # "1337x", "torrentgalaxyclone", "yts", "mejortorrent", "divxtotal"
+      # Refresh the Jackett indexer list more often than the 900s default so a
+      # missed startup refresh self-heals within minutes instead of 15.
+      - INDEXER_MANAGER_UPDATE_INTERVAL=300
+      # Comet-native protection for the addon. Stremio clients cannot send
+      # HTTP basic auth, so the Traefik router below deliberately has no `auth`
+      # middleware: PUBLIC_API_TOKEN mounts the Stremio API under /s/<token>/…
+      # and CONFIGURE_PAGE_PASSWORD puts a login in front of /configure.
+      - CONFIGURE_PAGE_PASSWORD=${CONFIGURE_PAGE_PASSWORD:?Comet configure password not set}
+      - PUBLIC_API_TOKEN=${PUBLIC_API_TOKEN:?Comet public API token not set}
     volumes:
       - ./comet-data:/app/data
+    # Do not start Comet until Jackett actually answers on :9117 (see the
+    # jackett healthcheck above); otherwise Comet caches an empty indexer list.
+    depends_on:
+      jackett:
+        condition: service_healthy
     labels:
       - "traefik.enable=true"
       - "traefik.http.routers.comet.rule=Host(`${STREMIO_JACKETT_DOMAIN:?Domain not set}`)"
       - "traefik.http.routers.comet.entrypoints=websecure"
       - "traefik.http.routers.comet.tls.certresolver=letsencrypt"
-      - "traefik.http.routers.comet.middlewares=crowdsec,ratelimit,sec-headers,auth"
+      # No `auth` here on purpose: Stremio addon fetches cannot send HTTP basic
+      # auth. Comet itself enforces PUBLIC_API_TOKEN (/s/<token>) and the
+      # /configure password; Traefik keeps CrowdSec, rate limiting and headers.
+      - "traefik.http.routers.comet.middlewares=crowdsec,ratelimit,sec-headers"
       - "traefik.http.services.comet.loadbalancer.server.port=3000"
 
   komga:
