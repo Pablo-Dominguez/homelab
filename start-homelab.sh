@@ -18,6 +18,13 @@ Usage: ./start-homelab.sh [--no-pull] [--no-prune]
 
   --no-pull   Skip pulling images from registries (use images on disk only).
   --no-prune  Skip pruning dangling images after the stack starts.
+
+Preflight checks verify required secrets/state files exist with private
+permissions, data-drive mounts are present, the Nextcloud data root is owned
+and writable/searchable by www-data (uid 33), and the baobab scan anchor
+(/srv/baobab) exists on the home filesystem holding only the bind-mount
+targets Docker creates. The script reports permission fixes; it does not
+chmod files.
 EOF
       exit 0 ;;
     *)
@@ -38,7 +45,71 @@ COMPOSE_FILES=(
   -f docker-compose.nextcloud.yml
 )
 
-# 2. Preflight: the data drive must be a real mount before anything starts.
+# 2. Preflight: check required tools and Docker access before making changes.
+for tool in docker findmnt stat sed tail; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "ERROR: required command '$tool' is not installed or not in PATH." >&2
+    exit 1
+  fi
+done
+if ! docker info >/dev/null 2>&1; then
+  echo "ERROR: cannot access the Docker daemon." >&2
+  echo "       Start Docker and ensure this user can run 'docker'." >&2
+  exit 1
+fi
+
+# Read a single known, non-secret path value from .env without printing any
+# other environment values. Compose uses its default when a value is unset or
+# empty; this mirrors that behavior for the host-side mount preflight.
+env_value() {
+  local key="$1" value
+  if [[ -v "$key" ]]; then
+    value="${!key}"
+  else
+    value="$(sed -n "s/^${key}=//p" "$REPO_ROOT/.env" 2>/dev/null | tail -n 1)"
+  fi
+  value="${value%$'\r'}"
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  if [[ "$value" == \"*\" && "$value" == *\" ]]; then
+    value="${value:1:${#value}-2}"
+  elif [[ "$value" == \'*\' && "$value" == *\' ]]; then
+    value="${value:1:${#value}-2}"
+  fi
+  printf '%s' "$value"
+}
+
+# These files are host-side secrets/state, not values to print or repair
+# automatically. git-crypt protects repository contents but does not guarantee
+# safe working-tree permissions after unlock or checkout.
+check_private_file() {
+  local path="$1" required_mode="$2" purpose mode
+  purpose="$3"
+  if [ ! -f "$path" ]; then
+    echo "ERROR: required $purpose file '$path' is missing or is not a regular file." >&2
+    exit 1
+  fi
+  if [ ! -s "$path" ]; then
+    echo "ERROR: required $purpose file '$path' is empty." >&2
+    exit 1
+  fi
+  mode="$(stat -c %a -- "$path")"
+  if [ "$mode" != "$required_mode" ]; then
+    echo "ERROR: $purpose file '$path' has mode $mode; expected $required_mode." >&2
+    echo "       Correct it with: chmod $required_mode '$path'" >&2
+    exit 1
+  fi
+}
+
+if [ ! -f "$REPO_ROOT/.env" ]; then
+  echo "ERROR: $REPO_ROOT/.env is missing; Compose needs it for required settings." >&2
+  exit 1
+fi
+check_private_file "$REPO_ROOT/.env" 600 "environment/secrets"
+check_private_file "$REPO_ROOT/traefik/acme.json" 600 "Traefik ACME account/certificate store"
+check_private_file "$REPO_ROOT/windscribe.ovpn" 600 "OpenVPN configuration"
+
+# 3. Preflight: the data drive must be a real mount before anything starts.
 #    findmnt is used instead of `test -d` because an unmounted drive leaves an
 #    empty directory on the root filesystem that `test -d` accepts happily —
 #    containers would then write into the 122G root partition.
@@ -46,11 +117,15 @@ COMPOSE_FILES=(
 #    root (uid=0), and Immich's own System Integrity check reports folder
 #    status at runtime.
 DATA_MOUNT="/mnt/disk1"
-# Must match the host paths bind-mounted in the compose files
-DATA_PATHS=(
-  "/mnt/disk1/immich"              # Immich upload root
-  "/mnt/disk1/external_libraries"  # Immich external libraries (read-only)
-)
+IMMICH_UPLOAD_LOCATION="$(env_value IMMICH_UPLOAD_LOCATION)"
+IMMICH_UPLOAD_LOCATION="${IMMICH_UPLOAD_LOCATION:-/mnt/disk1/immich}"
+case "$IMMICH_UPLOAD_LOCATION" in
+  /*) ;;
+  *)
+    echo "ERROR: IMMICH_UPLOAD_LOCATION must be an absolute host path." >&2
+    exit 1
+    ;;
+esac
 
 if ! findmnt --mountpoint "$DATA_MOUNT" >/dev/null 2>&1; then
   echo "ERROR: $DATA_MOUNT is not a mounted filesystem." >&2
@@ -59,30 +134,37 @@ if ! findmnt --mountpoint "$DATA_MOUNT" >/dev/null 2>&1; then
   exit 1
 fi
 
-DATA_SOURCE="$(findmnt -n -o SOURCE --mountpoint "$DATA_MOUNT")"
+DATA_MOUNTPOINT="$(findmnt -n -o TARGET --mountpoint "$DATA_MOUNT")"
+DATA_PATHS=(
+  "$IMMICH_UPLOAD_LOCATION"        # Immich upload root
+  "/mnt/disk1/external_libraries"  # Immich external libraries (read-only)
+)
 for path in "${DATA_PATHS[@]}"; do
   if [ ! -d "$path" ]; then
     echo "ERROR: $path does not exist. Create it after mounting $DATA_MOUNT." >&2
     exit 1
   fi
-  if [ "$(findmnt -n -o SOURCE --target "$path")" != "$DATA_SOURCE" ]; then
-    echo "ERROR: $path is not on $DATA_MOUNT ($DATA_SOURCE)." >&2
+  if [ "$(findmnt -n -o TARGET --target "$path")" != "$DATA_MOUNTPOINT" ]; then
+    echo "ERROR: $path is not on the mounted filesystem at $DATA_MOUNT." >&2
     exit 1
   fi
 done
 
-# 2b. Nextcloud data directory. docker-compose.nextcloud.yml bind-mounts it at
+# 4. Nextcloud data directory. docker-compose.nextcloud.yml bind-mounts it at
 #     /var/www/html/data and Apache runs there as www-data (uid 33). Nextcloud
 #     cannot create its own data directory, and when it is missing/root-owned
 #     the failure only shows up in the browser during the install wizard as
 #     "Cannot create or write into the data directory /var/www/html/data".
 #     Refuse to start instead, and never write into the root filesystem.
-ROOT_SOURCE="$(findmnt -n -o SOURCE --target /)"
 # Value must match .env, falling back to the default in the compose file.
-NEXTCLOUD_DATA_DIR="$(sed -n 's/^NEXTCLOUD_DATA_DIR=//p' "$REPO_ROOT/.env" 2>/dev/null | tail -n 1 | tr -d '"\r')"
+NEXTCLOUD_DATA_DIR="$(env_value NEXTCLOUD_DATA_DIR)"
 case "$NEXTCLOUD_DATA_DIR" in
-  /*) ;;                                           # absolute path set in .env
-  *)  NEXTCLOUD_DATA_DIR="/mnt/disk2/nextcloud" ;; # compose default
+  "") NEXTCLOUD_DATA_DIR="/mnt/disk2/nextcloud" ;;
+  /*) ;;
+  *)
+    echo "ERROR: NEXTCLOUD_DATA_DIR must be an absolute host path." >&2
+    exit 1
+    ;;
 esac
 
 if [ ! -d "$NEXTCLOUD_DATA_DIR" ]; then
@@ -93,23 +175,112 @@ if [ ! -d "$NEXTCLOUD_DATA_DIR" ]; then
   echo "         sudo mkdir -p $NEXTCLOUD_DATA_DIR && sudo chown -R 33:33 $NEXTCLOUD_DATA_DIR" >&2
   exit 1
 fi
-if [ "$(findmnt -n -o SOURCE --target "$NEXTCLOUD_DATA_DIR")" = "$ROOT_SOURCE" ]; then
+NC_MOUNTPOINT="$(findmnt -n -o TARGET --target "$NEXTCLOUD_DATA_DIR")"
+if [ "$NC_MOUNTPOINT" = "/" ]; then
   echo "ERROR: $NEXTCLOUD_DATA_DIR is on the root filesystem, not on a mounted data drive." >&2
   echo "       Mount the data drive, or point NEXTCLOUD_DATA_DIR in .env at a mounted drive." >&2
   exit 1
 fi
-if [ "$(stat -c %u "$NEXTCLOUD_DATA_DIR")" != "33" ]; then
-  echo "ERROR: $NEXTCLOUD_DATA_DIR is owned by uid $(stat -c %u "$NEXTCLOUD_DATA_DIR"), not www-data (33)." >&2
+NC_OWNER="$(stat -c %u -- "$NEXTCLOUD_DATA_DIR")"
+NC_MODE="$(stat -c %a -- "$NEXTCLOUD_DATA_DIR")"
+if [ "$NC_OWNER" != "33" ]; then
+  echo "ERROR: $NEXTCLOUD_DATA_DIR is owned by uid $NC_OWNER, not www-data (33)." >&2
   echo "       Nextcloud would be unable to write there." >&2
   echo "       Try: sudo chown -R 33:33 $NEXTCLOUD_DATA_DIR" >&2
   exit 1
 fi
+if ! (( (8#$NC_MODE & 0700) == 0700 )); then
+  echo "ERROR: $NEXTCLOUD_DATA_DIR (mode $NC_MODE) must grant www-data owner read, write, and search access." >&2
+  echo "       Try: sudo chmod u+rwx '$NEXTCLOUD_DATA_DIR'" >&2
+  exit 1
+fi
 
-# 3. Merge all files into a single backup file
+# 5. baobab scan anchor. docker-compose.home.yml bind-mounts a host directory
+#    at /storage, with the 12 curated home trees and the data/log paths below it.
+#    baobab's scanner drops children whose st_dev differs from the *scan root's*
+#    device unless the scan was started with --all-file-systems
+#    (baobab-scanner.vala, ScanFlags.EXCLUDE_MOUNTS), and only the startup scan
+#    gets that flag: every GUI-started scan ("This Device" tiles, Reload,
+#    recent locations) stops at a filesystem boundary. With /storage on the
+#    container's overlayfs, each of those rescans came back as
+#    "home - 4.1 kB - 1 item" although the folders were still mounted. The
+#    anchor must therefore be a real directory on the *same* filesystem as the
+#    trees it holds; a directory anywhere else starts up fine and then quietly
+#    breaks every later rescan. It must stay empty apart from the bind targets
+#    Docker creates, or host data becomes visible in the web UI under /storage.
+BAOBAB_ANCHOR_DIR="/srv/baobab"
+BAOBAB_TREE_DIR="/home/user"
+if [ ! -d "$BAOBAB_ANCHOR_DIR" ]; then
+  echo "ERROR: baobab scan anchor '$BAOBAB_ANCHOR_DIR' does not exist." >&2
+  echo "       docker-compose.home.yml mounts it at /storage, next to the trees" >&2
+  echo "       baobab analyses. Create it empty and root-owned with:" >&2
+  echo "         sudo mkdir -p $BAOBAB_ANCHOR_DIR" >&2
+  exit 1
+fi
+if [ "$(stat -c %d -- "$BAOBAB_ANCHOR_DIR")" != "$(stat -c %d -- "$BAOBAB_TREE_DIR")" ]; then
+  echo "ERROR: $BAOBAB_ANCHOR_DIR is not on the filesystem that holds $BAOBAB_TREE_DIR." >&2
+  echo "       baobab skips directories on other devices, so every scan started" >&2
+  echo "       from the web UI would report empty folder trees." >&2
+  exit 1
+fi
+
+# Docker creates every bind target below /storage as an empty directory inside
+# the anchor: /storage/home plus the 12 curated trees, and the disk1/disk2/log
+# mount points. Those are the only entries allowed; anything else placed in the
+# anchor shows up in the web UI under /storage (and, inside home/, is not
+# shadowed by a read-only mount).
+check_anchor_children() {
+  local dir="$1" entry name
+  shift
+  local allowed=("$@")
+  for entry in "$dir"/* "$dir"/.[!.]*; do
+    if [ ! -e "$entry" ]; then
+      continue
+    fi
+    name="${entry##*/}"
+    if [ ! -d "$entry" ]; then
+      echo "ERROR: '$entry' in the baobab scan anchor is not a directory." >&2
+      echo "       Only empty bind-mount targets may live there." >&2
+      exit 1
+    fi
+    case " ${allowed[*]} " in
+      *" $name "*) ;;
+      *)
+        echo "ERROR: unexpected entry '$entry' in the baobab scan anchor." >&2
+        echo "       Only the bind-mount targets Docker creates may live there" >&2
+        echo "       (${allowed[*]}); anything else would be visible in the web UI" >&2
+        echo "       under /storage." >&2
+        exit 1
+        ;;
+    esac
+  done
+}
+
+check_anchor_children "$BAOBAB_ANCHOR_DIR" home disk1 disk2 log
+check_anchor_children "$BAOBAB_ANCHOR_DIR/home" \
+  Videos Documents Downloads Pictures Music Public Desktop "Calibre Library" \
+  snap .cache .vscode .vscode-server
+
+# 6. Merge all files into a single backup file. Write atomically so an
+#    interrupted/failed config render cannot truncate the existing generated file.
 echo "Merging compose files into docker-compose.full.yml..."
-docker compose "${COMPOSE_FILES[@]}" config --no-interpolate > docker-compose.full.yml
+FULL_COMPOSE_TMP="$(mktemp "$REPO_ROOT/docker-compose.full.yml.tmp.XXXXXX")"
+cleanup() {
+  if [ -n "${FULL_COMPOSE_TMP:-}" ]; then
+    rm -f -- "$FULL_COMPOSE_TMP"
+  fi
+}
+trap cleanup EXIT
+docker compose "${COMPOSE_FILES[@]}" config --no-interpolate > "$FULL_COMPOSE_TMP"
+if [ -e docker-compose.full.yml ]; then
+  chmod --reference=docker-compose.full.yml "$FULL_COMPOSE_TMP"
+else
+  chmod 644 "$FULL_COMPOSE_TMP"
+fi
+mv -f -- "$FULL_COMPOSE_TMP" docker-compose.full.yml
+FULL_COMPOSE_TMP=""
 
-# 4. Pull images for registry-backed services.
+# 7. Pull images for registry-backed services.
 #    --ignore-buildable skips `stremio` (image: my-stremio-amd:latest, built
 #    locally from ./Dockerfile), so we never try to fetch an image that only
 #    exists on this host; `up` below (re)builds it when it is missing.
@@ -124,11 +295,15 @@ else
   echo "Skipping image pull (--no-pull)."
 fi
 
-# 5. Start the homelab
+# 8. Start the homelab. Pulling was handled explicitly above; never retry
+#    registry requests during `up` (especially after a partial pull failure).
+#    --remove-orphans also stops containers whose service was renamed or
+#    deleted from the split compose files; without it they keep running
+#    (and keep their Traefik labels) until someone prunes them by hand.
 echo "Starting homelab..."
-docker compose "${COMPOSE_FILES[@]}" up -d
+docker compose "${COMPOSE_FILES[@]}" up -d --pull never --remove-orphans
 
-# 6. Prune dangling images. Re-pulling a moving tag (e.g. :latest) or rebuilding
+# 9. Prune dangling images. Re-pulling a moving tag (e.g. :latest) or rebuilding
 #    `stremio` untags the previous image, and those accumulate over time.
 #    Only dangling images are removed: images still referenced by a container
 #    (including the ones just (re)created) and unused-but-tagged images are

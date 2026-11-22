@@ -12,6 +12,8 @@ COMPOSE_FILES=(
   -f docker-compose.nextcloud.yml
 )
 
-# 2. Take the stack down
+# 2. Take the stack down. --remove-orphans also removes containers whose
+#    service no longer exists in the split compose files, which `down` alone
+#    leaves running.
 echo "Stopping homelab..."
-docker compose "${COMPOSE_FILES[@]}" down
+docker compose "${COMPOSE_FILES[@]}" down --remove-orphans
