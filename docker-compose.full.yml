@@ -19,6 +19,15 @@ services:
   adguardhome:
     container_name: adguardhome
     image: adguard/adguardhome
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.adguard.rule=Host(`adguard.${DOMAIN:?Domain not set}`)
+      - traefik.http.routers.adguard.entrypoints=websecure
+      - traefik.http.routers.adguard.tls=true
+      - traefik.http.routers.adguard.tls.certresolver=letsencrypt
+      - traefik.http.services.adguard.loadbalancer.server.port=80
+      - traefik.http.middlewares.adguard-local-only.ipallowlist.sourcerange=127.0.0.1/32,192.168.0.0/16,10.8.0.0/24,172.16.0.0/12
+      - traefik.http.routers.adguard.middlewares=adguard-local-only,auth,crowdsec,ratelimit,sec-headers
     networks:
       proxy: null
     ports:
@@ -30,10 +39,6 @@ services:
         protocol: udp
         published: "53"
         target: 53
-      - mode: ingress
-        protocol: tcp
-        published: "3002"
-        target: 80
     restart: unless-stopped
     volumes:
       - bind:
@@ -550,15 +555,20 @@ services:
     container_name: komga
     environment:
       - SPRING_PROFILES_ACTIVE=prod
-      - KOMGA_SERVER_BASE_URL=http://${LOCAL_DNS_IP}:8081
+      - KOMGA_SERVER_BASE_URL=https://komga.${DOMAIN:?Domain not set}
+      - KOMGA_SERVER_FORWARD_HEADERS_STRATEGY=NATIVE
     image: gotson/komga:latest
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.komga.rule=Host(`komga.${DOMAIN:?Domain not set}`)
+      - traefik.http.routers.komga.entrypoints=websecure
+      - traefik.http.routers.komga.tls=true
+      - traefik.http.routers.komga.tls.certresolver=letsencrypt
+      - traefik.http.services.komga.loadbalancer.server.port=25600
+      - traefik.http.middlewares.komga-local-only.ipallowlist.sourcerange=127.0.0.1/32,192.168.0.0/16,10.8.0.0/24,172.16.0.0/12
+      - traefik.http.routers.komga.middlewares=komga-local-only,crowdsec,ratelimit,sec-headers
     networks:
       proxy: null
-    ports:
-      - mode: ingress
-        protocol: tcp
-        published: "8081"
-        target: 25600
     restart: unless-stopped
     volumes:
       - bind:
@@ -678,13 +688,17 @@ services:
   portainer:
     container_name: portainer
     image: portainer/portainer-ce:latest
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.portainer.rule=Host(`portainer.${DOMAIN:?Domain not set}`)
+      - traefik.http.routers.portainer.entrypoints=websecure
+      - traefik.http.routers.portainer.tls=true
+      - traefik.http.routers.portainer.tls.certresolver=letsencrypt
+      - traefik.http.services.portainer.loadbalancer.server.port=9000
+      - traefik.http.middlewares.portainer-local-only.ipallowlist.sourcerange=127.0.0.1/32,192.168.0.0/16,10.8.0.0/24,172.16.0.0/12
+      - traefik.http.routers.portainer.middlewares=portainer-local-only,auth,crowdsec,ratelimit,sec-headers
     networks:
-      default: null
-    ports:
-      - mode: ingress
-        protocol: tcp
-        published: "9000"
-        target: 9000
+      proxy: null
     restart: unless-stopped
     volumes:
       - bind:
@@ -699,23 +713,23 @@ services:
         type: bind
   price-fetcher:
     command: |-
-      sh -c " pip install --no-cache-dir pricehist && while true; do
+      sh -c " set -e; mkdir -p /tmp/price-fetcher; pip install --no-cache-dir --user pricehist && while true; do
         echo 'Fetching latest investment prices from Yahoo Finance...';
-        pricehist fetch yahoo 0P0001XF40.F -s 2026-03-01 -o beancount --fmt-base MSCIG > /app/data/prices.bean;
-        pricehist fetch yahoo 0P0000XR9M.F -s 2026-03-01 -o beancount --fmt-base VSC >> /app/data/prices.bean;
-        pricehist fetch yahoo 0P00000RN9.F -s 2026-03-01 -o beancount --fmt-base VEU >> /app/data/prices.bean;
-
-        # Give ownership of the generated file back to user 'user'
-        chown 1000:1000 /app/data/prices.bean;
+        /tmp/price-fetcher/.local/bin/pricehist fetch yahoo 0P0001XF40.F -s 2026-03-01 -o beancount --fmt-base MSCIG > /app/data/prices.bean;
+        /tmp/price-fetcher/.local/bin/pricehist fetch yahoo 0P0000XR9M.F -s 2026-03-01 -o beancount --fmt-base VSC >> /app/data/prices.bean;
+        /tmp/price-fetcher/.local/bin/pricehist fetch yahoo 0P00000RN9.F -s 2026-03-01 -o beancount --fmt-base VEU >> /app/data/prices.bean;
 
         echo 'Fetch cycle finished. Sleeping for 24 hours...';
         sleep 86400;
       done "
     container_name: price-fetcher
+    environment:
+      - HOME=/tmp/price-fetcher
     image: python:3.11-slim
     networks:
       default: null
     restart: unless-stopped
+    user: 1000:1000
     volumes:
       - bind:
           create_host_path: true
@@ -879,22 +893,28 @@ services:
     container_name: wg-easy
     environment:
       PASSWORD_HASH: ${WG_PASSWORD_HASH:?Wireguard password hash not set}
+      TRUSTED_PROXIES: 172.16.0.0/12
       WG_DEFAULT_ADDRESS: 10.8.0.x
       WG_DEFAULT_DNS: ${LOCAL_DNS_IP}
       WG_HOST: ${DOMAIN:?Domain not set}
       WG_PORT: 51820
     image: ghcr.io/wg-easy/wg-easy
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.wg.rule=Host(`wg.${DOMAIN:?Domain not set}`)
+      - traefik.http.routers.wg.entrypoints=websecure
+      - traefik.http.routers.wg.tls=true
+      - traefik.http.routers.wg.tls.certresolver=letsencrypt
+      - traefik.http.services.wg.loadbalancer.server.port=51821
+      - traefik.http.middlewares.wg-local-only.ipallowlist.sourcerange=127.0.0.1/32,192.168.0.0/16,10.8.0.0/24,172.16.0.0/12
+      - traefik.http.routers.wg.middlewares=wg-local-only,auth,crowdsec,ratelimit,sec-headers
     networks:
-      default: null
+      proxy: null
     ports:
       - mode: ingress
         protocol: udp
         published: "51820"
         target: 51820
-      - mode: ingress
-        protocol: tcp
-        published: "51821"
-        target: 51821
     restart: unless-stopped
     sysctls:
       - net.ipv4.ip_forward=1

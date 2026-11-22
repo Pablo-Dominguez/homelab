@@ -3,18 +3,35 @@ services:
     image: adguard/adguardhome
     container_name: adguardhome
     restart: unless-stopped
-    # Switch BACK to bridge mode for a moment to force the port
     networks:
       - proxy
+    # Only DNS is host-published: 53 must answer before/without Traefik.
+    #   3001 — the one-time setup wizard: re-add "- 3001:3000/tcp" temporarily
+    #          if the wizard is ever needed again.
+    #   3002 — the dashboard, now routed by Traefik at https://adguard.${DOMAIN}.
     ports:
       - "53:53/tcp"
       - "53:53/udp"
-      # 3001 is the one-time AdGuard setup wizard. It is only needed while (re)running
-      # the wizard — re-add temporarily if required:  - "3001:3000/tcp"
-      - "3002:80/tcp"   # Used for the dashboard AFTER setup is complete
     volumes:
       - ./adguard/work:/opt/adguardhome/work
       - ./adguard/conf:/opt/adguardhome/conf
+    labels:
+      - traefik.enable=true
+      # Hostname derived from ${DOMAIN}: DuckDNS answers any <name>.${DOMAIN}
+      # with the WAN IP and AdGuard already DNS-rewrites *.<domain> to this
+      # host, so this needs neither a new DuckDNS record nor a .env variable.
+      - traefik.http.routers.adguard.rule=Host(`adguard.${DOMAIN:?Domain not set}`)
+      - traefik.http.routers.adguard.entrypoints=websecure
+      - traefik.http.routers.adguard.tls=true
+      - traefik.http.routers.adguard.tls.certresolver=letsencrypt
+      # The UI is served on port 80 inside the container (it used to be
+      # published as 3002:80).
+      - traefik.http.services.adguard.loadbalancer.server.port=80
+      - traefik.http.middlewares.adguard-local-only.ipallowlist.sourcerange=127.0.0.1/32,192.168.0.0/16,10.8.0.0/24,172.16.0.0/12
+      # This dashboard is the DNS control plane (rewrites, blocklists) and is
+      # browser-only, so it keeps the shared basic `auth` on top of AdGuard's
+      # own login — defence in depth behind the allowlist.
+      - traefik.http.routers.adguard.middlewares=adguard-local-only,auth,crowdsec,ratelimit,sec-headers
 
   # 10. Homepage (Local Dashboard & Container Visualizer)
   homepage:
@@ -38,12 +55,27 @@ services:
     image: portainer/portainer-ce:latest
     container_name: portainer
     restart: unless-stopped
-    ports:
-      - "9000:9000"
+    # 9000 is no longer published: the UI is routed by Traefik at
+    # https://portainer.${DOMAIN}.
+    networks:
+      - proxy
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./portainer/data:/data
-    # We intentionally leave out Traefik labels so it stays strictly on the local network!
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.portainer.rule=Host(`portainer.${DOMAIN:?Domain not set}`)
+      - traefik.http.routers.portainer.entrypoints=websecure
+      - traefik.http.routers.portainer.tls=true
+      - traefik.http.routers.portainer.tls.certresolver=letsencrypt
+      - traefik.http.services.portainer.loadbalancer.server.port=9000
+      - traefik.http.middlewares.portainer-local-only.ipallowlist.sourcerange=127.0.0.1/32,192.168.0.0/16,10.8.0.0/24,172.16.0.0/12
+      # Portainer keeps the raw /var/run/docker.sock mount (it cannot work
+      # through the socket-proxy allowlist), i.e. it is root-equivalent on the
+      # host (SECURITY.md C1). That is exactly why it sits behind the LAN +
+      # WireGuard allowlist AND the shared basic `auth` on top of its own
+      # login: unauthenticated reachability is the real risk, not the mount.
+      - traefik.http.routers.portainer.middlewares=portainer-local-only,auth,crowdsec,ratelimit,sec-headers
   
   # 11. Baobab — GNOME Disk Usage Analyzer behind the jlesage web GUI
   # Access: https://${BAOBAB_DOMAIN}  (host-based sub-subdomain, LAN + WireGuard

@@ -430,6 +430,26 @@ check_port_udp() {
     fi
 }
 
+# check_port_closed <host> <port>
+# Asserts a TCP port does NOT accept connections — used for services that used
+# to be host-published and are now only reachable through Traefik.
+check_port_closed() {
+    local host="$1"
+    local port="$2"
+    if ! command -v nc >/dev/null 2>&1; then
+        # Never report a false "closed": without nc this assertion is unproven.
+        log_skip "Port $host:$port — nc not installed, cannot verify it is closed"
+        return 0
+    fi
+    if nc -z -w3 "$host" "$port" 2>/dev/null; then
+        log_fail "Port $host:$port is OPEN — it should not be published"
+        return 1
+    else
+        log_pass "Port $host:$port is closed (not published)"
+        return 0
+    fi
+}
+
 # check_dns <server> <domain> [expected_ip_pattern]
 check_dns() {
     local server="$1"
@@ -657,6 +677,71 @@ check_no_traefik_labels() {
         log_pass "$container has no Traefik labels — LAN-only (correct)"
         return 0
     fi
+}
+
+# check_routed_through_traefik <container>
+check_routed_through_traefik() {
+    local container="$1"
+    if [ "$SKIP_CONTAINER_CHECKS" = "1" ] || [ "$SKIP_DOCKER_CHECKS" = "1" ]; then
+        log_skip "Traefik routing of '$container' — Docker checks disabled"
+        return 0
+    fi
+    local labels
+    labels=$(docker_cmd inspect "$container" --format '{{json .Config.Labels}}' 2>/dev/null)
+    if [ -z "$labels" ]; then
+        log_skip "Traefik labels of '$container' — container not accessible"
+        return 0
+    fi
+    if echo "$labels" | grep -q 'traefik.enable.*true'; then
+        log_pass "'$container' is routed through Traefik (traefik.enable=true)"
+        return 0
+    fi
+    log_fail "'$container' has no Traefik labels — it is neither proxied nor intentionally LAN-only"
+    return 1
+}
+
+# check_no_published_ports <container> [allowed_host_port...]
+# Reads HostConfig.PortBindings. Services moved behind Traefik must publish
+# nothing; a few keep one port that Traefik cannot proxy (AdGuard 53, wg-easy
+# 51820/udp) and pass it here as the allowed exception.
+check_no_published_ports() {
+    local container="$1"
+    shift
+    local allowed=("$@")
+    if [ "$SKIP_DOCKER_CHECKS" = "1" ]; then
+        log_skip "Published ports of '$container' — Docker checks disabled"
+        return 0
+    fi
+    local bindings
+    bindings=$(docker_cmd inspect "$container" --format '{{json .HostConfig.PortBindings}}' 2>/dev/null)
+    if [ -z "$bindings" ]; then
+        log_skip "Published ports of '$container' — container not accessible"
+        return 0
+    fi
+    if ! command -v jq >/dev/null 2>&1; then
+        log_skip "Published ports of '$container' — jq not installed, cannot parse the bindings"
+        return 0
+    fi
+    local hosts
+    hosts=$(echo "$bindings" | jq -r 'to_entries[]? | select(.value != null) | .value[]? | .HostPort' 2>/dev/null | sort -u)
+    if [ -z "$hosts" ]; then
+        log_pass "'$container' publishes no host ports"
+        return 0
+    fi
+    local unexpected="" p a ok
+    for p in $hosts; do
+        ok=0
+        for a in "${allowed[@]}"; do
+            [ "$p" = "$a" ] && ok=1
+        done
+        [ "$ok" = "0" ] && unexpected="$unexpected $p"
+    done
+    if [ -n "$unexpected" ]; then
+        log_fail "'$container' still publishes host port(s):$unexpected — route them through Traefik"
+        return 1
+    fi
+    log_pass "'$container' publishes only the expected host port(s): $(echo $hosts | tr '\n' ' ')"
+    return 0
 }
 
 # ============================================================

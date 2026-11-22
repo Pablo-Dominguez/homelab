@@ -6,16 +6,30 @@ set_service_name "komga"
 log_header "Komga (Comic/Manga Server)"
 
 check_container_running "komga"
-KOMGA_URL="http://${HOST_IP}:8081"
 
-check_http "$KOMGA_URL" "200"
-check_http_json "$KOMGA_URL/api/v1/libraries" "."
+# SECURITY.md N6: Komga used to publish 8081:25600. It is a Traefik router now
+# (no `auth` middleware on purpose — OPDS/mobile readers cannot send basic auth).
+log_info "Verifying Komga is no longer host-published..."
+check_port_closed "$HOST_IP" "8081"
+check_no_published_ports "komga"
 
-log_info "Checking Komga libraries..."
-libs_resp=$(curl -s --connect-timeout 10 --max-time 15 "$KOMGA_URL/api/v1/libraries" 2>/dev/null)
-lib_count=$(echo "$libs_resp" | jq '. | length' 2>/dev/null)
-[ -n "$lib_count" ] && [ "$lib_count" -gt 0 ] && log_pass "Komga has $lib_count library/libraries" || log_skip "Komga has no libraries yet"
-$VERBOSE && echo "$libs_resp" | jq -r '.[].name' 2>/dev/null
+log_info "Verifying Komga is routed through Traefik..."
+check_routed_through_traefik "komga"
+KOMGA_URL="https://komga.${DOMAIN}"
+# The Komga UI answers 200 on the login page; 000 means DNS/.env is missing here.
+check_https "$KOMGA_URL" "200"
+
+log_info "Checking Komga health..."
+# Probe the actuator from inside the container: it needs no credentials, while
+# /api/v1/libraries now sits behind Komga's own login (no basic auth any more).
+health_body=$(docker_http_get komga "http://127.0.0.1:25600/actuator/health")
+if [ -z "$health_body" ]; then
+    log_skip "Komga actuator health — not readable inside the container"
+elif echo "$health_body" | grep -q '"UP"'; then
+    log_pass "Komga actuator health endpoint reports UP"
+else
+    log_fail "Komga actuator health reports: $health_body"
+fi
 
 if [ "$SKIP_CONTAINER_CHECKS" = "1" ]; then
     log_skip "Books directory check — container checks disabled (remote mode)"
@@ -26,12 +40,13 @@ else
 fi
 
 if [ "$SKIP_CONTAINER_CHECKS" = "1" ]; then
-    log_skip "Config writability check — container checks disabled (remote mode)"
+    log_skip "Books count check — container checks disabled (remote mode)"
 else
     book_count=$(docker_exec komga find /books -type f 2>/dev/null | wc -l)
     [ "$book_count" -gt 0 ] && log_pass "Books directory contains $book_count files" || log_skip "Books directory is empty"
 fi
 
+log_info "Checking Komga config and books layout..."
 if [ "$SKIP_CONTAINER_CHECKS" = "1" ]; then
     log_skip "Config writability check — container checks disabled (remote mode)"
 elif docker_exec komga test -w /config 2>/dev/null; then
@@ -39,9 +54,5 @@ elif docker_exec komga test -w /config 2>/dev/null; then
 else
     log_fail "Config directory /config is NOT writable"
 fi
-
-log_info "Checking Komga health..."
-health_status=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 15 "$KOMGA_URL/actuator/health" 2>/dev/null)
-[ "$health_status" = "200" ] && log_pass "Komga actuator health endpoint OK" || log_skip "Komga actuator returned $health_status"
 
 print_summary

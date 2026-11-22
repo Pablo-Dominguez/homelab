@@ -30,21 +30,30 @@ services:
   price-fetcher:
     container_name: price-fetcher
     image: python:3.11-slim
+    # Runs as the host user (SECURITY.md H1). The job only needs to write
+    # prices.bean into ./bean_folder, which user already owns; as root the
+    # container could rewrite any ledger entry it is mounted over.
+    # pip therefore installs into $HOME (--user) instead of system-wide, and
+    # HOME is redirected to /tmp because the image's /root is unreadable for
+    # uid 1000. The console script is then invoked by absolute path, which
+    # also avoids a PATH entry.
+    user: "1000:1000"
+    environment:
+      - HOME=/tmp/price-fetcher
     volumes:
       - ./bean_folder:/app/data
     restart: unless-stopped
     # No explicit networks block means it defaults to the standard 'default' network for outbound internet access
     command: >
       sh -c "
-      pip install --no-cache-dir pricehist &&
+      set -e;
+      mkdir -p /tmp/price-fetcher;
+      pip install --no-cache-dir --user pricehist &&
       while true; do
         echo 'Fetching latest investment prices from Yahoo Finance...';
-        pricehist fetch yahoo 0P0001XF40.F -s 2026-03-01 -o beancount --fmt-base MSCIG > /app/data/prices.bean;
-        pricehist fetch yahoo 0P0000XR9M.F -s 2026-03-01 -o beancount --fmt-base VSC >> /app/data/prices.bean;
-        pricehist fetch yahoo 0P00000RN9.F -s 2026-03-01 -o beancount --fmt-base VEU >> /app/data/prices.bean;
-
-        # Give ownership of the generated file back to user 'user'
-        chown 1000:1000 /app/data/prices.bean;
+        /tmp/price-fetcher/.local/bin/pricehist fetch yahoo 0P0001XF40.F -s 2026-03-01 -o beancount --fmt-base MSCIG > /app/data/prices.bean;
+        /tmp/price-fetcher/.local/bin/pricehist fetch yahoo 0P0000XR9M.F -s 2026-03-01 -o beancount --fmt-base VSC >> /app/data/prices.bean;
+        /tmp/price-fetcher/.local/bin/pricehist fetch yahoo 0P00000RN9.F -s 2026-03-01 -o beancount --fmt-base VEU >> /app/data/prices.bean;
 
         echo 'Fetch cycle finished. Sleeping for 24 hours...';
         sleep 86400;

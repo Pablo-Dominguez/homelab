@@ -11,6 +11,8 @@ services:
   wg-easy:
     image: ghcr.io/wg-easy/wg-easy
     container_name: wg-easy
+    networks:
+      - proxy
     environment:
       # ⚠️ IMPORTANT: This must be your PUBLIC domain so the VPN knows where to connect
       WG_HOST: "${DOMAIN:?Domain not set}"
@@ -18,11 +20,19 @@ services:
       WG_PORT: 51820
       WG_DEFAULT_ADDRESS: "10.8.0.x"
       WG_DEFAULT_DNS: "${LOCAL_DNS_IP}"
+      # Traefik is now the only peer the UI sees, so security events in the
+      # wg-easy log would all carry the Docker gateway's IP. Trusting
+      # X-Forwarded-For from the Docker ranges only mirrors Traefik's own
+      # forwardedheaders.trustedips (SECURITY.md T2); ignored by versions that
+      # do not know the variable.
+      TRUSTED_PROXIES: "172.16.0.0/12"
     volumes:
       - ./wireguard:/etc/wireguard
+    # 51821 (the admin UI) is no longer published: it is routed by Traefik at
+    # https://wg.${DOMAIN}. Only the tunnel itself stays host-published —
+    # WireGuard UDP cannot be proxied by Traefik.
     ports:
       - "51820:51820/udp"   # The VPN Tunnel (Must be open on Router)
-      - "51821:51821/tcp"   # The Admin Web UI (For local setup only)
     restart: unless-stopped
     cap_add:
       - NET_ADMIN
@@ -30,6 +40,18 @@ services:
     sysctls:
       - net.ipv4.ip_forward=1
       - net.ipv4.conf.all.src_valid_mark=1
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.wg.rule=Host(`wg.${DOMAIN:?Domain not set}`)
+      - traefik.http.routers.wg.entrypoints=websecure
+      - traefik.http.routers.wg.tls=true
+      - traefik.http.routers.wg.tls.certresolver=letsencrypt
+      - traefik.http.services.wg.loadbalancer.server.port=51821
+      - traefik.http.middlewares.wg-local-only.ipallowlist.sourcerange=127.0.0.1/32,192.168.0.0/16,10.8.0.0/24,172.16.0.0/12
+      # The admin UI hands out VPN client configs (private keys), so it keeps
+      # the shared basic `auth` on top of wg-easy's own password/2FA. It is a
+      # browser-only surface — no CLI/API client needs to reach it.
+      - traefik.http.routers.wg.middlewares=wg-local-only,auth,crowdsec,ratelimit,sec-headers
   # 9. The "Secret Exit" (Free VPN via Gluetun)
   gluetun:
     image: qmcgaw/gluetun:latest

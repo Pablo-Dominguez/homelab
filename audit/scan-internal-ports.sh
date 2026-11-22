@@ -9,6 +9,15 @@ set -euo pipefail
 
 HOST_IP="${HOST_IP:-192.168.1.100}"
 
+# nc is how the CLOSED_PORTS section proves a port is not published; without it
+# every "closed" answer would be a guess, so refuse to run.
+for dep in nc curl; do
+  if ! command -v "$dep" >/dev/null 2>&1; then
+    echo "ERROR: '$dep' is required (apt install netcat-openbsd curl)" >&2
+    exit 1
+  fi
+done
+
 red()   { echo -e "\033[31m$*\033[0m"; }
 green() { echo -e "\033[32m$*\033[0m"; }
 yellow(){ echo -e "\033[33m$*\033[0m"; }
@@ -21,21 +30,30 @@ echo "=============================================="
 echo ""
 
 # Port definition: port/protocol,service,expected_exposure,expected_response
+# Admin UIs (AdGuard, Portainer, Komga, wg-easy) are no longer host-published:
+# they are Traefik routers on subdomains of ${DOMAIN}, so they appear in
+# CLOSED_PORTS below instead of here.
 PORTS=(
   "80/tcp|Traefik HTTP|Public|301/302 (redirect to HTTPS)"
   "443/tcp|Traefik HTTPS|Public|200/401 (TLS-terminated)"
   "53/tcp|AdGuard DNS|LAN|responds (DNS)"
   "53/udp|AdGuard DNS|LAN|responds (DNS)"
-  "3001/tcp|AdGuard Setup Wizard|LAN|200 (should be disabled)"
-  "3002/tcp|AdGuard Dashboard|LAN|200"
   "3005/tcp|Homepage|LAN|200"
   "51820/udp|WireGuard VPN|Public|responds (WireGuard handshake)"
-  "51821/tcp|WireGuard Admin|LAN|200"
-  "8081/tcp|Komga|LAN|200/302"
-  "9000/tcp|Portainer|LAN|200"
   "9090/tcp|Doku|LAN|200"
   "9117/tcp|Jackett (via gluetun)|LAN|200/302"
   "11470/tcp|Stremio (via gluetun)|LAN|200"
+)
+
+# Ports that must NOT be published any more (SECURITY.md N3/N4/N6). Every one of
+# them used to bypass Traefik's allowlist + auth chain.
+CLOSED_PORTS=(
+  "3001/tcp|AdGuard Setup Wizard|re-add 3001:3000/tcp only while re-running the wizard"
+  "3002/tcp|AdGuard Dashboard|routed at https://adguard.<DOMAIN>"
+  "8080/tcp|Stremio Addon|unpublished; Comet reaches it inside the VPN namespace"
+  "8081/tcp|Komga|routed at https://komga.<DOMAIN>"
+  "9000/tcp|Portainer|routed at https://portainer.<DOMAIN>"
+  "51821/tcp|WireGuard Admin|routed at https://wg.<DOMAIN>"
 )
 
 PASS=0
@@ -105,18 +123,23 @@ for entry in "${PORTS[@]}"; do
 done
 
 echo ""
-# 8080 (the Stremio addon) is intentionally unpublished — Comet reaches it
-# inside the VPN namespace. It must not answer on the host.
-echo "--- Stremio Addon (8080/tcp) ---"
-echo "  Expected: CLOSED — addon is not published on the host"
-if curl -s -o /dev/null --connect-timeout 3 "http://${HOST_IP}:8080" 2>/dev/null; then
-  red "  ❌ Port 8080 responded — the addon port should be unpublished"
-  FAIL=$((FAIL + 1))
-else
-  green "  ✅ Port 8080 is closed"
-  PASS=$((PASS + 1))
-fi
-echo ""
+# Unpublished host ports must stay closed. Probe with nc (protocol-agnostic):
+# `curl ... || echo ERR` used to concatenate "000" and "ERR" into "000ERR", so
+# a closed port was reported as responding.
+for entry in "${CLOSED_PORTS[@]}"; do
+  IFS='|' read -r port_spec service note <<< "$entry"
+  port="${port_spec%/*}"
+  echo "--- $service ($port_spec) ---"
+  echo "  Expected: CLOSED — $note"
+  if nc -z -w 3 "$HOST_IP" "$port" 2>/dev/null; then
+    red "  ❌ Port $port answered — it must not be published on the host"
+    FAIL=$((FAIL + 1))
+  else
+    green "  ✅ Port $port is closed"
+    PASS=$((PASS + 1))
+  fi
+  echo ""
+done
 
 echo "=============================================="
 echo "  Internal Port Scan — Summary"
@@ -128,10 +151,9 @@ echo ""
 
 # Flag unexpected exposures
 echo "⚠️  Ports that should be reviewed:"
-echo "  - 3001 (AdGuard setup wizard) — remove if setup complete"
-echo "  - 51821 (WireGuard admin) — consider removing post-setup"
-echo "  - 9117, 11470 (gluetun) — verify firewalled to LAN"
-echo "  - 9000 (Portainer) — verify firewalled to LAN"
+echo "  - 9117, 11470 (gluetun) — verify firewalled to LAN (firewall-docker-user.sh)"
+echo "  - 3005 (homepage), 9090 (doku) — published LAN-only ports with no Traefik in front"
+echo "  - admin UIs publish no port any more: https://adguard|portainer|komga|wg.<DOMAIN>"
 echo ""
 echo "Run ./scan-external-ports.sh from OUTSIDE your LAN to verify"
 echo "that LAN-only ports are not reachable from the internet."

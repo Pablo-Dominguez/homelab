@@ -7,14 +7,18 @@ log_header "WireGuard VPN (wg-easy)"
 
 check_container_running "wg-easy"
 check_port_udp "$HOST_IP" "51820"
-check_port "127.0.0.1" "51821"
 
-admin_status=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 15 "http://127.0.0.1:51821" 2>/dev/null)
-if [ "$admin_status" = "200" ] || [ "$admin_status" = "302" ] || [ "$admin_status" = "401" ]; then
-    log_pass "WireGuard admin UI reachable on :51821 (status $admin_status)"
-else
-    log_fail "WireGuard admin UI unexpected status: $admin_status"
-fi
+# SECURITY.md N3: the admin UI used to be published on :51821. It is a Traefik
+# router now; only the tunnel itself stays host-published (Traefik cannot proxy
+# WireGuard UDP).
+log_info "Verifying the admin UI is no longer host-published..."
+check_no_published_ports "wg-easy" "51820"
+check_port_closed "127.0.0.1" "51821"
+
+log_info "Verifying the admin UI is routed through Traefik..."
+check_routed_through_traefik "wg-easy"
+# 401/403 is the wanted answer (shared basic auth in front of wg-easy's login).
+check_http_unauthorized "https://wg.${DOMAIN}"
 
 check_file_exists "$REPO_ROOT/wireguard/wg0.conf"
 check_file_exists "$REPO_ROOT/wireguard/wg0.json"

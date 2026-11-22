@@ -32,7 +32,7 @@ _Last reviewed: 2026-11-22_
 
 | # | Finding | Severity | Status | Recommendation |
 |---|---------|----------|--------|----------------|
-| C1 | **`portainer`** mounts `/var/run/docker.sock` directly — bypasses socket-proxy, grants full Docker (= root) API access | High | ⚠️ Open | Route through `socket-proxy` with only necessary permissions, or accept as a known local-only risk and ensure port 9000 is firewalled to LAN |
+| C1 | **`portainer`** mounts `/var/run/docker.sock` directly — bypasses socket-proxy, grants full Docker (= root) API access | High | 🔵 Accepted | Portainer has no supported way to work through the read-limited socket-proxy, so the mount stays (accepted, like C3). Mitigated 2026-11-22: port 9000 is no longer published — the UI is the Traefik router `portainer` on `https://portainer.<DOMAIN>` with `portainer-local-only` (localhost/LAN/WireGuard/Docker), `auth`, `crowdsec`, `ratelimit`, `sec-headers`. Residual: anyone who can log in to Portainer is root-equivalent on this host — 2FA and a strong password are the remaining controls |
 | C2 | **`doku`** previously mounted entire host `/` | High | ✅ Fixed | Now mounts only `/var/lib/docker` (read-only) — limits exposure to Docker data only |
 | C3 | **`doku`** mounts `/var/run/docker.sock` directly | Medium | 🔵 Accepted | Read-only mount; doku is LAN-only (no Traefik labels). Could be routed via socket-proxy in future. |
 | C4 | **`baobab-web`** mounted all of `/home/user/` read-only | Low | ✅ Fixed | Home is mounted **curated** instead: 12 data/cache trees (`Videos`, `Documents`, `Downloads`, `Pictures`, `Music`, `Public`, `Desktop`, `Calibre Library`, `snap`, `.cache`, `.vscode`, `.vscode-server`) → `/storage/home/*`, read-only. The credential trees (`.ssh`, `.gnupg`, `.pki`, `.docker`, `.config`, `.local` — keyrings live in `.local/share/keyrings`) and the shell history files stay outside the container, so a GUI-stack RCE no longer hands over SSH keys or API tokens. Still read-only, publishes no port, and is only reachable through Traefik (`baobab-local-only` ipallowlist + `auth` + `crowdsec` + `ratelimit-gui` + `sec-headers`). Residual: personal data in `Documents`/`Pictures`/…, incidental tool tokens that land in caches, and the repo's own plaintext configs |
@@ -46,10 +46,10 @@ _Last reviewed: 2026-11-22_
 |---|---------|----------|--------|----------------|
 | N1 | **Jackett** (9117) and **Stremio's streaming API** (11470) are published directly via `gluetun`, bypassing Traefik | High | ⚠️ Open | `firewall-docker-user.sh` can restrict published ports to LAN/VPN, but it must be installed and verified on the host. |
 | N2 | **`comet`** addon endpoint (Stremio torrent addon) | High | ✅ Fixed | Traefik `auth` removed: Stremio addon fetches cannot send HTTP basic auth, so it made the addon unusable. Comet now enforces `PUBLIC_API_TOKEN` as a path prefix (`/s/<token>/…`) plus `CONFIGURE_PAGE_PASSWORD` on `/configure`; Traefik still applies CrowdSec, rate limit and security headers. |
-| N3 | **`wg-easy`** admin UI is published on port 51821 | Medium | ⚠️ Open | The firewall script includes this port; install and verify the host rules, or remove the mapping when no longer needed. |
+| N3 | **`wg-easy`** admin UI was published on port 51821 | Medium | ✅ Fixed | Port 51821 is no longer published: the UI is the Traefik router `wg` on `https://wg.<DOMAIN>` (`wg-local-only` allowlist + `auth` + `crowdsec` + `ratelimit` + `sec-headers`), so private-key exports sit behind an additional authentication layer. Only the tunnel (`51820/udp`) stays host-published — Traefik cannot proxy WireGuard |
 | N4 | **AdGuard** setup wizard port 3001 was published | Medium | ✅ Fixed | Removed `3001:3000/tcp` from `docker-compose.home.yml`; temporarily restore only if the setup wizard is needed. |
 | N5 | **Traefik dashboard** previously lacked an IP allowlist | Medium | ✅ Fixed | Added an IP allowlist for localhost, LAN, WireGuard, and Docker bridge source ranges in `docker-compose.proxy.yml`. |
-| N6 | **`portainer`**, **`homepage`**, and other LAN-only services use host-published ports | High | ⚠️ Open | Host port publishing is not LAN-only by itself. Install `firewall-docker-user.sh` and verify reachability from outside the allowed networks. |
+| N6 | **`portainer`**, **`homepage`**, **`komga`**, **AdGuard** and **`wg-easy`** used host-published ports for their admin UIs | High | ⚠️ Open | Partially fixed (2026-11-22): Portainer (9000), Komga (8081), the AdGuard dashboard (3002) and wg-easy (51821) publish **no port** any more — they are Traefik routers on `portainer|komga|adguard|wg.<DOMAIN>` behind per-router `ipallowlist` + `crowdsec` (+ `auth` except Komga). Still host-published **by design** (no Traefik labels, LAN only): `homepage` 3005 and `doku` 9090. Install `firewall-docker-user.sh` — its `LAN_ONLY_TCP` is now `(3005 9090 9117 11470)` — and verify from outside the allowed networks |
 | N7 | **Stremio Web UI** and **Stremio API** routers previously lacked auth | High | ✅ Fixed | Web UI keeps `auth` (`crowdsec,ratelimit,sec-headers,auth,stremio-headers`); the API router's `auth` made playback impossible → replaced by an IP allowlist, see N9 |
 | N8 | **Nextcloud** previously had no network allowlist | High | ✅ Fixed | Added a Traefik IP allowlist for LAN and WireGuard clients in `docker-compose.nextcloud.yml`; access from outside those networks requires VPN. |
 | N9 | **Stremio streaming API** (11470) sat behind HTTP basic auth — every playback, subtitle hash lookup and stats request failed with `401` | High | ✅ Fixed | Player requests (`<video>`/HLS, `/settings`, `/stats.json`, `/opensubHash`) cannot send basic auth. Removed `auth` from the `stremio-api` router and added `stremio-api-local-only` (`ipallowlist`: localhost, LAN, WireGuard, Docker ranges), keeping `crowdsec,ratelimit,sec-headers`. Remote viewing needs the VPN or an added source IP. |
@@ -85,7 +85,7 @@ _Last reviewed: 2026-11-22_
 
 | # | Finding | Severity | Status | Recommendation |
 |---|---------|----------|--------|----------------|
-| H1 | **`price-fetcher`** runs as root inside `python:3.11-slim`, writes to financial data folder, then `chown`s the file | Medium | ⚠️ Open | Add `user: "1000:1000"` to the service definition; remove the `chown` line from the command |
+| H1 | **`price-fetcher`** ran as root inside `python:3.11-slim`, wrote to the financial data folder, then `chown`ed the file | Medium | ✅ Fixed | Now `user: "1000:1000"` with `HOME=/tmp/price-fetcher` and `pip install --user` (the image's `/root` is unreadable for uid 1000), invoking `pricehist` by absolute path; the `chown` step is gone because the process already writes as user. It can only touch what user can |
 | H2 | Multiple services use `:latest` image tags (`crowdsec`, `portainer-ce`, `komga`, `flaresolverr`, `gluetun`, `wg-easy`, `homepage`) | Low | ⚠️ Open | Pin to specific version tags or SHA digests to prevent silent upgrades introducing regressions or CVEs |
 | H3 | `stremio-server` runs as root inside the container (volume mounted to `/root/.stremio-server`) | Low | 🔵 Accepted | Upstream image limitation; mitigated by VPN network isolation via `gluetun` |
 | H4 | **No `.dockerignore`** — the `stremio` build context (`build: .`) was the whole repo, including the decrypted `.env`, data dirs and git-crypt blobs | Medium | ✅ Fixed | Added `.dockerignore` that denies the entire context (`*` + `!Dockerfile`). The Dockerfile only runs `apk`/`RUN` and never `COPY`s, so nothing is lost |
@@ -130,9 +130,20 @@ Applied without changing any access URL (no new subdomains required):
 **Deliberately deferred:**
 
 - **T3/T4 (CORS):** scoping `accessControlAllowOriginList` and removing `NO_CORS` can break video playback; needs a live playback test first.
-- **Admin UIs behind Traefik (C1/N3/N6):** Portainer (9000), Komga (8081), AdGuard (3002) and wg-easy (51821) still use host ports. Moving them behind Traefik needs new DuckDNS subdomains (`PORTAINER_DOMAIN`, `KOMGA_DOMAIN`, …) plus `.env` entries.
 - **`homepage` + socket-proxy:** `homepage/config/docker.yaml` exists, so the Docker widget is in use and `homepage` keeps `docker-socket`. The proxy still permits `GET` on the whole `/containers` API; a restricting proxy image is a later change.
 - **Root-owned modes:** `komga/config/sessions.sqlite*` are `root:root 0644`; tighten with `sudo chmod 600`.
+
+### 2026-11-22 — Hardening pass (Phase 2: admin UIs behind Traefik, non-root jobs)
+
+| Change | Detail |
+|--------|--------|
+| Admin UIs routed, not published | `portainer` (was 9000), `komga` (was 8081), the AdGuard dashboard (was 3002) and the wg-easy UI (was 51821) publish **no host port** any more: each is a Traefik router on `portainer\|komga\|adguard\|wg.<DOMAIN>`, TLS via `letsencrypt`, inside a per-router `ipallowlist` (localhost, LAN, WireGuard, Docker) with `crowdsec` + `ratelimit` + `sec-headers` (N3/N6) |
+| No new secrets or `.env` entries | Hostnames derive from the existing `${DOMAIN}`: DuckDNS answers any `<name>.<domain>` with the WAN IP and AdGuard already DNS-rewrites `*.<domain>` to this host, so nothing had to be added to `.env`, DuckDNS or the certificates |
+| Where `auth` sits | `portainer`, `adguard` and `wg` keep the shared basic `auth` on top of their own logins (browser-only surfaces; Portainer is root-equivalent, wg-easy hands out client private keys). `komga` deliberately has **none** — OPDS/mobile reader clients cannot send HTTP basic auth, so its own login plus the allowlist are the controls (same rule as Nextcloud) |
+| `price-fetcher` non-root | `user: "1000:1000"`, `HOME=/tmp/price-fetcher`, `pip install --user`, absolute-path invocation, `chown` step removed (H1) |
+| Firewall + audits synced | `firewall-docker-user.sh` `LAN_ONLY_TCP=(3005 9090 9117 11470)`; `audit/scan-internal-ports.sh` now asserts 3001/3002/8080/8081/9000/51821 are **closed**, probing with `nc` (the old `curl … \|\| echo ERR` yielded `000ERR` and reported closed ports as open); `tests/status` gained `check_port_closed`, `check_routed_through_traefik` and `check_no_published_ports` |
+
+**Still open after Phase 2:** T3/T4 (CORS — needs a playback test), C1 (Portainer's socket mount — accepted), H2 (`:latest` tags), the `homepage` socket-proxy image, `komga/config/sessions.sqlite*` modes.
 
 ### Vulnerability Scanning Workflow
 
@@ -177,9 +188,9 @@ docker inspect baobab-web --format '{{json .HostConfig.PortBindings}}'   # {}
 | Category | Total | Resolved ✅ | Open ⚠️ | Accepted 🔵 |
 |----------|-------|-------------|---------|------------|
 | Secrets in git | 5 | 5 | 0 | 0 |
-| Container isolation | 5 | 2 | 1 | 2 |
-| Network exposure | 13 | 10 | 3 | 0 |
+| Container isolation | 5 | 2 | 0 | 3 |
+| Network exposure | 13 | 11 | 2 | 0 |
 | Traefik config | 9 | 7 | 2 | 0 |
-| Container hardening | 5 | 2 | 2 | 1 |
+| Container hardening | 5 | 3 | 1 | 1 |
 | CVE scanning | 13 | 10 | 0 | 3 |
-| **Total** | **50** | **36** | **8** | **6** |
+| **Total** | **50** | **38** | **5** | **7** |

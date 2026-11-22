@@ -38,7 +38,11 @@ SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]
 
 # LAN-only admin ports: reachable from localhost / LAN / WireGuard, never the WAN.
 # Keep in sync with the `ports:` mappings in the split compose files.
-LAN_ONLY_TCP=(3001 3002 3005 8080 8081 9000 9090 9117 11470 51821)
+# The admin UIs no longer appear here: Portainer (9000), Komga (8081), the
+# AdGuard dashboard (3002) and the wg-easy UI (51821) are Traefik routers on
+# subdomains of ${DOMAIN} with their own ipallowlist, and AdGuard's setup
+# wizard (3001) is unpublished. 80/443 are public on purpose (Traefik).
+LAN_ONLY_TCP=(3005 9090 9117 11470)
 LAN_ONLY_UDP=()
 
 # Sources allowed to reach the LAN-only ports (localhost, LAN, WireGuard).
