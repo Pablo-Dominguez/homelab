@@ -195,6 +195,10 @@ EMAIL=<YOUR_EMAIL>
 
 # ISP/Network setup
 LOCAL_DNS_IP=<LOCAL_SERVER_IP>
+
+# Redis auth for Immich (required — start-homelab.sh refuses to start without it)
+# Generate with: openssl rand -base64 32
+REDIS_PASSWORD=<RANDOM_PASSWORD>
 ```
 
 ### 3.3 Verify DDNS
@@ -318,6 +322,11 @@ CROWDSEC_API_KEY=<CROWDSEC_API_KEY>
 # ==================== WIREGUARD ====================
 # Generate hash: echo -n "YourPassword" | wg-keygen-html --base64
 WG_PASSWORD_HASH=<WIREGUARD_PASSWORD_HASH>
+
+# ==================== REDIS ====================
+# Required: Immich's Redis runs with --requirepass, and start-homelab.sh
+# refuses to start without this. Generate with: openssl rand -base64 32
+REDIS_PASSWORD=<RANDOM_PASSWORD>
 
 # ==================== MEDIA SERVICES ====================
 INDEXER_MANAGER_API_KEY=<JACKETT_API_KEY>

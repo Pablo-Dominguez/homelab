@@ -37,6 +37,8 @@ services:
     networks:
       - proxy
       - docker-socket
+      # Needed to reach comet on its isolated edge (comet-net).
+      - comet-net
     # Pin the working directory so Traefik's relative plugin dir ("./plugins-storage")
     # is deterministically /plugins-storage, regardless of the image default.
     working_dir: /
@@ -61,7 +63,15 @@ services:
       - --entrypoints.web.http.redirections.entryPoint.to=websecure
       - --entrypoints.web.http.redirections.entryPoint.scheme=https
 
-      - --entrypoints.websecure.forwardedheaders.trustedips=127.0.0.1/32,172.16.0.0/12,192.168.0.0/16
+      # Only loopback and the Docker bridge are trusted to set X-Forwarded-For.
+      # 192.168.0.0/16 was dropped: LAN clients connect directly (entrypoint
+      # uses mode: host), so trusting their XFF only allowed spoofing of the
+      # ipallowlist middlewares.
+      - --entrypoints.websecure.forwardedheaders.trustedips=127.0.0.1/32,172.16.0.0/12
+
+      # Refuse TLS < 1.2 for every router (Traefik applies the "default" TLS
+      # options to any router that does not name its own options).
+      - --tls.options.default.minVersion=VersionTLS12
 
       # --- Let's Encrypt Resolver ---
       # HTTP-01 must be enabled explicitly; otherwise Traefik logs "HTTP challenge is not enabled"
@@ -105,6 +115,9 @@ services:
       - "traefik.http.middlewares.sec-headers.headers.forceSTSHeader=true"
       - "traefik.http.middlewares.sec-headers.headers.stsSeconds=31536000"
       - "traefik.http.middlewares.sec-headers.headers.frameDeny=true"
+      - "traefik.http.middlewares.sec-headers.headers.stsIncludeSubdomains=true"
+      - "traefik.http.middlewares.sec-headers.headers.referrerPolicy=no-referrer"
+      - "traefik.http.middlewares.sec-headers.headers.permissionsPolicy=geolocation=(), microphone=(), camera=()"
 
       - "traefik.http.middlewares.ratelimit.ratelimit.average=20"
       - "traefik.http.middlewares.ratelimit.ratelimit.burst=50"
@@ -144,26 +157,6 @@ services:
       resources:
         limits:
           memory: 256M
-
-  # 5. Test Service (WhoAmI)
-  whoami:
-    image: traefik/whoami
-    container_name: whoami
-    restart: unless-stopped
-    networks:
-      - proxy  # Must be on the same network as Traefik
-    labels:
-      - "traefik.enable=true"
-      # This creates: whoami.yourdomain.ddns.net
-      - "traefik.http.routers.whoami.rule=Host(`${DOMAIN:?Domain not set}`) && PathPrefix(`/whoami`)"
-      - "traefik.http.routers.whoami.entrypoints=websecure"
-      - "traefik.http.routers.whoami.tls.certresolver=letsencrypt"
-      
-      # Use the same security chain we built earlier
-      - "traefik.http.routers.whoami.middlewares=crowdsec,ratelimit,sec-headers,auth"
-      
-      # Tell Traefik which port the container uses internally
-      - "traefik.http.services.whoami.loadbalancer.server.port=80"
 
 volumes:
   # Stable name so the plugin cache survives compose project renames.

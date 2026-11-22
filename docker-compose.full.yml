@@ -1,5 +1,13 @@
 name: homelab
 networks:
+  backend-immich:
+    internal: true
+    name: homelab_backend-immich
+  backend-nextcloud:
+    internal: true
+    name: homelab_backend-nextcloud
+  comet-net:
+    name: homelab_comet-net
   default:
     name: homelab_default
   docker-socket:
@@ -194,7 +202,7 @@ services:
       - traefik.http.routers.comet.middlewares=crowdsec,ratelimit,sec-headers
       - traefik.http.services.comet.loadbalancer.server.port=3000
     networks:
-      proxy: null
+      comet-net: null
     restart: unless-stopped
     volumes:
       - bind:
@@ -316,7 +324,7 @@ services:
         source: /dev/net/tun
         target: /dev/net/tun
     environment:
-      FIREWALL_INPUT_PORTS: 11470,8080,9117,3000,8191
+      FIREWALL_INPUT_PORTS: 11470,9117,3000,8191
       FIREWALL_OUTBOUND_SUBNETS: 127.0.0.1/32,172.16.0.0/12,192.168.0.0/16,239.255.255.250/32
       GLUETUN_FAMILY: ipv4
       OPENVPN_CUSTOM_CONFIG: /gluetun/custom.conf
@@ -350,6 +358,7 @@ services:
       - traefik.http.middlewares.stremio-api-local-only.ipallowlist.sourcerange=127.0.0.1/32,192.168.0.0/16,10.8.0.0/24,172.16.0.0/12
       - traefik.http.routers.stremio-api.middlewares=crowdsec,ratelimit,sec-headers,stremio-api-local-only,stremio-headers
     networks:
+      comet-net: null
       proxy: null
     ports:
       - mode: ingress
@@ -360,10 +369,6 @@ services:
         protocol: tcp
         published: "9117"
         target: 9117
-      - mode: ingress
-        protocol: tcp
-        published: "8080"
-        target: 8080
     restart: always
     volumes:
       - bind:
@@ -430,7 +435,7 @@ services:
       timeout: 5s
     image: pgvector/pgvector:pg17
     networks:
-      proxy: null
+      backend-immich: null
     restart: unless-stopped
     volumes:
       - bind:
@@ -439,23 +444,28 @@ services:
         target: /var/lib/postgresql/data
         type: bind
   immich-redis:
+    command:
+      - sh
+      - -c
+      - exec redis-server --requirepass "$$REDIS_PASSWORD"
     container_name: immich-redis
     deploy:
       resources:
         limits:
           memory: 128M
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Redis password not set}
     healthcheck:
       interval: 10s
       retries: 5
       start_period: 10s
       test:
-        - CMD
-        - redis-cli
-        - ping
+        - CMD-SHELL
+        - redis-cli -a "$$REDIS_PASSWORD" ping | grep -q PONG
       timeout: 5s
     image: redis:7-alpine
     networks:
-      proxy: null
+      backend-immich: null
     restart: unless-stopped
   immich-server:
     container_name: immich-server
@@ -476,6 +486,7 @@ services:
       DB_PASSWORD: ${IMMICH_DB_PASSWORD:?Immich DB password not set}
       DB_USERNAME: postgres
       REDIS_HOSTNAME: immich-redis
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Redis password not set}
     image: ghcr.io/immich-app/immich-server:release
     labels:
       - traefik.enable=true
@@ -487,6 +498,7 @@ services:
       - traefik.http.middlewares.immich-local-only.ipallowlist.sourcerange=127.0.0.1/32,192.168.0.0/16,10.8.0.0/24,172.16.0.0/12
       - traefik.http.routers.immich.middlewares=immich-local-only,auth,sec-headers,crowdsec
     networks:
+      backend-immich: null
       proxy: null
     restart: unless-stopped
     volumes:
@@ -585,6 +597,7 @@ services:
       POSTGRES_PASSWORD: ${NEXTCLOUD_DB_PASSWORD:?Nextcloud DB password not set}
       POSTGRES_USER: nextcloud
       REDIS_HOST: nextcloud-redis
+      TRUSTED_PROXIES: 172.16.0.0/12
     image: nextcloud:35-apache
     labels:
       - traefik.enable=true
@@ -604,6 +617,7 @@ services:
       - traefik.http.middlewares.nextcloud-ratelimit.ratelimit.burst=500
       - traefik.http.routers.nextcloud.middlewares=nextcloud-local-only,crowdsec,nextcloud-ratelimit,nextcloud-headers,nextcloud-strip-prefix
     networks:
+      backend-nextcloud: null
       proxy: null
     restart: unless-stopped
     volumes:
@@ -635,7 +649,7 @@ services:
       timeout: 5s
     image: postgres:16-alpine
     networks:
-      proxy: null
+      backend-nextcloud: null
     restart: unless-stopped
     volumes:
       - bind:
@@ -659,7 +673,7 @@ services:
       timeout: 5s
     image: redis:7-alpine
     networks:
-      proxy: null
+      backend-nextcloud: null
     restart: unless-stopped
   portainer:
     container_name: portainer
@@ -776,7 +790,8 @@ services:
       - --entrypoints.websecure.address=:443
       - --entrypoints.web.http.redirections.entryPoint.to=websecure
       - --entrypoints.web.http.redirections.entryPoint.scheme=https
-      - --entrypoints.websecure.forwardedheaders.trustedips=127.0.0.1/32,172.16.0.0/12,192.168.0.0/16
+      - --entrypoints.websecure.forwardedheaders.trustedips=127.0.0.1/32,172.16.0.0/12
+      - --tls.options.default.minVersion=VersionTLS12
       - --certificatesresolvers.letsencrypt.acme.httpchallenge=true
       - --certificatesresolvers.letsencrypt.acme.httpchallenge.entrypoint=web
       - --certificatesresolvers.letsencrypt.acme.email=${EMAIL}
@@ -810,6 +825,9 @@ services:
       - traefik.http.middlewares.sec-headers.headers.forceSTSHeader=true
       - traefik.http.middlewares.sec-headers.headers.stsSeconds=31536000
       - traefik.http.middlewares.sec-headers.headers.frameDeny=true
+      - traefik.http.middlewares.sec-headers.headers.stsIncludeSubdomains=true
+      - traefik.http.middlewares.sec-headers.headers.referrerPolicy=no-referrer
+      - traefik.http.middlewares.sec-headers.headers.permissionsPolicy=geolocation=(), microphone=(), camera=()
       - traefik.http.middlewares.ratelimit.ratelimit.average=20
       - traefik.http.middlewares.ratelimit.ratelimit.burst=50
       - traefik.http.middlewares.ratelimit-gui.ratelimit.average=150
@@ -817,6 +835,7 @@ services:
       - traefik.http.middlewares.traefik-dashboard-local-only.ipallowlist.sourcerange=127.0.0.1/32,192.168.0.0/16,10.8.0.0/24,172.16.0.0/12
       - traefik.http.routers.api.middlewares=traefik-dashboard-local-only,crowdsec,ratelimit,sec-headers,auth
     networks:
+      comet-net: null
       docker-socket: null
       proxy: null
     ports:
@@ -880,19 +899,6 @@ services:
         source: /home/user/Documents/homelab/wireguard
         target: /etc/wireguard
         type: bind
-  whoami:
-    container_name: whoami
-    image: traefik/whoami
-    labels:
-      - traefik.enable=true
-      - traefik.http.routers.whoami.rule=Host(`${DOMAIN:?Domain not set}`) && PathPrefix(`/whoami`)
-      - traefik.http.routers.whoami.entrypoints=websecure
-      - traefik.http.routers.whoami.tls.certresolver=letsencrypt
-      - traefik.http.routers.whoami.middlewares=crowdsec,ratelimit,sec-headers,auth
-      - traefik.http.services.whoami.loadbalancer.server.port=80
-    networks:
-      proxy: null
-    restart: unless-stopped
 volumes:
   nextcloud-html:
     name: nextcloud-html

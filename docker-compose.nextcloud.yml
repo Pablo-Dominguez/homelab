@@ -33,6 +33,10 @@ services:
       POSTGRES_USER: nextcloud
       POSTGRES_PASSWORD: ${NEXTCLOUD_DB_PASSWORD:?Nextcloud DB password not set}
       REDIS_HOST: nextcloud-redis
+      # Trust Traefik's X-Forwarded-* headers. Traefik reaches the app from the
+      # Docker bridge subnet on proxy_network; without this Nextcloud records
+      # the proxy IP for every client and can mis-handle HTTPS/WebDAV URLs.
+      TRUSTED_PROXIES: 172.16.0.0/12
       NEXTCLOUD_TRUSTED_DOMAINS: ${DOMAIN}
       OVERWRITEHOST: ${DOMAIN}
       OVERWRITEPROTOCOL: https
@@ -42,6 +46,8 @@ services:
       PHP_UPLOAD_LIMIT: 10G
     networks:
       - proxy
+      # DB/Redis live on the internal backend; proxy stays for Traefik + egress.
+      - backend-nextcloud
     depends_on:
       nextcloud-postgres:
         condition: service_healthy
@@ -108,7 +114,7 @@ services:
       POSTGRES_PASSWORD: ${NEXTCLOUD_DB_PASSWORD:?Nextcloud DB password not set}
       POSTGRES_DB: nextcloud
     networks:
-      - proxy
+      - backend-nextcloud
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U nextcloud -d nextcloud"]
       interval: 10s
@@ -124,8 +130,12 @@ services:
     container_name: nextcloud-redis
     image: redis:7-alpine
     restart: unless-stopped
+    # No requirepass: Nextcloud persists the redis password in config.php and
+    # the image only applies REDIS_HOST_PASSWORD on a first install, so turning
+    # on auth for an existing instance needs `occ config:system:set redis
+    # password --value=...`. The internal-only backend network is the boundary.
     networks:
-      - proxy
+      - backend-nextcloud
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s

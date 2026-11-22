@@ -29,8 +29,12 @@ services:
       DB_PASSWORD: ${IMMICH_DB_PASSWORD:?Immich DB password not set}
       DB_DATABASE_NAME: immich
       REDIS_HOSTNAME: immich-redis
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Redis password not set}
     networks:
       - proxy
+      # Reach the DB/Redis over the internal backend; proxy stays for Traefik
+      # routing and outbound internet access.
+      - backend-immich
     depends_on:
       immich-postgres:
         condition: service_healthy
@@ -88,7 +92,7 @@ services:
       POSTGRES_PASSWORD: ${IMMICH_DB_PASSWORD:?Immich DB password not set}
       POSTGRES_DB: immich
     networks:
-      - proxy
+      - backend-immich
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d immich"]
       interval: 10s
@@ -110,10 +114,15 @@ services:
     container_name: immich-redis
     image: redis:7-alpine
     restart: unless-stopped
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Redis password not set}
+    # Require auth even on the internal-only network: the password is the
+    # second gate if network membership ever changes.
+    command: ["sh", "-c", "exec redis-server --requirepass \"$$REDIS_PASSWORD\""]
     networks:
-      - proxy
+      - backend-immich
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" ping | grep -q PONG"]
       interval: 10s
       timeout: 5s
       retries: 5

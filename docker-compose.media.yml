@@ -93,8 +93,12 @@ services:
     image: g0ldyy/comet:latest
     container_name: comet
     restart: unless-stopped
+    # Isolated from the shared proxy_network. Comet is the only internet-facing
+    # service with no Traefik IP allowlist, and it only needs Traefik (its
+    # router) and gluetun (Jackett on :9117). comet-net is defined in
+    # docker-compose.base.yml.
     networks:
-      - proxy
+      - comet-net
     environment:
       - FASTAPI_HOST=0.0.0.0
       - FASTAPI_PORT=3000

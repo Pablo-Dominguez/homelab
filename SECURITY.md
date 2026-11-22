@@ -44,7 +44,7 @@ _Last reviewed: 2026-11-22_
 
 | # | Finding | Severity | Status | Recommendation |
 |---|---------|----------|--------|----------------|
-| N1 | **Jackett** (9117) and **Stremio** (8080/11470) are published directly via `gluetun`, bypassing Traefik | High | ⚠️ Open | `firewall-docker-user.sh` can restrict published ports to LAN/VPN, but it must be installed and verified on the host. |
+| N1 | **Jackett** (9117) and **Stremio's streaming API** (11470) are published directly via `gluetun`, bypassing Traefik | High | ⚠️ Open | `firewall-docker-user.sh` can restrict published ports to LAN/VPN, but it must be installed and verified on the host. |
 | N2 | **`comet`** addon endpoint (Stremio torrent addon) | High | ✅ Fixed | Traefik `auth` removed: Stremio addon fetches cannot send HTTP basic auth, so it made the addon unusable. Comet now enforces `PUBLIC_API_TOKEN` as a path prefix (`/s/<token>/…`) plus `CONFIGURE_PAGE_PASSWORD` on `/configure`; Traefik still applies CrowdSec, rate limit and security headers. |
 | N3 | **`wg-easy`** admin UI is published on port 51821 | Medium | ⚠️ Open | The firewall script includes this port; install and verify the host rules, or remove the mapping when no longer needed. |
 | N4 | **AdGuard** setup wizard port 3001 was published | Medium | ✅ Fixed | Removed `3001:3000/tcp` from `docker-compose.home.yml`; temporarily restore only if the setup wizard is needed. |
@@ -53,6 +53,10 @@ _Last reviewed: 2026-11-22_
 | N7 | **Stremio Web UI** and **Stremio API** routers previously lacked auth | High | ✅ Fixed | Web UI keeps `auth` (`crowdsec,ratelimit,sec-headers,auth,stremio-headers`); the API router's `auth` made playback impossible → replaced by an IP allowlist, see N9 |
 | N8 | **Nextcloud** previously had no network allowlist | High | ✅ Fixed | Added a Traefik IP allowlist for LAN and WireGuard clients in `docker-compose.nextcloud.yml`; access from outside those networks requires VPN. |
 | N9 | **Stremio streaming API** (11470) sat behind HTTP basic auth — every playback, subtitle hash lookup and stats request failed with `401` | High | ✅ Fixed | Player requests (`<video>`/HLS, `/settings`, `/stats.json`, `/opensubHash`) cannot send basic auth. Removed `auth` from the `stremio-api` router and added `stremio-api-local-only` (`ipallowlist`: localhost, LAN, WireGuard, Docker ranges), keeping `crowdsec,ratelimit,sec-headers`. Remote viewing needs the VPN or an added source IP. |
+| N10 | **Flat `proxy_network`** — every app, both Postgres instances, both Redis instances and the admin UIs shared one bridge network | High | ✅ Fixed | DB/Redis moved to `internal: true` networks; see N11 |
+| N11 | **Immich / Nextcloud DB + Redis were reachable from any edge container** | High | ✅ Fixed | `immich-postgres`/`immich-redis` → `backend-immich`; `nextcloud-postgres`/`nextcloud-redis` → `backend-nextcloud` (both `internal: true`, no gateway). Only `immich-server`/`nextcloud-app` are also attached, over a second interface that keeps Traefik routing and outbound internet |
+| N12 | **`comet`** — the only internet-facing service without a Traefik IP allowlist — sat on the flat edge network | High | ✅ Fixed | Moved to its own `comet-net`, shared only with `traefik` (routing) and `gluetun` (Jackett at `:9117`). It can no longer reach fava/baobab/immich/nextcloud, the admin UIs or either backend |
+| N13 | **`immich-redis`** was unauthenticated | Medium | ✅ Fixed | Now runs `redis-server --requirepass ${REDIS_PASSWORD}`; `immich-server` receives `REDIS_PASSWORD` and the healthcheck authenticates. `nextcloud-redis` stays password-less on purpose: Nextcloud persists the password in `config.php` and the image only applies `REDIS_HOST_PASSWORD` on a first install, so enabling auth on the existing instance requires `occ config:system:set redis password`. Its isolation is the internal `backend-nextcloud` network |
 
 > **Comet token caveat:** `/s/<token>` is a bearer secret carried in the URL, so it appears in
 > `traefik/logs/access.log` and in Comet's request log (`docker logs comet`). Treat both as
@@ -66,11 +70,14 @@ _Last reviewed: 2026-11-22_
 | # | Finding | Severity | Status | Recommendation |
 |---|---------|----------|--------|----------------|
 | T1 | Log level was `DEBUG` — logs full request headers including auth tokens | Medium | ✅ Fixed | Changed to `WARN` in `docker-compose.proxy.yml` |
-| T2 | `forwardedheaders.trustedips` covers all RFC1918 (`172.16.0.0/12`, `192.168.0.0/16`) — any LAN host or Docker container can forge `X-Forwarded-For` | Medium | ⚠️ Open | Narrow to the actual upstream proxy IP or the specific Docker bridge subnet. This can undermine `fava`'s `ipallowlist` middleware. |
+| T2 | `forwardedheaders.trustedips` covers all RFC1918 (`172.16.0.0/12`, `192.168.0.0/16`) — any LAN host or Docker container can forge `X-Forwarded-For` | Medium | ✅ Fixed | Narrowed to `127.0.0.1/32,172.16.0.0/12`. `192.168.0.0/16` was dropped: the 80/443 entrypoints use `mode: host`, so LAN clients connect directly and the real peer IP is preserved — trusting their XFF only allowed spoofing the `ipallowlist` middlewares. `172.16.0.0/12` stays because container→host calls (e.g. Stremio's `SERVER_URL`) are SNATed to the Docker bridge gateway. |
 | T3 | `stremio-headers` middleware uses `accessControlAllowOriginList=*` (wildcard CORS) | Medium | ⚠️ Open | Scope to specific origins (e.g. `https://${STREMIO_DOMAIN}`) once streaming setup is stable |
 | T4 | `NO_CORS: 1` in Stremio container disables CORS server-side | Medium | ⚠️ Open | Remove once `accessControlAllowOriginList` is properly scoped (T3) |
 | T5 | **Stremio and Comet routers previously had no authentication** | High | ✅ Fixed | HTML/UI routers use the shared Basic Auth chain; the Stremio streaming API uses an IP allowlist because players cannot send basic auth (N9), and Comet uses `PUBLIC_API_TOKEN` (N2). Nextcloud uses its own login. |
 | T6 | **GUI-over-VNC** (`baobab`) sat behind the shared `ratelimit` (`average=20`, `burst=50`) | High | ✅ Fixed | A noVNC page load fires ~65 ES-module requests inside one second and then opens `/websockify`; the shared bucket was already drained, so the WebSocket handshake was answered `429` and the UI never connected (the browser shows "failed to connect to server" on every reload — proven in `traefik/logs/access.log`: module GET burst at `11:58:24-25`, then `GET /websockify` `429`). The router now uses `ratelimit-gui` (`average=150`, `burst=300`, defined in `docker-compose.proxy.yml`) — the same control, sized for GUI asset bursts. |
+| T7 | Test **`whoami`** service exposed a public router | Low | ✅ Fixed | Removed from `docker-compose.proxy.yml`; nothing referenced it |
+| T8 | TLS 1.0/1.1 were still negotiable | Low | ✅ Fixed | `--tls.options.default.minVersion=VersionTLS12` is applied to every router (none override the default options) |
+| T9 | `sec-headers` lacked HSTS subdomains, Referrer-Policy and Permissions-Policy | Low | ✅ Fixed | Added `stsIncludeSubdomains=true`, `referrerPolicy=no-referrer`, `permissionsPolicy=geolocation=(), microphone=(), camera=()` |
 
 ---
 
@@ -81,6 +88,8 @@ _Last reviewed: 2026-11-22_
 | H1 | **`price-fetcher`** runs as root inside `python:3.11-slim`, writes to financial data folder, then `chown`s the file | Medium | ⚠️ Open | Add `user: "1000:1000"` to the service definition; remove the `chown` line from the command |
 | H2 | Multiple services use `:latest` image tags (`crowdsec`, `portainer-ce`, `komga`, `flaresolverr`, `gluetun`, `wg-easy`, `homepage`) | Low | ⚠️ Open | Pin to specific version tags or SHA digests to prevent silent upgrades introducing regressions or CVEs |
 | H3 | `stremio-server` runs as root inside the container (volume mounted to `/root/.stremio-server`) | Low | 🔵 Accepted | Upstream image limitation; mitigated by VPN network isolation via `gluetun` |
+| H4 | **No `.dockerignore`** — the `stremio` build context (`build: .`) was the whole repo, including the decrypted `.env`, data dirs and git-crypt blobs | Medium | ✅ Fixed | Added `.dockerignore` that denies the entire context (`*` + `!Dockerfile`). The Dockerfile only runs `apk`/`RUN` and never `COPY`s, so nothing is lost |
+| H5 | **World-readable secrets on disk** — `wireguard/wg0.json`, `comet-data/comet.db*`, CrowdSec LAPI credentials, `stremio-data/httpsCert.json` and the bean ledgers were `0644`; `wireguard/` and `traefik/logs/` were `0755` | Medium | ✅ Fixed | `chmod 600` on the files and `chmod 700` on the two dirs; `start-homelab.sh` now preflights `wireguard/wg0.json`, `crowdsec/config/local_api_credentials.yaml` and `traefik/logs`. Residual: `komga/config/sessions.sqlite*` are `root:root 0644` and need `sudo chmod 600` |
 
 ---
 
@@ -100,10 +109,30 @@ A configuration review was performed against the split Compose files. Results li
 | LAN-only Docker-published ports had no repository firewall helper | Added `firewall-docker-user.sh`; it must still be installed and verified on the host |
 
 **Still open:**
-- Install the host firewall helper to restrict LAN-only published ports, including 9117/11470/8080, 51821, 9000, and 3005.
-- Narrow `forwardedheaders.trustedips` (T2).
+- Install the host firewall helper to restrict LAN-only published ports, including 9117/11470, 51821, 9000, and 3005.
 - Scope Stremio's wildcard CORS configuration and revisit `NO_CORS` (T3/T4).
 - Review Portainer's direct Docker socket mount (C1).
+
+### 2026-11-22 — Hardening pass (Phase 0/1)
+
+Applied without changing any access URL (no new subdomains required):
+
+| Change | Detail |
+|--------|--------|
+| Comet isolated | Moved off `proxy_network` to `comet-net`, shared only with `traefik` + `gluetun` (N12) |
+| DB/Redis isolated | Immich and Nextcloud Postgres/Redis now live on `internal: true` backends (N10/N11) |
+| Redis auth | `immich-redis` requires `REDIS_PASSWORD`; `start-homelab.sh` refuses to start without it (N13) |
+| Secret file modes | `chmod 600` on secrets, `chmod 700` on `wireguard/` + `traefik/logs/`; preflighted by `start-homelab.sh` (H5) |
+| Build context | `.dockerignore` denies the whole `stremio` context (H4) |
+| Traefik | `trustedips` narrowed (T2), TLS ≥ 1.2 (T8), extra security headers (T9), `whoami` removed (T7) |
+| Nextcloud | `TRUSTED_PROXIES=172.16.0.0/12` so Traefik's `X-Forwarded-*` headers are honoured |
+
+**Deliberately deferred:**
+
+- **T3/T4 (CORS):** scoping `accessControlAllowOriginList` and removing `NO_CORS` can break video playback; needs a live playback test first.
+- **Admin UIs behind Traefik (C1/N3/N6):** Portainer (9000), Komga (8081), AdGuard (3002) and wg-easy (51821) still use host ports. Moving them behind Traefik needs new DuckDNS subdomains (`PORTAINER_DOMAIN`, `KOMGA_DOMAIN`, …) plus `.env` entries.
+- **`homepage` + socket-proxy:** `homepage/config/docker.yaml` exists, so the Docker widget is in use and `homepage` keeps `docker-socket`. The proxy still permits `GET` on the whole `/containers` API; a restricting proxy image is a later change.
+- **Root-owned modes:** `komga/config/sessions.sqlite*` are `root:root 0644`; tighten with `sudo chmod 600`.
 
 ### Vulnerability Scanning Workflow
 
@@ -149,8 +178,8 @@ docker inspect baobab-web --format '{{json .HostConfig.PortBindings}}'   # {}
 |----------|-------|-------------|---------|------------|
 | Secrets in git | 5 | 5 | 0 | 0 |
 | Container isolation | 5 | 2 | 1 | 2 |
-| Network exposure | 9 | 6 | 3 | 0 |
-| Traefik config | 5 | 2 | 3 | 0 |
-| Container hardening | 3 | 0 | 2 | 1 |
+| Network exposure | 13 | 10 | 3 | 0 |
+| Traefik config | 9 | 7 | 2 | 0 |
+| Container hardening | 5 | 2 | 2 | 1 |
 | CVE scanning | 13 | 10 | 0 | 3 |
-| **Total** | **40** | **25** | **9** | **6** |
+| **Total** | **50** | **36** | **8** | **6** |

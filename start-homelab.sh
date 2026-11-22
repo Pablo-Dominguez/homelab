@@ -101,6 +101,21 @@ check_private_file() {
   fi
 }
 
+# Same idea for directories that hold secrets or secret-bearing logs.
+check_private_dir() {
+  local path="$1" required_mode="$2" purpose="$3" mode
+  if [ ! -d "$path" ]; then
+    echo "ERROR: required $purpose directory '$path' is missing." >&2
+    exit 1
+  fi
+  mode="$(stat -c %a -- "$path")"
+  if [ "$mode" != "$required_mode" ]; then
+    echo "ERROR: $purpose directory '$path' has mode $mode; expected $required_mode." >&2
+    echo "       Correct it with: chmod $required_mode '$path'" >&2
+    exit 1
+  fi
+}
+
 if [ ! -f "$REPO_ROOT/.env" ]; then
   echo "ERROR: $REPO_ROOT/.env is missing; Compose needs it for required settings." >&2
   exit 1
@@ -108,6 +123,19 @@ fi
 check_private_file "$REPO_ROOT/.env" 600 "environment/secrets"
 check_private_file "$REPO_ROOT/traefik/acme.json" 600 "Traefik ACME account/certificate store"
 check_private_file "$REPO_ROOT/windscribe.ovpn" 600 "OpenVPN configuration"
+check_private_file "$REPO_ROOT/wireguard/wg0.json" 600 "WireGuard server/client state"
+check_private_file "$REPO_ROOT/crowdsec/config/local_api_credentials.yaml" 600 "CrowdSec LAPI credentials"
+check_private_dir "$REPO_ROOT/traefik/logs" 700 "Traefik access-log"
+
+# Immich starts its Redis with --requirepass. Refuse to start without a
+# password so it cannot silently come up unauthenticated.
+if [ -z "$(env_value REDIS_PASSWORD)" ]; then
+  echo "ERROR: REDIS_PASSWORD is not set in .env." >&2
+  echo "       docker-compose.immich.yml starts immich-redis with auth on the" >&2
+  echo "       internal backend-immich network. Add a strong value, e.g.:" >&2
+  echo "         printf 'REDIS_PASSWORD=%s\\n' \"\$(openssl rand -base64 32)\" >> .env" >&2
+  exit 1
+fi
 
 # 3. Preflight: the data drive must be a real mount before anything starts.
 #    findmnt is used instead of `test -d` because an unmounted drive leaves an
