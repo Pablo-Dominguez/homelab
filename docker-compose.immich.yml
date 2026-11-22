@@ -42,6 +42,11 @@ services:
         condition: service_healthy
     labels:
       - traefik.enable=true
+      # Route over the edge network only — see the same label on nextcloud-app:
+      # with two networks attached, the Docker provider can otherwise choose the
+      # internal backend-immich IP, which Docker isolation DROPs (30s dial
+      # timeout -> 504 once the auth middleware has let a request through).
+      - traefik.docker.network=proxy_network
       - traefik.http.routers.immich.rule=Host(`${IMMICH_DOMAIN:?Immich domain not set}`)
       - traefik.http.routers.immich.entrypoints=websecure
       - traefik.http.routers.immich.tls=true

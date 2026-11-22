@@ -495,6 +495,7 @@ services:
     image: ghcr.io/immich-app/immich-server:release
     labels:
       - traefik.enable=true
+      - traefik.docker.network=proxy_network
       - traefik.http.routers.immich.rule=Host(`${IMMICH_DOMAIN:?Immich domain not set}`)
       - traefik.http.routers.immich.entrypoints=websecure
       - traefik.http.routers.immich.tls=true
@@ -611,6 +612,7 @@ services:
     image: nextcloud:35-apache
     labels:
       - traefik.enable=true
+      - traefik.docker.network=proxy_network
       - traefik.http.routers.nextcloud.priority=100
       - traefik.http.routers.nextcloud.rule=Host(`${DOMAIN}`) && PathPrefix(`/nextcloud`)
       - traefik.http.routers.nextcloud.entrypoints=websecure

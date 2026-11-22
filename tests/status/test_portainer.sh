@@ -16,9 +16,13 @@ check_no_published_ports "portainer"
 
 log_info "Verifying Portainer is routed through Traefik..."
 check_routed_through_traefik "portainer"
-# 401/403 here is the wanted answer: the `auth` middleware answers before
-# Portainer's own login page is served. Skipped when .env is not readable.
-check_http_unauthorized "https://portainer.${DOMAIN}"
+# 401 is the wanted answer: the `auth` middleware answers before Portainer's
+# own login page is served. check_router pins the name to $HOST_IP so the
+# request is LAN-sourced (a hairpinned WAN request is 403 by design).
+check_router "portainer.${DOMAIN}" 401
+# Portainer's API must be behind the same middleware — a 200 here would mean
+# the auth chain is missing.
+check_router "portainer.${DOMAIN}" 401 /api/status
 
 log_info "Checking Docker socket mount..."
 if [ "$SKIP_DOCKER_CHECKS" = "1" ]; then
@@ -28,18 +32,6 @@ elif ! docker_cmd inspect portainer --format '{{.State.Status}}' > /dev/null 2>&
 else
     mounts=$(docker_cmd inspect portainer --format '{{json .Mounts}}' 2>/dev/null)
     echo "$mounts" | grep -q 'docker.sock' && log_pass "Docker socket mounted in Portainer" || log_fail "Docker socket NOT mounted"
-fi
-
-log_info "Checking Portainer API..."
-api_status=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 15 -k "https://portainer.${DOMAIN}/api/status" 2>/dev/null)
-if [ "$api_status" = "401" ] || [ "$api_status" = "403" ]; then
-    log_pass "Portainer API is gated by Traefik basic auth ($api_status)"
-elif [ "$api_status" = "200" ]; then
-    log_fail "Portainer API answered 200 without basic auth — the auth middleware is missing"
-elif [ "$api_status" = "000" ] && ! $ENV_LOADED; then
-    log_skip "Portainer API — cannot check (.env not loaded)"
-else
-    log_skip "Portainer API returned status $api_status"
 fi
 
 check_dir_exists "$REPO_ROOT/portainer/data"

@@ -257,6 +257,38 @@ check_http_unauthorized() {
     fi
 }
 
+# check_router <hostname> <expected_status> [path]
+# Verifies a Traefik router the way a LAN browser reaches it: the hostname is
+# pinned to $HOST_IP with --resolve, so SNI and Host stay correct (the
+# certificate is validated too — no -k) and the request arrives from a LAN
+# address. Going through public DNS instead is answered 403 by the router's
+# ipallowlist: hairpin NAT makes the LAN client look like the WAN IP, which is
+# correct behaviour but indistinguishable from a broken allowlist here.
+check_router() {
+    local host="$1"
+    local expected="${2:-200}"
+    local path="${3:-/}"
+    local status
+    status=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 \
+        --resolve "${host}:443:${HOST_IP}" "https://${host}${path}" 2>/dev/null)
+    if [ "$status" = "$expected" ]; then
+        log_pass "$host → $status via $HOST_IP (expected $expected)"
+        return 0
+    elif [ "$expected" = "200" ] && echo "$status" | grep -qE "^(${REDIRECT_CODES})$"; then
+        log_pass "$host → $status redirect via $HOST_IP (reachable — OK)"
+        return 0
+    elif [ "$status" = "000" ] && ! $ENV_LOADED; then
+        log_skip "$host → unreachable via $HOST_IP (.env not loaded)"
+        return 0
+    elif [ "$status" = "403" ]; then
+        log_fail "$host → 403 via $HOST_IP — the router's ipallowlist is rejecting a LAN client"
+        return 1
+    else
+        log_fail "$host → $status via $HOST_IP (expected $expected)"
+        return 1
+    fi
+}
+
 # check_http_redirect_to_https <http_url>
 check_http_redirect_to_https() {
     local url="$1"

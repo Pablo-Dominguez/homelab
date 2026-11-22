@@ -55,6 +55,14 @@ services:
         condition: service_healthy
     labels:
       - traefik.enable=true
+      # Traefik must reach the app over the edge network. nextcloud-app joins
+      # two networks, and without this label the Docker provider picks one at
+      # random: when it picked 172.18.0.4 (backend-nextcloud) Docker's isolation
+      # chains silently DROPed the SYNs, so every request sat for Traefik's 30s
+      # dial timeout and returned 504 while the same call from the host answered
+      # in 20ms. Keep this label on any Traefik-routed container that also joins
+      # a backend-* network.
+      - traefik.docker.network=proxy_network
       # Path-based routing — reuses existing ${DOMAIN}, no new DuckDNS subdomain needed
       # Priority 100 ensures this wins over Stremio/streaming routers on the same domain (default priority=0)
       - traefik.http.routers.nextcloud.priority=100

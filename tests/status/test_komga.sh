@@ -15,9 +15,10 @@ check_no_published_ports "komga"
 
 log_info "Verifying Komga is routed through Traefik..."
 check_routed_through_traefik "komga"
-KOMGA_URL="https://komga.${DOMAIN}"
-# The Komga UI answers 200 on the login page; 000 means DNS/.env is missing here.
-check_https "$KOMGA_URL" "200"
+# The Komga UI answers 200 on the login page. check_router pins the name to
+# $HOST_IP so the request is LAN-sourced — through public DNS a hairpinned
+# request would be 403 by the allowlist and look like a failure.
+check_router "komga.${DOMAIN}" 200
 
 log_info "Checking Komga health..."
 # Probe the actuator from inside the container: it needs no credentials, while
