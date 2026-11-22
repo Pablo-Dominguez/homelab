@@ -63,10 +63,12 @@ services:
   # user can. Home is therefore mounted *curated*: the data/cache trees listed
   # under volumes:, all read-only, while the credential trees (.ssh, .gnupg,
   # .pki, .docker, .config, .local — keyrings live in .local/share/keyrings)
-  # and the shell history files stay outside the container. Every mount is
-  # read-only, no port is published, and access is only through Traefik's
-  # ipallowlist + basic auth + CrowdSec; secrets inside the repo are git-crypt
-  # ciphertext anyway.
+  # and the shell history files stay outside the container. Every host path
+  # mounted under /storage is read-only; the only writable mounts are the app's
+  # own ./baobab/config state dir and /srv/baobab itself, where Docker has to
+  # create the bind targets. No port is published, and access is only through
+  # Traefik's ipallowlist + basic auth + CrowdSec; secrets inside the repo are
+  # git-crypt ciphertext anyway.
   baobab-web:
     build:
       context: ./baobab
