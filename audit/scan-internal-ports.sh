@@ -65,9 +65,25 @@ for entry in "${PORTS[@]}"; do
       WARN=$((WARN + 1))
     fi
   else
-    # TCP check via curl
+    # 53/tcp speaks DNS, not HTTP — probe it with nc instead of curl.
+    if [[ "$port" == "53" ]]; then
+      if nc -z -w 3 "$HOST_IP" "$port" 2>/dev/null; then
+        green "  ✅ Responding (TCP) — LAN-only as expected"
+        PASS=$((PASS + 1))
+      else
+        yellow "  ⚠️  No response (service may be down)"
+        WARN=$((WARN + 1))
+      fi
+      echo ""
+      continue
+    fi
+
+    # TCP check via curl. Note: curl prints "000" (and exits non-zero) when the
+    # connection fails, so capture the code first and only then fall back to ERR
+    # — `curl ... || echo ERR` would concatenate them into "000ERR" and the
+    # case below would treat a closed port as responding.
     http_code=$(curl -s -o /dev/null -w "%{http_code}" --connect-timeout 3 \
-      "http://${HOST_IP}:${port}" 2>/dev/null || echo "ERR")
+      "http://${HOST_IP}:${port}" 2>/dev/null) || http_code="ERR"
 
     case "$http_code" in
       ERR|000)
