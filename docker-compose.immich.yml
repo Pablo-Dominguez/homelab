@@ -50,7 +50,10 @@ services:
     deploy:
       resources:
         limits:
-          memory: 1G
+          # The API and microservices workers share this cap; they both peak
+          # well above 1G while the geodata import and thumbnail/transcode
+          # jobs run, so keep headroom above the old 1G ceiling.
+          memory: 2G
 
   immich-machine-learning:
     container_name: immich-machine-learning
@@ -95,7 +98,13 @@ services:
     deploy:
       resources:
         limits:
-          memory: 256M
+          # Immich's docs: "if Docker resource limits are used, the Postgres
+          # database requires at least 2GB of RAM". 256M was too small to build
+          # the geodata_places trigram indexes at boot: the backend got
+          # OOM-killed mid-index-build, which rolled the import back and sent
+          # immich-server into a restart loop (CONNECTION_CLOSED -> metadata
+          # service init failed -> "Killing api process").
+          memory: 2G
 
   immich-redis:
     container_name: immich-redis
