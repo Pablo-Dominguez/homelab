@@ -7,7 +7,10 @@ log_header "Stremio Server (Media Streaming)"
 
 check_container_running "stremio-server"
 check_http "http://${HOST_IP}:11470" "200"
-check_http_unauthorized "https://${STREAMING_DOMAIN}" "401"
+# The player (<video>/HLS, /stats.json, /opensubHash) cannot send HTTP basic auth,
+# so the streaming API must NOT sit behind Traefik `auth` — it is restricted by an
+# IP allowlist (LAN + WireGuard) instead. Only the Web UI router keeps `auth`.
+check_https "https://${STREAMING_DOMAIN}/settings" "200"
 check_http_unauthorized "https://${STREMIO_DOMAIN}" "401"
 
 log_info "Checking CORS headers on streaming API..."

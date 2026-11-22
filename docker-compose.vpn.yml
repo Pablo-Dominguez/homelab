@@ -92,5 +92,12 @@ services:
       - "traefik.http.middlewares.stremio-headers.headers.accessControlMaxAge=100"
       - "traefik.http.middlewares.stremio-headers.headers.addVaryHeader=true"
 
-      # Apply security chain + headers to the API router
-      - "traefik.http.routers.stremio-api.middlewares=crowdsec,ratelimit,sec-headers,auth,stremio-headers"
+      # The player itself fetches from the API router (`<video>`/HLS segments,
+      # /stats.json, /opensubHash, /settings) and those requests cannot send HTTP
+      # basic auth: with `auth` here every playback failed with 401. Restrict by
+      # source IP instead (LAN + WireGuard + Docker), like the other local-only
+      # services. The Web UI router above keeps `auth`.
+      - "traefik.http.middlewares.stremio-api-local-only.ipallowlist.sourcerange=127.0.0.1/32,192.168.0.0/16,10.8.0.0/24,172.16.0.0/12"
+
+      # Apply security chain + headers to the API router (no `auth` — see above)
+      - "traefik.http.routers.stremio-api.middlewares=crowdsec,ratelimit,sec-headers,stremio-api-local-only,stremio-headers"
