@@ -1,4 +1,28 @@
 #!/bin/bash
+# Script to stop the full homelab setup
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$REPO_ROOT"
+
+# 0. Options. Reject anything else: a mistyped flag must not quietly take the
+#    stack down (the arguments used to be ignored, so `--help` ran `down`).
+for arg in "$@"; do
+  case "$arg" in
+    -h|--help)
+      cat <<'EOF'
+Usage: ./stop-homelab.sh
+
+Takes the whole stack down with `docker compose down --remove-orphans`, using
+the same compose files, in the same order, as ./start-homelab.sh. There are no
+other options; unknown arguments are rejected.
+EOF
+      exit 0 ;;
+    *)
+      echo "ERROR: unknown option: $arg (try --help)" >&2
+      exit 2 ;;
+  esac
+done
 
 # 1. Define the list of compose files in order
 COMPOSE_FILES=(
