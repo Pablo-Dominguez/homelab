@@ -9,6 +9,12 @@ DNS_SERVER="${LOCAL_DNS_IP}"
 
 check_container_running "adguardhome"
 
+# AdGuard rewrites its config with renameio (temp file + rename, mode 0600), so
+# as root every save left adguard/conf/AdGuardHome.yaml root:root 0600 and git
+# could not even read the file git-crypt has to encrypt. uid 1000 keeps it
+# user-owned; ./start-homelab.sh preflights the same invariant.
+check_container_user "adguardhome" "1000:1000"
+
 log_info "Testing DNS resolution (UDP)..."
 check_dns "$DNS_SERVER" "google.com"
 

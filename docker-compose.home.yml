@@ -3,6 +3,25 @@ services:
     image: adguard/adguardhome
     container_name: adguardhome
     restart: unless-stopped
+    # Runs as user (uid 1000), like price-fetcher. AdGuard saves its config with
+    # renameio — a temp file in the same directory, chmod 0600, then rename — so
+    # as root every save (and every startup config upgrade) produced a brand-new
+    # root:root 0600 adguard/conf/AdGuardHome.yaml, and `git add` as user failed
+    # with "Permission denied" on the very file git-crypt has to encrypt. As
+    # uid 1000 those rewrites stay user-owned, so git-crypt and git keep
+    # working, and no host-side chown can be undone by the next save.
+    # Consequence: adguard/conf and adguard/work must be uid-1000-owned;
+    # ./start-homelab.sh refuses to start otherwise, because a leftover
+    # root-owned config would make AdGuard abort while parsing it (no LAN DNS).
+    user: "1000:1000"
+    # uid 1000 still binds :53 and :80 inside its own network namespace. Moby
+    # already sets this sysctl for every container with a private netns
+    # ("allow opening any port less than 1024 without CAP_NET_BIND_SERVICE",
+    # daemon/oci_linux.go); pinning it keeps that a stated requirement instead of
+    # an undocumented daemon default. The image's CMD already passes
+    # --no-check-update, so nothing tries to rewrite the binary as uid 1000.
+    sysctls:
+      - net.ipv4.ip_unprivileged_port_start=0
     networks:
       - proxy
     # Only DNS is host-published: 53 must answer before/without Traefik.

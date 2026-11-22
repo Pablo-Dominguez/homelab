@@ -698,6 +698,27 @@ check_network_mode() {
     fi
 }
 
+# check_container_user <container> <expected_user>
+# adguardhome must run as uid 1000: AdGuard rewrites its config with renameio
+# (temp file + rename, mode 0600), so as root every save left
+# adguard/conf/AdGuardHome.yaml root:root 0600 and `git add` failed for user.
+check_container_user() {
+    local container="$1"
+    local expected="$2"
+    if [ "$SKIP_CONTAINER_CHECKS" = "1" ] || [ "$SKIP_DOCKER_CHECKS" = "1" ]; then
+        log_skip "User of '$container' — Docker checks disabled"
+        return 0
+    fi
+    local user
+    user=$(docker_cmd inspect -f '{{.Config.User}}' "$container" 2>/dev/null)
+    if [ "$user" = "$expected" ]; then
+        log_pass "Container '$container' runs as '$user'"
+        return 0
+    fi
+    log_fail "Container '$container' runs as '${user:-root (empty)}' — expected '$expected' (config rewrites would be root-owned)"
+    return 1
+}
+
 # check_no_traefik_labels <container>
 check_no_traefik_labels() {
     local container="$1"

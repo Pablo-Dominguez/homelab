@@ -21,10 +21,11 @@ Usage: ./start-homelab.sh [--no-pull] [--no-prune]
 
 Preflight checks verify required secrets/state files exist with private
 permissions, data-drive mounts are present, the Nextcloud data root is owned
-and writable/searchable by www-data (uid 33), and the baobab scan anchor
-(/srv/baobab) exists on the home filesystem holding only the bind-mount
-targets Docker creates. The script reports permission fixes; it does not
-chmod files.
+and writable/searchable by www-data (uid 33), the AdGuard conf/work trees are
+owned by uid 1000 (its container runs as user, so AdGuard's own config
+rewrites stay readable by git), and the baobab scan anchor (/srv/baobab) exists
+on the home filesystem holding only the bind-mount targets Docker creates. The
+script reports permission fixes; it does not chmod files.
 EOF
       exit 0 ;;
     *)
@@ -46,7 +47,7 @@ COMPOSE_FILES=(
 )
 
 # 2. Preflight: check required tools and Docker access before making changes.
-for tool in docker findmnt stat sed tail; do
+for tool in docker find findmnt stat sed tail; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "ERROR: required command '$tool' is not installed or not in PATH." >&2
     exit 1
@@ -223,7 +224,60 @@ if ! (( (8#$NC_MODE & 0700) == 0700 )); then
   exit 1
 fi
 
-# 5. baobab scan anchor. docker-compose.home.yml bind-mounts a host directory
+# 5. AdGuard Home writes adguard/conf/AdGuardHome.yaml and everything under
+#    adguard/work as the container user. docker-compose.home.yml runs it as uid
+#    1000 (user) because AdGuard saves through renameio — temp file in the same
+#    directory, chmod 0600, rename — so as root every save produced a brand-new
+#    root:root 0600 config that git, running as user, could not even open;
+#    chowning it by hand was undone by the next save. A root-owned file left over
+#    from an earlier root run is now unreadable for uid 1000 instead, which makes
+#    AdGuard abort while parsing its config — and with :53 published that means
+#    no DNS for the whole LAN. Refuse to start instead of looping on a resolver
+#    that cannot read its own config.
+ADGUARD_CONF_DIR="$REPO_ROOT/adguard/conf"
+ADGUARD_WORK_DIR="$REPO_ROOT/adguard/work"
+for adguard_dir in "$ADGUARD_CONF_DIR" "$ADGUARD_WORK_DIR"; do
+  if [ ! -d "$adguard_dir" ]; then
+    echo "ERROR: required AdGuard directory '$adguard_dir' is missing." >&2
+    echo "       Create it for the container's user (uid 1000) with:" >&2
+    echo "         sudo install -d -o 1000 -g 1000 -m 700 '$adguard_dir'" >&2
+    exit 1
+  fi
+done
+# Recursive, not just the two top-level directories: the downloaded blocklist
+# copies and the query log (work/data/filters/1.txt, work/data/querylog.json*)
+# were root-owned too, and uid 1000 cannot read or rewrite those either.
+if ! adguard_stale="$(find "$ADGUARD_CONF_DIR" "$ADGUARD_WORK_DIR" ! -uid 1000 -print -quit 2>/dev/null)"; then
+  echo "ERROR: cannot inspect '$ADGUARD_CONF_DIR' and '$ADGUARD_WORK_DIR' for their owner." >&2
+  exit 1
+fi
+if [ -n "$adguard_stale" ]; then
+  echo "ERROR: '$adguard_stale' is not owned by uid 1000." >&2
+  echo "       The adguardhome container runs as uid 1000 and rewrites its config" >&2
+  echo "       and data there; as root those writes produced root:root 0600 files" >&2
+  echo "       that git cannot read, and a root-owned config makes AdGuard abort." >&2
+  echo "       Try: sudo chown -R 1000:1000 '$ADGUARD_CONF_DIR' '$ADGUARD_WORK_DIR'" >&2
+  exit 1
+fi
+for adguard_dir in "$ADGUARD_CONF_DIR" "$ADGUARD_WORK_DIR"; do
+  adguard_mode="$(stat -c %a -- "$adguard_dir")"
+  if ! (( (8#$adguard_mode & 0700) == 0700 )); then
+    echo "ERROR: '$adguard_dir' (mode $adguard_mode) must grant its owner read, write, and search access." >&2
+    echo "       Try: sudo chmod -R u+rwX '$adguard_dir'" >&2
+    exit 1
+  fi
+done
+ADGUARD_CONF_FILE="$ADGUARD_CONF_DIR/AdGuardHome.yaml"
+if [ -e "$ADGUARD_CONF_FILE" ]; then
+  adguard_mode="$(stat -c %a -- "$ADGUARD_CONF_FILE")"
+  if ! (( (8#$adguard_mode & 0600) == 0600 )); then
+    echo "ERROR: '$ADGUARD_CONF_FILE' (mode $adguard_mode) must be readable and writable by its owner (uid 1000)." >&2
+    echo "       Try: sudo chmod u+rw '$ADGUARD_CONF_FILE'" >&2
+    exit 1
+  fi
+fi
+
+# 6. baobab scan anchor. docker-compose.home.yml bind-mounts a host directory
 #    at /storage, with the 12 curated home trees and the data/log paths below it.
 #    baobab's scanner drops children whose st_dev differs from the *scan root's*
 #    device unless the scan was started with --all-file-systems
@@ -289,7 +343,7 @@ check_anchor_children "$BAOBAB_ANCHOR_DIR/home" \
   Videos Documents Downloads Pictures Music Public Desktop "Calibre Library" \
   snap .cache .vscode .vscode-server
 
-# 6. Merge all files into a single backup file. Write atomically so an
+# 7. Merge all files into a single backup file. Write atomically so an
 #    interrupted/failed config render cannot truncate the existing generated file.
 echo "Merging compose files into docker-compose.full.yml..."
 FULL_COMPOSE_TMP="$(mktemp "$REPO_ROOT/docker-compose.full.yml.tmp.XXXXXX")"
@@ -308,7 +362,7 @@ fi
 mv -f -- "$FULL_COMPOSE_TMP" docker-compose.full.yml
 FULL_COMPOSE_TMP=""
 
-# 7. Pull images for registry-backed services.
+# 8. Pull images for registry-backed services.
 #    --ignore-buildable skips `stremio` (image: my-stremio-amd:latest, built
 #    locally from ./Dockerfile), so we never try to fetch an image that only
 #    exists on this host; `up` below (re)builds it when it is missing.
@@ -323,7 +377,7 @@ else
   echo "Skipping image pull (--no-pull)."
 fi
 
-# 8. Start the homelab. Pulling was handled explicitly above; never retry
+# 9. Start the homelab. Pulling was handled explicitly above; never retry
 #    registry requests during `up` (especially after a partial pull failure).
 #    --remove-orphans also stops containers whose service was renamed or
 #    deleted from the split compose files; without it they keep running
@@ -331,7 +385,7 @@ fi
 echo "Starting homelab..."
 docker compose "${COMPOSE_FILES[@]}" up -d --pull never --remove-orphans
 
-# 9. Prune dangling images. Re-pulling a moving tag (e.g. :latest) or rebuilding
+# 10. Prune dangling images. Re-pulling a moving tag (e.g. :latest) or rebuilding
 #    `stremio` untags the previous image, and those accumulate over time.
 #    Only dangling images are removed: images still referenced by a container
 #    (including the ones just (re)created) and unused-but-tagged images are
