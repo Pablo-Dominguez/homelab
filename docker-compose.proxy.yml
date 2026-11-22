@@ -48,6 +48,8 @@ services:
       # Let's keep your path to avoid confusion:
       - ./traefik/acme.json:/acme.json
       - ./traefik/logs:/var/log/traefik
+      # Dynamic config: the `default` TLS options (TLS 1.2 floor).
+      - ./traefik/dynamic:/etc/traefik/dynamic:ro
       # Persist downloaded plugins so a restart/recreate does not depend on an
       # internet download (a DNS blip previously left every router invalid).
       - traefik-plugins:/plugins-storage
@@ -56,6 +58,9 @@ services:
       - --providers.docker=true
       - --providers.docker.endpoint=tcp://socket-proxy:2375
       - --providers.docker.exposedbydefault=false
+      # TLS options (the 1.2 floor) cannot be static flags nor Docker labels:
+      # they come from ./traefik/dynamic/tls.yml via the file provider.
+      - --providers.file.directory=/etc/traefik/dynamic
       - --entrypoints.web.address=:80
       - --entrypoints.websecure.address=:443
 
@@ -69,9 +74,8 @@ services:
       # ipallowlist middlewares.
       - --entrypoints.websecure.forwardedheaders.trustedips=127.0.0.1/32,172.16.0.0/12
 
-      # Refuse TLS < 1.2 for every router (Traefik applies the "default" TLS
-      # options to any router that does not name its own options).
-      - --tls.options.default.minVersion=VersionTLS12
+      # The TLS 1.2 floor is dynamic configuration served by the file provider:
+      # see ./traefik/dynamic/tls.yml. Traefik v3 has no static `tls` node.
 
       # --- Let's Encrypt Resolver ---
       # HTTP-01 must be enabled explicitly; otherwise Traefik logs "HTTP challenge is not enabled"

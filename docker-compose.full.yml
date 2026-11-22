@@ -786,12 +786,12 @@ services:
       - --providers.docker=true
       - --providers.docker.endpoint=tcp://socket-proxy:2375
       - --providers.docker.exposedbydefault=false
+      - --providers.file.directory=/etc/traefik/dynamic
       - --entrypoints.web.address=:80
       - --entrypoints.websecure.address=:443
       - --entrypoints.web.http.redirections.entryPoint.to=websecure
       - --entrypoints.web.http.redirections.entryPoint.scheme=https
       - --entrypoints.websecure.forwardedheaders.trustedips=127.0.0.1/32,172.16.0.0/12
-      - --tls.options.default.minVersion=VersionTLS12
       - --certificatesresolvers.letsencrypt.acme.httpchallenge=true
       - --certificatesresolvers.letsencrypt.acme.httpchallenge.entrypoint=web
       - --certificatesresolvers.letsencrypt.acme.email=${EMAIL}
@@ -860,6 +860,12 @@ services:
           create_host_path: true
         source: /home/user/Documents/homelab/traefik/logs
         target: /var/log/traefik
+        type: bind
+      - bind:
+          create_host_path: true
+        read_only: true
+        source: /home/user/Documents/homelab/traefik/dynamic
+        target: /etc/traefik/dynamic
         type: bind
       - source: traefik-plugins
         target: /plugins-storage
