@@ -24,9 +24,10 @@ echo "  $(date)"
 echo "=============================================="
 echo ""
 
+# The WhoAmI test backend is gone (network-segmentation pass), so the
+# dashboard is the generic endpoint for header checks.
 ENDPOINTS=(
   "https://${TARGET_DOMAIN}/dashboard/"
-  "https://${TARGET_DOMAIN}/whoami"
 )
 
 # Add service-specific endpoints if domains are configured

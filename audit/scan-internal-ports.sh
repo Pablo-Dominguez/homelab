@@ -36,7 +36,6 @@ PORTS=(
   "9090/tcp|Doku|LAN|200"
   "9117/tcp|Jackett (via gluetun)|LAN|200/302"
   "11470/tcp|Stremio (via gluetun)|LAN|200"
-  "8080/tcp|Stremio Addon (via gluetun)|LAN|200"
 )
 
 PASS=0
@@ -56,14 +55,14 @@ for entry in "${PORTS[@]}"; do
     if nc -z -u -w 2 "$HOST_IP" "$port" 2>/dev/null; then
       if [[ "$expected_exposure" == "LAN" ]]; then
         green "  ✅ Responding (LAN)"
-        ((PASS++))
+        PASS=$((PASS + 1))
       else
         green "  ✅ Responding (Public — intended)"
-        ((PASS++))
+        PASS=$((PASS + 1))
       fi
     else
       yellow "  ⚠️  No response (service may be down)"
-      ((WARN++))
+      WARN=$((WARN + 1))
     fi
   else
     # TCP check via curl
@@ -73,21 +72,35 @@ for entry in "${PORTS[@]}"; do
     case "$http_code" in
       ERR|000)
         yellow "  ⚠️  No response — service may be down"
-        ((WARN++))
+        WARN=$((WARN + 1))
         ;;
       *)
         if [[ "$expected_exposure" == "Public" ]]; then
           yellow "  ⚠️  Port $port responded from LAN check (expected, but verify WAN ACL)"
-          ((WARN++))
+          WARN=$((WARN + 1))
         else
           green "  ✅ Responding ($http_code) — LAN-only as expected"
-          ((PASS++))
+          PASS=$((PASS + 1))
         fi
         ;;
     esac
   fi
   echo ""
 done
+
+echo ""
+# 8080 (the Stremio addon) is intentionally unpublished — Comet reaches it
+# inside the VPN namespace. It must not answer on the host.
+echo "--- Stremio Addon (8080/tcp) ---"
+echo "  Expected: CLOSED — addon is not published on the host"
+if curl -s -o /dev/null --connect-timeout 3 "http://${HOST_IP}:8080" 2>/dev/null; then
+  red "  ❌ Port 8080 responded — the addon port should be unpublished"
+  FAIL=$((FAIL + 1))
+else
+  green "  ✅ Port 8080 is closed"
+  PASS=$((PASS + 1))
+fi
+echo ""
 
 echo "=============================================="
 echo "  Internal Port Scan — Summary"
@@ -101,7 +114,7 @@ echo ""
 echo "⚠️  Ports that should be reviewed:"
 echo "  - 3001 (AdGuard setup wizard) — remove if setup complete"
 echo "  - 51821 (WireGuard admin) — consider removing post-setup"
-echo "  - 9117, 11470, 8080 (gluetun) — verify firewalled to LAN"
+echo "  - 9117, 11470 (gluetun) — verify firewalled to LAN"
 echo "  - 9000 (Portainer) — verify firewalled to LAN"
 echo ""
 echo "Run ./scan-external-ports.sh from OUTSIDE your LAN to verify"

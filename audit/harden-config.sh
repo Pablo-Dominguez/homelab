@@ -76,14 +76,14 @@ fi
 # --- B.2: Gluetun host ports ---
 if [[ -z "$STEP" || "$STEP" == "gluetun-ports" ]]; then
   echo "--- B.2: Gluetun Host Ports (N1, High) ---"
-  echo "  Status: Ports 11470, 9117, 8080 published on host via gluetun"
+  echo "  Status: Ports 11470, 9117 published on host via gluetun"
   echo "  Risk:   Bypass Traefik auth chain"
   echo ""
   action "Add iptables rules to restrict gluetun ports to LAN"
   if confirm "Restrict gluetun ports to LAN via iptables?"; then
     echo "  Run the following as root:"
-    echo "  iptables -A INPUT -i eth0 -p tcp -m multiport --dports 11470,9117,8080 -j DROP"
-    echo "  iptables -A INPUT -s 192.168.0.0/16 -p tcp -m multiport --dports 11470,9117,8080 -j ACCEPT"
+    echo "  iptables -A INPUT -i eth0 -p tcp -m multiport --dports 11470,9117 -j DROP"
+    echo "  iptables -A INPUT -s 192.168.0.0/16 -p tcp -m multiport --dports 11470,9117 -j ACCEPT"
     echo "  (Adjust eth0 to your WAN interface)"
   fi
   echo ""

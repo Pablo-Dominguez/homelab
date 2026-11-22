@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # check-gluetun-ports.sh — Verify gluetun-published ports are firewalled to LAN-only
 #
-# Gluetun publishes ports 11470 (Stremio), 9117 (Jackett), 8080 (addon)
-# directly on the host — these bypass Traefik's auth chain entirely.
+# Gluetun publishes ports 11470 (Stremio) and 9117 (Jackett) directly on the
+# host — these bypass Traefik's auth chain entirely. 8080 (the Stremio addon)
+# used to be published too and is now intentionally closed; it is reached from
+# inside the VPN namespace (comet -> http://gluetun:9117), never from the host.
 # This script verifies those ports are not reachable from WAN.
 #
 # Usage:
@@ -12,7 +14,7 @@
 set -euo pipefail
 
 HOST_IP="${HOST_IP:-192.168.1.100}"
-GLUETUN_PORTS=(11470 9117 8080)
+GLUETUN_PORTS=(11470 9117)
 
 echo "=== Gluetun Port Exposure Audit — $(date +%Y-%m-%d) ==="
 echo ""
@@ -71,13 +73,13 @@ fi
 
 echo ""
 echo "=== Risk Assessment ==="
-echo "⚠️  HIGH: Ports 11470, 9117, 8080 are published on the host via gluetun"
+echo "⚠️  HIGH: Ports 11470, 9117 are published on the host via gluetun"
 echo "    → These services bypass Traefik's auth chain entirely"
 echo "    → Anyone on the LAN (or WAN if firewall misconfigured) can reach them"
 echo ""
 echo "=== Recommendations ==="
 echo "1. Add iptables rules to restrict these ports to LAN only:"
-echo "   iptables -A INPUT -i <wan_iface> -p tcp -m multiport --dports 11470,9117,8080 -j DROP"
+echo "   iptables -A INPUT -i <wan_iface> -p tcp -m multiport --dports 11470,9117 -j DROP"
 echo "2. Or remove the port mappings from docker-compose.vpn.yml if not needed:"
-echo "   - Remove '11470:11470', '9117:9117', '8080:8080' from gluetun ports"
+echo "   - Remove '11470:11470', '9117:9117' from gluetun ports"
 echo "3. Access Stremio/Jackett via Traefik (through auth) instead of direct ports"

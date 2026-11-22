@@ -51,16 +51,13 @@ if [ -n "$FAVA_DOMAIN" ]; then
   ENDPOINTS+=("https://${FAVA_DOMAIN}/|Fava (finance)|yes")
 fi
 
-# WhoAmI
-if [ -n "$DOMAIN" ]; then
-  ENDPOINTS+=("https://${DOMAIN}/whoami|WhoAmI (test)|yes")
-fi
+# (The WhoAmI test backend was removed with the network-segmentation pass, so
+# there is no catch-all endpoint left to probe here.)
 
 if [ ${#ENDPOINTS[@]} -eq 0 ]; then
-  yellow "[WARN] No domains configured. Set DOMAIN, STREMIO_DOMAIN, etc. env vars."
+  yellow "[SKIP] No domains configured. Set DOMAIN, STREMIO_DOMAIN, etc. env vars."
   echo ""
-  echo "Running with localhost for basic checks..."
-  ENDPOINTS+=("https://localhost/whoami|WhoAmI (localhost)|yes")
+  exit 0
 fi
 
 AUTH_OK=0

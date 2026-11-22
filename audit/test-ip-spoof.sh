@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # test-ip-spoof.sh — Verify X-Forwarded-For spoofing doesn't bypass IP allowlists
 #
-# The forwardedheaders.trustedips in Traefik trusts all RFC1918 IPs,
-# meaning any container on the Docker network can spoof X-Forwarded-For.
+# Traefik's forwardedheaders.trustedips trusts only 127.0.0.1/32 and the Docker
+# bridge range (172.16.0.0/12); LAN clients reach the `mode: host` entrypoints
+# directly, so their X-Forwarded-For is ignored.
 # This test verifies that Fava's IP allowlist is NOT bypassable via spoofing.
 #
 # Usage: ./test-ip-spoof.sh [FAVA_DOMAIN]
