@@ -19,10 +19,10 @@ check_routed_through_traefik "portainer"
 # 401 is the wanted answer: the `auth` middleware answers before Portainer's
 # own login page is served. check_router pins the name to $HOST_IP so the
 # request is LAN-sourced (a hairpinned WAN request is 403 by design).
-check_router "portainer.${DOMAIN}" 401
+check_router "portainer.${ADMIN_DOMAIN}" 401
 # Portainer's API must be behind the same middleware — a 200 here would mean
 # the auth chain is missing.
-check_router "portainer.${DOMAIN}" 401 /api/status
+check_router "portainer.${ADMIN_DOMAIN}" 401 /api/status
 
 log_info "Checking Docker socket mount..."
 if [ "$SKIP_DOCKER_CHECKS" = "1" ]; then

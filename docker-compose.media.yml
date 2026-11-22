@@ -141,7 +141,7 @@ services:
     networks:
       - proxy
     # No published port: the web UI/API is routed by Traefik at
-    # https://komga.${DOMAIN} (25600 inside the container, formerly 8081:25600).
+    # https://komga.${ADMIN_DOMAIN} (25600 inside the container, formerly 8081:25600).
     environment:
       - SPRING_PROFILES_ACTIVE=prod
       # Absolute URLs (OPDS feeds, share links, cover URLs) must use the
@@ -155,7 +155,10 @@ services:
       - ./komga/config:/config
     labels:
       - traefik.enable=true
-      - traefik.http.routers.komga.rule=Host(`komga.${DOMAIN:?Domain not set}`)
+      # <name>.${ADMIN_DOMAIN} (defaults to ${STREAMING_DOMAIN}) — the only
+      # DuckDNS name whose wildcard AdGuard rewrites; ${DOMAIN} subdomains
+      # resolve to the WAN IP from the LAN and the allowlist answers 403.
+      - traefik.http.routers.komga.rule=Host(`komga.${ADMIN_DOMAIN:-${STREAMING_DOMAIN:?Streaming domain not set}}`)
       - traefik.http.routers.komga.entrypoints=websecure
       - traefik.http.routers.komga.tls=true
       - traefik.http.routers.komga.tls.certresolver=letsencrypt

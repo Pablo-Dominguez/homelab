@@ -83,6 +83,11 @@ STREMIO_DOMAIN="${STREMIO_DOMAIN:-stremio.${DOMAIN}}"
 STREAMING_DOMAIN="${STREAMING_DOMAIN:-streaming.${DOMAIN}}"
 STREMIO_JACKETT_DOMAIN="${STREMIO_JACKETT_DOMAIN:-comet.${DOMAIN}}"
 FAVA_DOMAIN="${FAVA_DOMAIN:-fava.${DOMAIN}}"
+# The admin UIs (adguard/portainer/komga/wg) are routed as <name>.$ADMIN_DOMAIN,
+# and the compose files default that to $STREAMING_DOMAIN. AdGuard rewrites only
+# *.<STREAMING_DOMAIN> to this host: <name>.${DOMAIN} resolves to the WAN IP from
+# the LAN, hairpins, and is answered 403 by the router's ipallowlist.
+ADMIN_DOMAIN="${ADMIN_DOMAIN:-$STREAMING_DOMAIN}"
 
 # ============================================================
 # Docker command wrapper (supports sudo, remote SSH, and DOCKER_HOST)

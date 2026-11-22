@@ -8,7 +8,7 @@ services:
     # Only DNS is host-published: 53 must answer before/without Traefik.
     #   3001 — the one-time setup wizard: re-add "- 3001:3000/tcp" temporarily
     #          if the wizard is ever needed again.
-    #   3002 — the dashboard, now routed by Traefik at https://adguard.${DOMAIN}.
+    #   3002 — the dashboard, now routed by Traefik at https://adguard.${ADMIN_DOMAIN}.
     ports:
       - "53:53/tcp"
       - "53:53/udp"
@@ -17,10 +17,14 @@ services:
       - ./adguard/conf:/opt/adguardhome/conf
     labels:
       - traefik.enable=true
-      # Hostname derived from ${DOMAIN}: DuckDNS answers any <name>.${DOMAIN}
-      # with the WAN IP and AdGuard already DNS-rewrites *.<domain> to this
-      # host, so this needs neither a new DuckDNS record nor a .env variable.
-      - traefik.http.routers.adguard.rule=Host(`adguard.${DOMAIN:?Domain not set}`)
+      # Hostname = <name>.${ADMIN_DOMAIN}, which defaults to ${STREAMING_DOMAIN}.
+      # DuckDNS answers any subname with the WAN IP and AdGuard rewrites
+      # *.<STREAMING_DOMAIN> to 192.168.1.100, so this needs neither a new
+      # DuckDNS record nor a new .env variable. It must NOT be a subdomain of
+      # ${DOMAIN}: AdGuard only rewrites that bare apex, so a LAN client asking
+      # for adguard.${DOMAIN} gets the WAN IP, hairpins, and the allowlist below
+      # answers 403 — which is exactly how these UIs broke on 2026-11-22.
+      - traefik.http.routers.adguard.rule=Host(`adguard.${ADMIN_DOMAIN:-${STREAMING_DOMAIN:?Streaming domain not set}}`)
       - traefik.http.routers.adguard.entrypoints=websecure
       - traefik.http.routers.adguard.tls=true
       - traefik.http.routers.adguard.tls.certresolver=letsencrypt
@@ -56,7 +60,7 @@ services:
     container_name: portainer
     restart: unless-stopped
     # 9000 is no longer published: the UI is routed by Traefik at
-    # https://portainer.${DOMAIN}.
+    # https://portainer.${ADMIN_DOMAIN}.
     networks:
       - proxy
     volumes:
@@ -64,7 +68,9 @@ services:
       - ./portainer/data:/data
     labels:
       - traefik.enable=true
-      - traefik.http.routers.portainer.rule=Host(`portainer.${DOMAIN:?Domain not set}`)
+      # <name>.${ADMIN_DOMAIN} (defaults to ${STREAMING_DOMAIN}), not ${DOMAIN}:
+      # see the note on the adguard router above.
+      - traefik.http.routers.portainer.rule=Host(`portainer.${ADMIN_DOMAIN:-${STREAMING_DOMAIN:?Streaming domain not set}}`)
       - traefik.http.routers.portainer.entrypoints=websecure
       - traefik.http.routers.portainer.tls=true
       - traefik.http.routers.portainer.tls.certresolver=letsencrypt

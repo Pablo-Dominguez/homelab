@@ -21,7 +21,7 @@ services:
     image: adguard/adguardhome
     labels:
       - traefik.enable=true
-      - traefik.http.routers.adguard.rule=Host(`adguard.${DOMAIN:?Domain not set}`)
+      - traefik.http.routers.adguard.rule=Host(`adguard.${ADMIN_DOMAIN:-${STREAMING_DOMAIN:?Streaming domain not set}}`)
       - traefik.http.routers.adguard.entrypoints=websecure
       - traefik.http.routers.adguard.tls=true
       - traefik.http.routers.adguard.tls.certresolver=letsencrypt
@@ -561,7 +561,7 @@ services:
     image: gotson/komga:latest
     labels:
       - traefik.enable=true
-      - traefik.http.routers.komga.rule=Host(`komga.${DOMAIN:?Domain not set}`)
+      - traefik.http.routers.komga.rule=Host(`komga.${ADMIN_DOMAIN:-${STREAMING_DOMAIN:?Streaming domain not set}}`)
       - traefik.http.routers.komga.entrypoints=websecure
       - traefik.http.routers.komga.tls=true
       - traefik.http.routers.komga.tls.certresolver=letsencrypt
@@ -692,7 +692,7 @@ services:
     image: portainer/portainer-ce:latest
     labels:
       - traefik.enable=true
-      - traefik.http.routers.portainer.rule=Host(`portainer.${DOMAIN:?Domain not set}`)
+      - traefik.http.routers.portainer.rule=Host(`portainer.${ADMIN_DOMAIN:-${STREAMING_DOMAIN:?Streaming domain not set}}`)
       - traefik.http.routers.portainer.entrypoints=websecure
       - traefik.http.routers.portainer.tls=true
       - traefik.http.routers.portainer.tls.certresolver=letsencrypt
@@ -903,7 +903,7 @@ services:
     image: ghcr.io/wg-easy/wg-easy
     labels:
       - traefik.enable=true
-      - traefik.http.routers.wg.rule=Host(`wg.${DOMAIN:?Domain not set}`)
+      - traefik.http.routers.wg.rule=Host(`wg.${ADMIN_DOMAIN:-${STREAMING_DOMAIN:?Streaming domain not set}}`)
       - traefik.http.routers.wg.entrypoints=websecure
       - traefik.http.routers.wg.tls=true
       - traefik.http.routers.wg.tls.certresolver=letsencrypt

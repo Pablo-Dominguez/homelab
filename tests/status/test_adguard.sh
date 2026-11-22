@@ -44,7 +44,7 @@ check_port_closed "$HOST_IP" "3002"
 
 log_info "Verifying the dashboard is routed through Traefik..."
 check_routed_through_traefik "adguardhome"
-check_router "adguard.${DOMAIN}" 401
+check_router "adguard.${ADMIN_DOMAIN}" 401
 
 log_info "Checking setup wizard port 3001..."
 wizard_status=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 10 "http://${HOST_IP}:3001" 2>/dev/null)

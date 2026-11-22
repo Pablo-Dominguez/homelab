@@ -18,7 +18,7 @@ check_routed_through_traefik "komga"
 # The Komga UI answers 200 on the login page. check_router pins the name to
 # $HOST_IP so the request is LAN-sourced — through public DNS a hairpinned
 # request would be 403 by the allowlist and look like a failure.
-check_router "komga.${DOMAIN}" 200
+check_router "komga.${ADMIN_DOMAIN}" 200
 
 log_info "Checking Komga health..."
 # Probe the actuator from inside the container: it needs no credentials, while

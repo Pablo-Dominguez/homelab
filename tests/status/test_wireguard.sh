@@ -19,7 +19,7 @@ log_info "Verifying the admin UI is routed through Traefik..."
 check_routed_through_traefik "wg-easy"
 # 401 is the wanted answer (shared basic auth in front of wg-easy's login);
 # check_router keeps the request LAN-sourced so the ipallowlist does not answer.
-check_router "wg.${DOMAIN}" 401
+check_router "wg.${ADMIN_DOMAIN}" 401
 
 check_file_exists "$REPO_ROOT/wireguard/wg0.conf"
 check_file_exists "$REPO_ROOT/wireguard/wg0.json"

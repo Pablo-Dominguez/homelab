@@ -29,7 +29,7 @@ services:
     volumes:
       - ./wireguard:/etc/wireguard
     # 51821 (the admin UI) is no longer published: it is routed by Traefik at
-    # https://wg.${DOMAIN}. Only the tunnel itself stays host-published —
+    # https://wg.${ADMIN_DOMAIN}. Only the tunnel itself stays host-published —
     # WireGuard UDP cannot be proxied by Traefik.
     ports:
       - "51820:51820/udp"   # The VPN Tunnel (Must be open on Router)
@@ -42,7 +42,10 @@ services:
       - net.ipv4.conf.all.src_valid_mark=1
     labels:
       - traefik.enable=true
-      - traefik.http.routers.wg.rule=Host(`wg.${DOMAIN:?Domain not set}`)
+      # <name>.${ADMIN_DOMAIN} (defaults to ${STREAMING_DOMAIN}), not ${DOMAIN}:
+      # only the ${STREAMING_DOMAIN} wildcard is rewritten to this host by
+      # AdGuard, so a ${DOMAIN} subdomain hairpins and is answered 403.
+      - traefik.http.routers.wg.rule=Host(`wg.${ADMIN_DOMAIN:-${STREAMING_DOMAIN:?Streaming domain not set}}`)
       - traefik.http.routers.wg.entrypoints=websecure
       - traefik.http.routers.wg.tls=true
       - traefik.http.routers.wg.tls.certresolver=letsencrypt
