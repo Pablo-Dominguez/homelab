@@ -109,6 +109,17 @@ services:
       - "traefik.http.middlewares.ratelimit.ratelimit.average=20"
       - "traefik.http.middlewares.ratelimit.ratelimit.burst=50"
 
+      # GUI-over-VNC routers (baobab) cannot use the limiter above: a single page
+      # load fires ~65 noVNC ES-module requests within one second, which drains
+      # the shared bucket (average=20/s, burst=50), so the /websockify handshake
+      # that the page issues immediately afterwards is answered with 429. The
+      # browser then shows noVNC "failed to connect to server" and every reload
+      # repeats it (see traefik/logs/access.log: ~65 module GETs at 11:58:24-25
+      # followed by "GET /websockify" 429 at 11:58:25). This variant is sized for
+      # the asset burst while still bounding a client that hammers the router.
+      - "traefik.http.middlewares.ratelimit-gui.ratelimit.average=150"
+      - "traefik.http.middlewares.ratelimit-gui.ratelimit.burst=300"
+
       # Restrict the dashboard/API to LAN + WireGuard only (defence in depth
       # behind the shared `auth` middleware). Matches the Fava/Immich allowlist.
       - "traefik.http.middlewares.traefik-dashboard-local-only.ipallowlist.sourcerange=127.0.0.1/32,192.168.0.0/16,10.8.0.0/24,172.16.0.0/12"

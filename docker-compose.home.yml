@@ -45,35 +45,143 @@ services:
       - ./portainer/data:/data
     # We intentionally leave out Traefik labels so it stays strictly on the local network!
   
-  # baobab-web is temporarily disabled pending addition of Traefik reverse proxy
-  # and a scoped volume mount (replace /home/user/ with a specific subfolder).
-  # baobab-web:
-  #   build:
-  #     context: /home/user/Documents/homelab/baobab
-  #     dockerfile: Dockerfile
-  #   container_name: baobab-web
-  #   networks:
-  #     proxy: null
-  #   ports:
-  #     - mode: ingress
-  #       protocol: tcp
-  #       published: "5800"
-  #       target: 5800
-  #   restart: unless-stopped
-  #   volumes:
-  #     # Mount the configuration folder to save your window settings
-  #     - bind:
-  #         create_host_path: true
-  #       source: /home/user/Documents/homelab/baobab/config
-  #       target: /config
-  #       type: bind
-  #     # TODO: replace /home/user/ with a scoped path, e.g. /home/user/Documents/homelab
-  #     - bind:
-  #         create_host_path: true
-  #       read_only: true
-  #       source: /home/user/
-  #       target: /storage
-  #       type: bind
+  # 11. Baobab — GNOME Disk Usage Analyzer behind the jlesage web GUI
+  # Access: https://${BAOBAB_DOMAIN}  (host-based sub-subdomain, LAN + WireGuard
+  #         only, same middleware chain as Fava/Immich). No published port.
+  #
+  # The Dockerfile starts "baobab --all-file-systems /storage", so every host
+  # path to analyse is mounted read-only *below* /storage. Scanning the
+  # container's own root instead is what produced the misleading
+  # "24 GB available / 128 GB" next to a 296 MB treemap (overlayfs reports the
+  # host filesystem's statvfs while the tree is only the Alpine image).
+  #
+  # /var/lib/docker (mode 0750 root:root) is not readable by the app user, so
+  # Docker layer/volume usage is invisible here — use doku (port 9090) for that.
+  #
+  # Scope (SECURITY.md C4): the app runs as uid 1000, i.e. the same user that
+  # owns /home/user, so mounting all of $HOME would let it read everything
+  # user can. Home is therefore mounted *curated*: the data/cache trees listed
+  # under volumes:, all read-only, while the credential trees (.ssh, .gnupg,
+  # .pki, .docker, .config, .local — keyrings live in .local/share/keyrings)
+  # and the shell history files stay outside the container. Every mount is
+  # read-only, no port is published, and access is only through Traefik's
+  # ipallowlist + basic auth + CrowdSec; secrets inside the repo are git-crypt
+  # ciphertext anyway.
+  baobab-web:
+    build:
+      context: ./baobab
+      dockerfile: Dockerfile
+    container_name: baobab-web
+    restart: unless-stopped
+    networks:
+      - proxy
+    environment:
+      # baseimage-gui runs the app as USER_ID/GROUP_ID (default 1000). Pinned
+      # so the GUI keeps writing ./baobab/config as the host user (1000:1000);
+      # a mismatch leaves it unable to save its window/theme state.
+      - USER_ID=1000
+      - GROUP_ID=1000
+      # HOME is unset by the baseimage's Dockerfile, so it stays at /root — which
+      # uid 1000 cannot read (mode 0700 root:root in the image). baobab's landing
+      # page ("This Device") builds a "Home Folder" tile from $HOME, so that tile
+      # was a dead end that only ever produced a failed scan. Point it at the
+      # curated home trees instead: the landing page then offers, in one click,
+      # exactly the folders this service is here to analyse. Nothing is written
+      # under $HOME — baseimage pins XDG_{CONFIG,CACHE,DATA,STATE}_HOME (and
+      # XDG_RUNTIME_DIR) to the writable /config mount below.
+      - HOME=/storage/home
+      # Belt only: these are v3-era baseimage-gui switches and are *no-ops* in
+      # the image built here (alpine-3.19-v4.6.4 has no taskbar or launcher —
+      # the served /, app/ui.js and app/webdata.js expose no file-manager or
+      # terminal surface, so there is no way to turn the browser session into a
+      # shell). Kept pinned so they take effect if a baseimage ever
+      # reintroduces a launcher.
+      - WEB_FILE_MANAGER=0
+      - WEB_TERMINAL=0
+      # Virtual desktop size (baseimage-gui defaults: 1920x1080) — passed
+      # straight to Xvnc as `-geometry`. It also decides how the browser
+      # displays it: app/ui.js only enables server-side resizing while the
+      # viewport is at least 80% of that size (`window.innerWidth < 0.8 *
+      # WebData.applicationWindowWidth`), otherwise noVNC *scales* the whole
+      # framebuffer down. At 1920x1080 the threshold is 1536x864, so any normal
+      # laptop window gets a shrunken, blurry desktop inside grey letterbox
+      # bars. 1280x720 lowers it to 1024x576: desktop browsers ask Xvnc to
+      # resize to the viewport instead, and the maximized baobab window
+      # follows, so the treemap is drawn at 1:1 pixels.
+      - DISPLAY_WIDTH=1280
+      - DISPLAY_HEIGHT=720
+    volumes:
+      # Persistent window/config state for the GUI app
+      - ./baobab/config:/config
+      # Scan anchor — required, not cosmetic. baobab's scanner drops every child
+      # whose st_dev differs from the *scan root's* device unless the scan was
+      # started with --all-file-systems (src/baobab-scanner.vala: ScanFlags.
+      # EXCLUDE_MOUNTS, `if (current_unix_device != unix_device) return null`).
+      # Only the startup scan gets that flag; every scan started from the GUI —
+      # the "This Device" tiles, Reload (Ctrl+R), the recent-locations list, and
+      # Scan Folder… unless its "Recursively analyze mount points" box is ticked
+      # — uses EXCLUDE_MOUNTS and therefore stops at a filesystem boundary.
+      # /storage alone lives on the container's overlayfs while each curated
+      # tree below it is an ext4 bind mount, so those GUI rescans returned
+      # "home — 4.1 kB — 1 item": the folders were not gone, they were skipped,
+      # and the only way back to the real tree was restarting the app.
+      # Binding an *empty host directory on the same filesystem as the scanned
+      # trees* makes /storage, /storage/home and all 12 curated children share
+      # one device, so GUI rescans descend into them normally. Not :ro on
+      # purpose: Docker has to create the bind targets (/storage/home/<tree>, …)
+      # inside it. It is root-owned 0755, so uid 1000 cannot write there
+      # anyway, and ./start-homelab.sh refuses to start unless it exists, sits
+      # on the home filesystem and holds only the bind targets listed here —
+      # nothing of the host beyond the mounts below is reachable through /storage.
+      - /srv/baobab:/storage
+      # Host paths to analyse, read-only and all below the scanned /storage.
+      # Home is curated (SECURITY.md C4): these are the data/cache trees. The
+      # credential trees (.ssh, .gnupg, .pki, .docker, .config, .local) and the
+      # shell history files are deliberately *not* here — the app runs as uid
+      # 1000, so anything mounted is readable through it. Every path must exist
+      # on the host: Docker would otherwise create a root-owned empty directory
+      # in its place and baobab would report 4 KB for it.
+      # The home trees share the anchor's filesystem, so they survive a
+      # GUI-started rescan. disk1/disk2 are separate physical drives and are
+      # therefore skipped by those rescans (baobab's own "do not cross
+      # filesystems" rule) — they are still part of the startup
+      # `--all-file-systems` scan, and navigating *into* them from that scan
+      # never re-scans.
+      - /home/user/Videos:/storage/home/Videos:ro
+      - /home/user/Documents:/storage/home/Documents:ro
+      - /home/user/Downloads:/storage/home/Downloads:ro
+      - /home/user/Pictures:/storage/home/Pictures:ro
+      - /home/user/Music:/storage/home/Music:ro
+      - /home/user/Public:/storage/home/Public:ro
+      - /home/user/Desktop:/storage/home/Desktop:ro
+      - "/home/user/Calibre Library:/storage/home/Calibre Library:ro"
+      - /home/user/snap:/storage/home/snap:ro
+      - /home/user/.cache:/storage/home/.cache:ro
+      - /home/user/.vscode:/storage/home/.vscode:ro
+      - /home/user/.vscode-server:/storage/home/.vscode-server:ro
+      - /mnt/disk1:/storage/disk1:ro
+      - /mnt/disk2:/storage/disk2:ro
+      - /var/log:/storage/log:ro
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.baobab.rule=Host(`${BAOBAB_DOMAIN:?Domain not set}`)
+      - traefik.http.routers.baobab.entrypoints=websecure
+      - traefik.http.routers.baobab.tls=true
+      - traefik.http.routers.baobab.tls.certresolver=letsencrypt
+      - traefik.http.services.baobab.loadbalancer.server.port=5800
+      # IP allowlist: LAN + WireGuard VPN + Docker networks only
+      - traefik.http.middlewares.baobab-local-only.ipallowlist.sourcerange=127.0.0.1/32,192.168.0.0/16,10.8.0.0/24,172.16.0.0/12
+      # Same strict chain as Fava/Immich (SECURITY.md C5), except the rate limit:
+      # a noVNC page load issues ~65 module requests in one second and then opens
+      # /websockify, so the shared `ratelimit` 429s the WebSocket handshake and
+      # the UI never connects. `ratelimit-gui` is the same control, sized for a
+      # GUI asset burst (SECURITY.md T6).
+      - traefik.http.routers.baobab.middlewares=baobab-local-only,auth,crowdsec,ratelimit-gui,sec-headers
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
   
   doku:
     container_name: doku

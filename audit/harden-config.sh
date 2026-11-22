@@ -186,15 +186,15 @@ if [[ -z "$STEP" || "$STEP" == "pin-tags" ]]; then
   echo ""
 fi
 
-# --- B.9: Baobab re-enable checklist ---
+# --- B.9: Baobab access controls (C4/C5) ---
 if [[ -z "$STEP" || "$STEP" == "baobab" ]]; then
-  echo "--- B.9: Baobab Re-enable Checklist (C5, Pending) ---"
-  echo "  Status: Service commented out in docker-compose.home.yml"
-  echo "  Before re-enabling:"
-  echo "    [ ] Add Traefik labels with auth + crowdsec + sec-headers middlewares"
-  echo "    [ ] Change volume source from /home/user/ to /home/user/Documents/homelab"
-  echo "    [ ] Remove direct ports: mapping (access only via Traefik)"
-  echo "    [ ] Consider ipallowlist middleware"
+  echo "--- B.9: Baobab Access Controls (C4/C5) ---"
+  echo "  Status: Enabled behind Traefik on baobab.\${DOMAIN} (no published port)"
+  echo "  In place:"
+  echo "    [x] Traefik labels: auth + crowdsec + ratelimit-gui + sec-headers + baobab-local-only ipallowlist"
+  echo "    [x] No direct ports: mapping (access only via Traefik)"
+  echo "    [x] WEB_FILE_MANAGER=0 / WEB_TERMINAL=0 set (no-ops in baseimage-gui 4.x, which has no launcher)"
+  echo "    [x] C4 closed: curated read-only home mounts (/storage/home/*); .ssh/.gnupg/.pki/.docker/.config/.local not mounted"
   echo ""
 fi
 

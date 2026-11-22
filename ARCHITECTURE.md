@@ -197,6 +197,7 @@ Comet addon (port 3000)
 | **Homepage** | `ghcr.io/gethomepage/homepage:latest` | `homepage` | LAN only | `3005:3000` | Service dashboard with widgets and bookmarks |
 | **Portainer** | `portainer/portainer-ce:latest` | `portainer` | LAN only | `9000:9000` | Docker container management UI |
 | **Doku** | `amerkurev/doku:latest` | `doku` | LAN only | `9090:9090` | Docker disk usage analyzer |
+| **Baobab** | custom (`./baobab/Dockerfile`) | `baobab-web` | Public (Traefik, restricted) | `:5800` (internal) | GNOME Disk Usage Analyzer web GUI over the host paths mounted read-only under `/storage` |
 
 #### LAN-Only Services (No Traefik Labels)
 
@@ -247,9 +248,7 @@ fava-local-only → auth → sec-headers → crowdsec
 
 ### Layer 7: Disabled / Pending
 
-| Service | Status | Reason |
-|---------|--------|--------|
-| **baobab-web** | Commented out | Pending Traefik auth labels + scoped volume mount (see SECURITY.md C4) |
+None. `baobab-web` was enabled behind Traefik on `${BAOBAB_DOMAIN}` — see Layer 5 and SECURITY.md C4/C5.
 
 ---
 
@@ -283,6 +282,7 @@ fava-local-only → auth → sec-headers → crowdsec
        ├── ${STREAMING_DOMAIN} → gluetun → stremio-server:11470
        ├── ${STREMIO_JACKETT_DOMAIN} → comet:3000
        ├── ${FAVA_DOMAIN} → fava:5000
+       ├── ${BAOBAB_DOMAIN} → baobab-web:5800
        └── *.${DOMAIN} → (varies per service)
 ```
 
@@ -310,6 +310,11 @@ fava-local-only → auth → sec-headers → crowdsec
 | `/var/run/docker.sock` | `/var/run/docker.sock` | portainer | RW | Direct Docker API (⚠️ bypasses proxy) |
 | `/var/run/docker.sock` | `/var/run/docker.sock` | doku | RO | Docker disk usage analysis |
 | `/var/lib/docker` | `/hostroot/var/lib/docker` | doku | RO | Docker data for disk usage calc |
+| `./baobab/config` | `/config` | baobab-web | RW | GUI window/config state of the disk analyzer |
+| `/home/user/{Videos,Documents,Downloads,Pictures,Music,Public,Desktop,Calibre Library,snap,.cache,.vscode,.vscode-server}` | `/storage/home/*` | baobab-web | RO | Curated home trees analysed by baobab; C4: the credential dirs (`.ssh`, `.gnupg`, `.pki`, `.docker`, `.config`, `.local`) and history files are not mounted |
+| `/mnt/disk1` | `/storage/disk1` | baobab-web | RO | Data drive analysed by baobab |
+| `/mnt/disk2` | `/storage/disk2` | baobab-web | RO | Data drive analysed by baobab |
+| `/var/log` | `/storage/log` | baobab-web | RO | Log directory analysed by baobab |
 | `/dev/dri` | `/dev/dri` | stremio | RW | AMD GPU for transcoding |
 | `/dev/kfd` | `/dev/kfd` | stremio | RW | AMD GPU compute |
 | `/dev/net/tun` | `/dev/net/tun` | gluetun | RW | VPN tunnel device |
@@ -381,7 +386,7 @@ See [SECURITY.md](SECURITY.md) for the full security audit. Key open items:
 3. `docker-compose.proxy.yml` — Starts socket-proxy, Traefik, CrowdSec
 4. `docker-compose.vpn.yml` — Starts DuckDNS, WireGuard, Gluetun
 5. `docker-compose.media.yml` — Starts Stremio (depends on Gluetun healthy), FlareSolverr, Jackett, Comet, Komga
-6. `docker-compose.home.yml` — Starts AdGuard, Homepage, Portainer, Doku
+6. `docker-compose.home.yml` — Starts AdGuard, Homepage, Portainer, Doku, Baobab
 7. `docker-compose.services.yml` — Starts Price Fetcher, then Fava (depends on Price Fetcher)
 
 Full start: `bash start-homelab.sh` — also generates `docker-compose.full.yml` as a merged backup.
