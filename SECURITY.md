@@ -1,6 +1,6 @@
 # Homelab Security Report
 
-_Last reviewed: 2026-11-22_
+_Last reviewed: 2026-11-23_
 
 ---
 
@@ -44,12 +44,12 @@ _Last reviewed: 2026-11-22_
 
 | # | Finding | Severity | Status | Recommendation |
 |---|---------|----------|--------|----------------|
-| N1 | **Jackett** (9117) and **Stremio's streaming API** (11470) are published directly via `gluetun`, bypassing Traefik | High | ⚠️ Open | `firewall-docker-user.sh` can restrict published ports to LAN/VPN, but it must be installed and verified on the host. |
+| N1 | **Jackett** (9117) and **Stremio's streaming API** (11470) are published directly via `gluetun`, bypassing Traefik | High | ✅ Fixed | `firewall-docker-user.sh` hooks both ports (plus 3005/9090) into `HOMELAB-LAN-ONLY` in `DOCKER-USER`: sources outside `127.0.0.1/32,192.168.0.0/16,10.8.0.0/24` are `DROP`ped, so a router forward or a WAN client cannot reach them. Installed and enabled on the host 2026-11-23 (`homelab-docker-firewall.service`, `--status` reports the hooks). Residual: the four ports stay reachable from the whole LAN, and 9117/11470 bypass CrowdSec/`ratelimit`/`auth` because they do not go through Traefik |
 | N2 | **`comet`** addon endpoint (Stremio torrent addon) | High | ✅ Fixed | Traefik `auth` removed: Stremio addon fetches cannot send HTTP basic auth, so it made the addon unusable. Comet now enforces `PUBLIC_API_TOKEN` as a path prefix (`/s/<token>/…`) plus `CONFIGURE_PAGE_PASSWORD` on `/configure`; Traefik still applies CrowdSec, rate limit and security headers. |
 | N3 | **`wg-easy`** admin UI was published on port 51821 | Medium | ✅ Fixed | Port 51821 is no longer published: the UI is the Traefik router `wg` on `https://wg.<DOMAIN>` (`wg-local-only` allowlist + `auth` + `crowdsec` + `ratelimit` + `sec-headers`), so private-key exports sit behind an additional authentication layer. Only the tunnel (`51820/udp`) stays host-published — Traefik cannot proxy WireGuard |
 | N4 | **AdGuard** setup wizard port 3001 was published | Medium | ✅ Fixed | Removed `3001:3000/tcp` from `docker-compose.home.yml`; temporarily restore only if the setup wizard is needed. |
 | N5 | **Traefik dashboard** previously lacked an IP allowlist | Medium | ✅ Fixed | Added an IP allowlist for localhost, LAN, WireGuard, and Docker bridge source ranges in `docker-compose.proxy.yml`. |
-| N6 | **`portainer`**, **`homepage`**, **`komga`**, **AdGuard** and **`wg-easy`** used host-published ports for their admin UIs | High | ⚠️ Open | Partially fixed (2026-11-22): Portainer (9000), Komga (8081), the AdGuard dashboard (3002) and wg-easy (51821) publish **no port** any more — they are Traefik routers on `portainer|komga|adguard|wg.<DOMAIN>` behind per-router `ipallowlist` + `crowdsec` (+ `auth` except Komga). Still host-published **by design** (no Traefik labels, LAN only): `homepage` 3005 and `doku` 9090. Install `firewall-docker-user.sh` — its `LAN_ONLY_TCP` is now `(3005 9090 9117 11470)` — and verify from outside the allowed networks |
+| N6 | **`portainer`**, **`homepage`**, **`komga`**, **AdGuard** and **`wg-easy`** used host-published ports for their admin UIs | High | ✅ Fixed | Partially fixed (2026-11-22): Portainer (9000), Komga (8081), the AdGuard dashboard (3002) and wg-easy (51821) publish **no port** any more — they are Traefik routers on `portainer|komga|adguard|wg.<DOMAIN>` behind per-router `ipallowlist` + `crowdsec` (+ `auth` except Komga). Only `homepage` 3005 and `doku` 9090 stay host-published **by design** (no Traefik labels, LAN only); both are inside `HOMELAB-LAN-ONLY` since the 2026-11-23 install of `firewall-docker-user.sh` (`LAN_ONLY_TCP=(3005 9090 9117 11470)`), and both already sit on the `proxy` network, so containers could reach them by name anyway — the INPUT rules add no new container path |
 | N7 | **Stremio Web UI** and **Stremio API** routers previously lacked auth | High | ✅ Fixed | Web UI keeps `auth` (`crowdsec,ratelimit,sec-headers,auth,stremio-headers`); the API router's `auth` made playback impossible → replaced by an IP allowlist, see N9 |
 | N8 | **Nextcloud** previously had no network allowlist | High | ✅ Fixed | Added a Traefik IP allowlist for LAN and WireGuard clients in `docker-compose.nextcloud.yml`; access from outside those networks requires VPN. |
 | N9 | **Stremio streaming API** (11470) sat behind HTTP basic auth — every playback, subtitle hash lookup and stats request failed with `401` | High | ✅ Fixed | Player requests (`<video>`/HLS, `/settings`, `/stats.json`, `/opensubHash`) cannot send basic auth. Removed `auth` from the `stremio-api` router and added `stremio-api-local-only` (`ipallowlist`: localhost, LAN, WireGuard, Docker ranges), keeping `crowdsec,ratelimit,sec-headers`. Remote viewing needs the VPN or an added source IP. |
@@ -148,7 +148,81 @@ Applied without changing any access URL (no new subdomains required):
 | Dual-homed routing fix | `nextcloud-app` and `immich-server` gained `traefik.docker.network=proxy_network`. Without it the Docker provider sometimes picked the `backend-*` address, which Docker's isolation chains silently DROP: `<DOMAIN>/nextcloud` then hung for Traefik's 30 s dial timeout and returned `504`, while the same request straight to the container answered in 20 ms (access log: backend `http://172.18.0.4:80`, `30001ms`) |
 | Admin-UI hostnames moved (follow-up, 22:35) | Those `401`/`200` results were measured with `curl --resolve`, which pins the name to the LAN IP — a browser cannot do that. In real browsing all four answered **`403`**: AdGuard rewrites only `*.<STREAMING_DOMAIN>` (plus the bare `<DOMAIN>` apex), so `<name>.<DOMAIN>` resolved to the WAN IP `203.0.113.10` from the LAN, hairpinned, and the `ipallowlist` rejected the WAN-sourced request. The routers are now `adguard\|komga\|portainer\|wg.<ADMIN_DOMAIN>` = `…example.duckdns.org`, which the wildcard rewrite maps to `192.168.1.100` (verified with `dig @192.168.1.100`, old names still answering the WAN IP); each name gets its own Let's Encrypt cert from the same resolver. `nextcloud`/`dashboard` stay on the `<DOMAIN>` apex because `stremio-api` claims every path of the `<STREAMING_DOMAIN>` apex |
 
-**Still open after Phase 2:** T3/T4 (CORS — needs a playback test), C1 (Portainer's socket mount — accepted), H2 (`:latest` tags), the `homepage` socket-proxy image, `komga/config/sessions.sqlite*` modes.
+### 2026-11-23 — WireGuard remote access: UFW INPUT gap (container → host)
+
+A phone on 5G could not open any service through the tunnel ("site can't be
+reached"), while `wg show` reported a healthy handshake and AdGuard's rewrite
+and the Traefik routers were all correct. Root cause was on the host firewall,
+not in Compose:
+
+| Change | Detail |
+|--------|--------|
+| Root cause | `wg-easy` (`172.22.0.6`) forwards the client's DNS to AdGuard (`192.168.1.100:53`) and its HTTPS to Traefik. Those packets arrive on the **same bridge** as their DNAT rule, so Docker's `-A DOCKER -i br-… -j RETURN` skips the DNAT, the packet is delivered locally and it is filtered by UFW's INPUT chain — which is `DEFAULT_INPUT_POLICY=DROP`. `[UFW BLOCK] IN=br-8f57… SRC=172.22.0.6 DST=192.168.1.100 PROTO=UDP DPT=53` at 21:20 (right after a client was created) and **zero** requests from `172.22.0.6` in `traefik/logs/access.log`. `firewall-docker-user.sh` had the right intent but applied it in `DOCKER-USER` (FORWARD), which this traffic never traverses |
+| Fix | `firewall-docker-user.sh` gained "PART 2": `ufw allow from 172.16.0.0/12 to <host ip>` for `53 tcp/udp`, `80/443` and `LAN_ONLY_TCP` (`3005 9090 9117 11470`). Applied via `ufw`, not raw iptables, because `ufw reload` rebuilds INPUT while `ufw allow` persists in `/etc/ufw/user.rules`. `--status` reports each rule as present/missing |
+| Side effect fixed | `/etc/docker/daemon.json` sets `dns: ["192.168.1.100","1.1.1.1"]`, so every container on the proxy bridge lost the same lookup and silently fell back to `1.1.1.1`, bypassing AdGuard filtering. 2478 `UFW BLOCK … DPT=53` lines from `172.18/172.22` addresses; the `172.22.0.x` ones were recurring |
+| Expected behaviour kept | A phone **without** the VPN still gets `403`: the LAN-only hostnames resolve to the WAN IP (`203.0.113.10`), hairpin, and the `*-local-only` allowlists reject WAN-sourced requests. With the tunnel the request arrives as `172.22.0.6`, which the allowlists already trust — no allowlist change was needed |
+| Residual | Every WireGuard client is masqueraded to the same source address, so Traefik/CrowdSec see one IP for all of them (shared `ratelimit` bucket, per-IP bans apply to the whole tunnel). Accepted: the tunnel is a trusted LAN segment |
+
+**Still open after this fix:** T3/T4 (CORS — needs a playback test), C1 (Portainer's socket mount — accepted), H2 (`:latest` tags), the `homepage` socket-proxy image, `komga/config/sessions.sqlite*` modes.
+
+### 2026-11-23 — WireGuard & host-firewall security review
+
+Read-only review of the tunnel path and both firewall layers, right after the
+INPUT fix landed. **Verified live:** the unit is `enabled`/`active`, all 8
+`172.16.0.0/12 → 192.168.1.100` INPUT rules are both running
+(`iptables -S ufw-user-input`) and saved (`ufw show added`), and the access log
+shows authenticated tunnel traffic (fava as user `client1`, a Nextcloud client
+sync) arriving 8 minutes after the install — where the same path had produced
+zero requests before. Only 9 `UFW BLOCK` lines since the install, of which the
+Docker-sourced ones are the two `172.22.0.3:53` of the apply race itself
+(`21:37:03`); everything else is a LAN host probing `7680` and internet QUIC
+scanners hitting `443/udp`. Host listeners are exactly `22, 53/tcp+udp, 80, 443,
+3005, 9090, 9117, 11470, 51820/udp` (plus mDNS `5353` and localhost-only CUPS
+`631`) — no leftover 3001/3002/8081/9000/51821.
+
+| # | Finding | Severity | Status | Notes / recommendation |
+|---|---------|----------|--------|------------------------|
+| W1 | **`wg-easy` kept `SYS_MODULE`** next to `NET_ADMIN` | Medium | ✅ Fixed & verified live | `wireguard` is a loadable module that is already loaded, and creating a `wireguard` link makes the kernel's own `rtnl-link-wireguard` autoload it. Checked against the real v14 source (`src/lib/WireGuard.js`): the container only runs `wg-quick down/up wg0`, `wg syncconf` and `wg` — **no `modprobe` anywhere** — and it does not even mount `/lib/modules`, so `SYS_MODULE` could never have loaded a driver from inside. Dropped 2026‑11‑23. Verify with `docker ps` (`(healthy)`), `docker exec wg-easy ip -4 addr show wg0` (`10.8.0.1/24`) and a phone that reconnects and loads a page. **v15's reference compose puts `SYS_MODULE` + a `/lib/modules` mount back**, so the W2 pin is also what stops a silent upgrade from re-adding this |
+| W2 | `wg-easy` floated on `:latest` with default caps and no `no-new-privileges` | Low | ✅ Fixed & verified live | Pinned to `ghcr.io/wg-easy/wg-easy:14`. Measured on ghcr: `latest` and `14` are the **same digest** (`sha256:5f26407f…`) while `15`/`15.5.0` are `sha256:071f79a6…`, so the pin changes no bytes today and only removes drift — v15 deletes every `WG_*` variable in favour of a setup wizard, expects `/lib/modules`, and changes the on-disk state format. Hardening added: `cap_drop: ALL` + `cap_add: [NET_ADMIN, NET_RAW, DAC_OVERRIDE]`, `security_opt: no-new-privileges`. `DAC_OVERRIDE` is **required**, not sloppiness: `./wireguard` is `user`-owned `0700` and wg-easy rewrites `wg0.conf`/`wg0.json` in place with `fs.writeFile` (which keeps the existing owner/mode), so a container root without it cannot even traverse the directory. `NET_RAW` is required too, and this one was found the hard way: the image's `iptables` is `/etc/alternatives/iptables -> iptables-legacy`, xtables-legacy sends its table queries over an `AF_INET SOCK_RAW` socket, and the kernel answers `EPERM` from `socket()` — reported as `can't initialize iptables table 'nat': Permission denied (you must be root)` despite `CapEff=NET_ADMIN`. `wg-quick up` then deleted `wg0` and the container crash-looped (2026‑11‑23 21:17, `Restarting (1)`), which also removed the Traefik router (`wg.${ADMIN_DOMAIN}` answered `404` instead of `401`). Measured cap matrix: `--privileged` ✅, `NET_ADMIN` + `NET_RAW` ✅, `NET_ADMIN` alone ❌, `NET_ADMIN` + `SYS_ADMIN` ❌ — so nothing beyond `NET_RAW` is needed (`iptables-nft`, which uses netlink, would work with `NET_ADMIN` alone, but the image's alternatives choose legacy and the image must not be patched at runtime). Correction to this row's first version: the image **already ships a `HEALTHCHECK`** (`wg show \| grep -q interface`, v14 Dockerfile) — only its `--interval`/`--timeout` flags sit after the CMD and are therefore ignored (Docker's 30 s defaults apply). So `(unhealthy)` is a true signal that `wg0` is down, not noise |
+| W3 | **Every tunnel client is masqueraded to one address**, so Traefik/CrowdSec cannot tell clients apart | Low | 🔵 Accepted | One `ratelimit` bucket and one CrowdSec decision for the whole tunnel; a ban locks out all clients. The tunnel is treated as a trusted LAN segment (same trust as `192.168.0.0/16`), and clients can reach each other's `10.8.0.x` and the whole LAN by design. A stolen/unrevoked device is therefore full LAN membership — revoke lost devices in the wg-easy UI (it removes the peer from `wg0.conf`) |
+| W4 | Tunnel clients have a **single DNS resolver** (`WG_DEFAULT_DNS` = AdGuard on `192.168.1.100`) | Low | 🔵 Accepted | If AdGuard is down or restarting, every tunnel client loses name resolution outright (no fallback, unlike containers which get `1.1.1.1` from `daemon.json`). Acceptable for a LAN-access VPN; add a second resolver (`WG_DEFAULT_DNS=192.168.1.100,9.9.9.9`) if that matters |
+| W5 | Private keys on disk: `wireguard/` is `0700`, `wg0.conf`/`wg0.json` are `0600`, both matched by `wireguard/* filter=git-crypt` | — | ✅ OK | Holds after wg-easy rewrote them (2026‑11‑23 22:19, the recreate that applied the new cap set). Note the repo is **unlocked** on this host (`.env`, `acme.json`, `AdGuardHome.yaml` are plaintext in the worktree), so the clean/smudge filters are what keep a commit encrypted — check `git diff --cached --numstat` shows `- -` (binary) for the two files. Any file wg-easy writes stays flat inside `wireguard/`, so it inherits the attribute (a v15 SQLite DB would too) |
+| U1 | INPUT policy is `DROP` + `FORWARD` `DROP`, `IPV6=yes`, and the 8 new `ufw allow` rules are the **only** INPUT exception for Docker sources | — | ✅ OK | `ufw` is `ENABLED=yes`, `LOGLEVEL=low` (blocks are logged; `/var/log/ufw.log` is `syslog:adm 0640`, readable by `adm`). `51820/udp` deliberately has **no** INPUT rule: Docker DNATs it, so it is FORWARD traffic — do not "fix" that by adding a ufw rule |
+| U2 | The INPUT rules are **wider than the tunnel**: any container in `172.16.0.0/12` may reach `homepage:3005`, `doku:9090`, `jackett:9117`, `stremio:11470` on the host address | Low | 🔵 Accepted | Not a new path for `proxy_network` (`homepage`/`doku` live there and are reachable by name) and `backend-*` networks are `internal: true` with no route to the host; the one genuinely new reach is `comet` (comet-net only) → `:3005`/`:9090`, both unauthenticated but already LAN-open. Narrowing would mean pinning `wg-easy` to a fixed IP and allowing only that `/32` |
+| U3 | `HOMELAB_ALLOWED_NETS` trusts the whole `192.168.0.0/16` | Low | ⚠️ Decide | Every host on every `192.168.x` segment can reach the four LAN-only ports directly (no Traefik allowlist, no auth on `homepage`/`doku`). If a guest/IoT Wi-Fi sits on another `192.168.*` subnet, set `HOMELAB_ALLOWED_NETS="127.0.0.1/32 192.168.1.0/24 10.8.0.0/24"` and re-run `sudo ./firewall-docker-user.sh --install-system` |
+| U4 | `DOCKER-USER` rules are **IPv4-only** (`iptables`, no `ip6tables` twin) while `ufw` runs `IPV6=yes` with an empty `user6.rules` | Info | 🔵 Accepted | The host has **no global IPv6 address**, so the `[::]` listeners on 3005/9090/9117/11470/51820 are link-local and v6 INPUT is default-deny either way. Revisit if Docker IPv6 or ISP IPv6 is enabled — the IPv4 hooks would not apply |
+| U5 | `homelab-docker-firewall.service` ran `ExecStart=…/firewall-docker-user.sh` **as root** out of a user-writable tree, and re-detected `HOST_IP` on every boot | Medium | ✅ Deployed & verified live | Any user-level process could edit a root-executed file and wait for the next boot or `systemctl restart`; `HOST_IP` was also re-detected from the default route each boot, so a slow/odd network made the oneshot exit 1 and the host then ran with **no** `DOCKER-USER` hooks and no INPUT rules. Fix is now built into the script: `sudo ./firewall-docker-user.sh --install-system` deploys a copy to `/usr/local/sbin/homelab-firewall` (`root:root 0755`, in a root-owned directory), writes the unit with `ExecStart` pointing at **that** copy, `Wants=/After=network-online.target`, `Environment=HOMELAB_HOST_IP=192.168.1.100`, then `daemon-reload` + `enable` + `restart` (restart, because an active oneshot keeps its old `ExecStart`). `--install` still writes the repo path and now prints the escalation warning; `--remove` deletes the deployed copy too. `--status` gained a unit section that reports owner/mode of the executed file, flags group/world-writable or non-root, compares the deployed copy against its `# deployed-from:` source, and warns when the pinned address no longer matches the host — so drift is visible instead of silent. Note the repo copy keeps `0775` on purpose: it is what you edit, and only the deployed copy must be immutable to user. No container can reach either file (mounts are subdirectories, never the repo root), so the attack path is host-side only. **Deployed and verified live 2026‑11‑23 22:19:** unit `enabled`/`active` with `ExecStart=/usr/local/sbin/homelab-firewall` (`root:root 0755`), the deployed copy `cmp`-identical to the repo script, pinned `HOMELAB_HOST_IP=192.168.1.100` matching the host, 8/8 INPUT rules in `ufw-user-input` **and** in `ufw show added`, 6 `DOCKER-USER` hooks |
+| U6 | The `*-local-only` allowlists only work because they contain `172.16.0.0/12`; their `10.8.0.0/24` entries are inert for HTTP | Info | ✅ OK | A tunnel request reaches Traefik as a **Docker bridge address** (`172.21.0.1`, the `br-f79dc8f929a2` gateway, in the 2026‑11‑23 test) — not `10.8.0.x`, and not the `172.22.0.6` that the DNS path uses. Never narrow an allowlist to `10.8.0.0/24` alone "because WireGuard": that would lock the tunnel out |
+| U7 | `/etc/docker/daemon.json` keeps `dns: ["192.168.1.100","1.1.1.1"]` | Low | ⚠️ Open (optional) | The primary works now (that is what the INPUT rules fixed), but the fallback still bypasses AdGuard filtering whenever it fires, for every container. Consider a filtering fallback (`1.1.1.2` or `9.9.9.9`). The file sets nothing else — no `no-new-privileges`, no `userland-proxy: false`, no `live-restore` |
+
+**Priority order:** W1 (drop `SYS_MODULE`) → U5 (root-owned copy of the firewall
+script + pinned host IP) → W2 (pin the wg-easy tag before v15 reaches `latest`)
+→ U3 (decide on `192.168.0.0/16`) → U7. Everything else is accepted or
+informational.
+
+**State after the 2026‑11‑23 fixes — both live:** W1, W2 and U5 are in the repo
+(`docker-compose.vpn.yml`: pinned `:14`, `cap_drop: ALL`, `no-new-privileges`;
+`firewall-docker-user.sh`: `--install-system`) **and deployed** on
+2026‑11‑23 22:19. The container was recreated **from the merged stack**
+(`./start-homelab.sh`, or the full 8‑file `docker compose … up -d wg-easy`) —
+never `-f docker-compose.vpn.yml` alone, because `proxy` is declared as
+`name: proxy_network` in `docker-compose.base.yml`, so a single-file project
+would create a second `homelab_proxy` bridge and detach wg-easy from Traefik
+*and* from its `172.22.0.6` address; `./wireguard` is a bind mount, so peers
+survive the recreate. Live result: `wg-easy` `Up (healthy)`, `restarts=0`,
+`wg0` = `10.8.0.1/24` UP, zero `Permission denied` in the logs,
+`wg.${ADMIN_DOMAIN}` back to `401` (it had answered `404` while the container
+crash-looped), `tests/status/test_wireguard.sh` 22 passed / 0 failed /
+0 skipped, and the unit reports `enabled`/`active` with
+`ExecStart=/usr/local/sbin/homelab-firewall` (`root:root 0755`), `cmp` identical
+to the repo copy, pinned `HOMELAB_HOST_IP=192.168.1.100` matched, 8/8 INPUT
+rules present in `ufw-user-input` and in `ufw show added`, 6 `DOCKER-USER`
+hooks. **Still unproven:** end-to-end client traffic through the `PostUp` NAT
+rule — `wg show wg0 latest-handshakes` had no handshake since the recreate
+until a phone reconnects (5G, tunnel up) and loads a page. Rollback for the cap
+change is deleting the `cap_drop:` block and adding `SYS_MODULE` back; the
+tunnel itself only needs `NET_ADMIN` + `NET_RAW` (legacy iptables raw socket) +
+`DAC_OVERRIDE`.
 
 ### Vulnerability Scanning Workflow
 
@@ -194,8 +268,14 @@ docker inspect baobab-web --format '{{json .HostConfig.PortBindings}}'   # {}
 |----------|-------|-------------|---------|------------|
 | Secrets in git | 5 | 5 | 0 | 0 |
 | Container isolation | 5 | 2 | 0 | 3 |
-| Network exposure | 13 | 11 | 2 | 0 |
+| Network exposure | 13 | 13 | 0 | 0 |
 | Traefik config | 9 | 7 | 2 | 0 |
 | Container hardening | 5 | 3 | 1 | 1 |
+| WireGuard + host firewall (W1–W5, U1–U7) | 12 | 6 | 2 | 4 |
 | CVE scanning | 13 | 10 | 0 | 3 |
-| **Total** | **50** | **38** | **5** | **7** |
+| **Total** | **62** | **46** | **5** | **11** |
+
+The last-but-one row is the 2026‑11‑23 review. W1, W2, W5, U1, U5 and U6 are
+done (U5 deployed and verified 2026‑11‑23 22:19); its two remaining open items
+are U3 (decide on `192.168.0.0/16`) and U7 (optional DNS fallback), while
+W3/W4/U2/U4 are accepted.

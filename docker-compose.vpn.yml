@@ -9,7 +9,14 @@ services:
       TOKEN: "${DUCKDNS_TOKEN:?DuckDNS token not set}"     # Get this from duckdns.org
   # 8. Wireguard
   wg-easy:
-    image: ghcr.io/wg-easy/wg-easy
+    # Pinned to v14 on purpose (SECURITY.md W2/H2). `latest` resolves to the
+    # same digest as `:14` today (sha256:5f26407f…), but v15 is already
+    # published as 15/15.x and would change this stack three ways: every WG_*
+    # variable below is gone in favour of a setup wizard, the reference compose
+    # adds /lib/modules + SYS_MODULE (exactly what W1 removed), and client
+    # state moves to a new on-disk format inside ./wireguard. Read the v15
+    # migration guide before ever bumping this tag.
+    image: ghcr.io/wg-easy/wg-easy:14
     container_name: wg-easy
     networks:
       - proxy
@@ -34,9 +41,33 @@ services:
     ports:
       - "51820:51820/udp"   # The VPN Tunnel (Must be open on Router)
     restart: unless-stopped
+    # Least privilege, sized to what v14 actually does (src/lib/WireGuard.js):
+    #   * `wg-quick up wg0` + its PostUp iptables/NAT rules  -> NET_ADMIN
+    #   * that same `iptables` is `iptables-legacy` in this image
+    #     (/etc/alternatives/iptables -> /usr/sbin/iptables-legacy), and
+    #     xtables-legacy sends its table queries over an AF_INET SOCK_RAW
+    #     socket -> NET_RAW. Without it `iptables -t nat` fails with
+    #     "can't initialize iptables table `nat': Permission denied (you must
+    #     be root)" even though CapEff=NET_ADMIN, wg-quick then deletes wg0 and
+    #     the container crash-loops. iptables-nft would need NET_ADMIN alone,
+    #     but the image's alternatives pick legacy and the image must not be
+    #     patched at runtime.
+    #   * rewrites ./wireguard/wg0.conf|wg0.json in place    -> DAC_OVERRIDE
+    #     (that directory is user-owned 0700, so in-container root is not the
+    #     owner and needs the cap to traverse it and rewrite the files)
+    # Nothing calls modprobe: creating the wg0 link makes the kernel autoload
+    # wireguard, which is why SYS_MODULE could go (W1). Everything else —
+    # MKNOD, SETUID/SETGID, CHOWN, FOWNER, SYS_CHROOT, … — is gone.
+    cap_drop:
+      - ALL
     cap_add:
       - NET_ADMIN
-      - SYS_MODULE
+      - NET_RAW
+      - DAC_OVERRIDE
+    # The image ships its own HEALTHCHECK (`wg show | grep -q interface`), so
+    # "unhealthy" here means the wg0 interface is down — check `docker logs`.
+    security_opt:
+      - no-new-privileges:true
     sysctls:
       - net.ipv4.ip_forward=1
       - net.ipv4.conf.all.src_valid_mark=1

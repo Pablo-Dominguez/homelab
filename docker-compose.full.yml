@@ -894,7 +894,10 @@ services:
   wg-easy:
     cap_add:
       - NET_ADMIN
-      - SYS_MODULE
+      - NET_RAW
+      - DAC_OVERRIDE
+    cap_drop:
+      - ALL
     container_name: wg-easy
     environment:
       PASSWORD_HASH: ${WG_PASSWORD_HASH:?Wireguard password hash not set}
@@ -903,7 +906,7 @@ services:
       WG_DEFAULT_DNS: ${LOCAL_DNS_IP}
       WG_HOST: ${DOMAIN:?Domain not set}
       WG_PORT: 51820
-    image: ghcr.io/wg-easy/wg-easy
+    image: ghcr.io/wg-easy/wg-easy:14
     labels:
       - traefik.enable=true
       - traefik.http.routers.wg.rule=Host(`wg.${ADMIN_DOMAIN:-${STREAMING_DOMAIN:?Streaming domain not set}}`)
@@ -921,6 +924,8 @@ services:
         published: "51820"
         target: 51820
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     sysctls:
       - net.ipv4.ip_forward=1
       - net.ipv4.conf.all.src_valid_mark=1
