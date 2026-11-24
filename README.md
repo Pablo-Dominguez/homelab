@@ -618,6 +618,75 @@ docker compose restart homepage
 2. Choose "local" or "remote" Docker environment
 3. Browse containers, logs, and configs
 
+### 9.9 Markets Dashboard (Portfolio & Global Indicators)
+
+**Access:** `https://markets.<STREAMING_DOMAIN>` — basic auth, plus a LAN-only
+allowlist like Fava.
+
+A stdlib-only Python service built from `./markets` (no `pip`, no shell): it
+serves `markets/static/` and `/api/dashboard` (with `/api/healthz` for probes),
+pulling quotes and chart series from Onvista. Two tabs come from
+`markets/instruments.json` — **Portfolio** (the index funds, by ISIN) and
+**Markets** (indices, Brent, gold, FX, BTC) — each card showing its change for
+the window selected in the header (`1W … MAX`). The browser refreshes every
+5 minutes and when the tab becomes visible again.
+
+- Reading the charts: every card plots Onvista's own series for that
+  instrument, so the axis carries the real level (a fund's EUR NAV, the index
+  points, USD per barrel) rather than a rebased percentage. Onvista's ranges are
+  trailing windows — `M1` is four weeks, not a calendar month — and a series
+  starts at the first tick *at or after* the cut-off, so the card's percentage
+  is measured between the first and the last point of the line. The footer says
+  which span that is (`5Y +21.90 % · since Aug 21, 2025`) and the hover title
+  spells out both dates and the number of days covered. Three consequences are
+  expected, not bugs: (1) the two iShares *S* share classes only launched on
+  2025-08-21, so `world` and `em` have ~15 months of history and their `5Y`/
+  `MAX` charts stop at the launch — the suffix names that date; (2) a fund NAV
+  is published a day late, so the Portfolio cards trail the indices by a
+  trading day (the `as of …` stamp shows it) and their `1W` window is Mon–Fri;
+  (3) a window change can differ by 1–4 pp from the fund's published 1Y
+  performance, because Onvista's `Y1` series begins on the first trading day
+  *after* the anniversary and drops that gap's move (e.g. `nasdaq` `1Y +5.32 %`
+  on the card vs `performance1YearPct` +9.11 %).
+
+- Nothing to configure: `MARKETS_DOMAIN` is optional with the nested default
+  `markets.${STREAMING_DOMAIN}`, so the hostname is labels-only — no `.env`
+  entry, no DuckDNS record and no published port. AdGuard's
+  `*.<STREAMING_DOMAIN>` rewrite and the existing `letsencrypt` resolver are
+  enough.
+- No state on disk: upstream responses are cached in a tmpfs
+  (`MARKETS_CACHE_DIR=/tmp/markets-cache`) because the root filesystem is
+  read-only. A restart costs one upstream fetch, nothing else.
+- Listed on the Homepage dashboard next to Fava (`homepage/config/services.yaml`
+  — git-crypt protected, so edit only with the repo unlocked, then
+  `docker restart homepage`: link edits are not picked up otherwise). It is a
+  plain link plus the `markets` container, exactly like the other tiles.
+- Deploying/updating: `./start-homelab.sh` builds it during `up`, so the first
+  start needs no separate build step — but `up` only builds when the image is
+  missing, so **after editing `markets/` you must rebuild explicitly**. A bare
+  `sudo docker compose build markets` fails with
+  `no configuration file provided: not found` — the repo has **no** root
+  `compose.yaml`, the stack is only the 8 split files merged in order. Either use
+  the script, or repeat the `-f` list by hand:
+  `sudo docker compose -f docker-compose.base.yml -f docker-compose.proxy.yml -f docker-compose.vpn.yml -f docker-compose.media.yml -f docker-compose.home.yml -f docker-compose.services.yml -f docker-compose.immich.yml -f docker-compose.nextcloud.yml build markets`
+  (then `… up -d markets`, or `… up -d --build markets` in one go), and finish
+  with `bash tests/status/test_markets.sh`.
+- No request bodies: the handler never reads one, so anything carrying
+  `Content-Length`/`Transfer-Encoding` is answered with `Connection: close`
+  instead of leaving the bytes on the keep-alive socket (`_drop_body()`;
+  keep-alive request desync, `SECURITY.md` M1, pinned by the raw-socket checks in
+  the offline suite).
+- Troubleshooting: `curl -u <user>:<pass> https://markets.<STREAMING_DOMAIN>/api/healthz`
+  reports `ok`/`degraded`, the age of the quote cache, and the state of each
+  range's series cache. `degraded` means Onvista answered badly within the last
+  15 minutes; the UI keeps showing the cached values ("stale") instead of
+  failing.
+- Offline checks: `python3 markets/tests/test_server.py` exercises the parsers,
+  the downsample/cache logic and the HTTP handler (404/405/400, security
+  headers) against fake fetch functions — no network and no Docker needed. It is
+  excluded from the image; the deployed cost is covered by
+  `tests/status/test_markets.sh`.
+
 ---
 
 ## Step 10: Accessing Services
@@ -734,6 +803,7 @@ git-crypt unlock  # Requires your git-crypt key
 | **Doku** | Web UI reachable, **no public Traefik exposure**, Docker socket + data mounted read-only |
 | **Fava** | **Unauthorized access blocked (401)**, IP allowlist verified (4 ranges), **full middleware chain audit** (fava-local-only, auth, sec-headers, crowdsec), TLS cert, bean files present |
 | **Price Fetcher** | Prices file updated within 25h, correct file ownership, valid Beancount format, expected fund tickers present |
+| **Markets** | **Unauthorized access blocked (401)** at the router and `/api/*`, read-only rootfs + `cap_drop: ALL` + `no-new-privileges`, tmpfs-only cache, `/api/healthz` window map, unknown range answered `400`, Chart.js bundle served |
 
 ### Security-Focused Tests
 
@@ -937,6 +1007,7 @@ All Traefik-exposed routers now enforce the centralized middleware chain `crowds
 | `stremio-api` | Stremio Streaming API | Basic Auth |
 | `comet` | Comet addon | Basic Auth |
 | `fava` | Beancount/Fava | Basic Auth + IP Allowlist |
+| `markets` | Portfolio & Markets dashboard | Basic Auth + IP Allowlist |
 
 > ⚠️ **Remaining open items:** gluetun host ports (9117/11470/8080), AdGuard 3001, wg-easy 51821, Traefik dashboard IP allowlist, `forwardedheaders.trustedips` scope. See `SECURITY_AUDIT.md §5`.
 

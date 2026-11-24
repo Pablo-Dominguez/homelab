@@ -86,7 +86,7 @@ _Last reviewed: 2026-11-23_
 | # | Finding | Severity | Status | Recommendation |
 |---|---------|----------|--------|----------------|
 | H1 | **`price-fetcher`** ran as root inside `python:3.11-slim`, wrote to the financial data folder, then `chown`ed the file | Medium | ✅ Fixed | Now `user: "1000:1000"` with `HOME=/tmp/price-fetcher` and `pip install --user` (the image's `/root` is unreadable for uid 1000), invoking `pricehist` by absolute path; the `chown` step is gone because the process already writes as user. It can only touch what user can |
-| H2 | Multiple services use `:latest` image tags (`crowdsec`, `portainer-ce`, `komga`, `flaresolverr`, `gluetun`, `wg-easy`, `homepage`) | Low | ⚠️ Open | Pin to specific version tags or SHA digests to prevent silent upgrades introducing regressions or CVEs |
+| H2 | Multiple services use `:latest` image tags (`crowdsec`, `portainer-ce`, `komga`, `flaresolverr`, `gluetun`, `wg-easy`, `homepage`) and the floating `python:3.11-slim` base of `price-fetcher`/`markets` | Low | ⚠️ Open | Pin to specific version tags or SHA digests to prevent silent upgrades introducing regressions or CVEs. `markets` adds no *new* scanned ref: it has only `build:` (so `audit/lib-images.sh` `derive_images` skips it), and its base image is already covered because `price-fetcher` names the same tag |
 | H3 | `stremio-server` runs as root inside the container (volume mounted to `/root/.stremio-server`) | Low | 🔵 Accepted | Upstream image limitation; mitigated by VPN network isolation via `gluetun` |
 | H4 | **No `.dockerignore`** — the `stremio` build context (`build: .`) was the whole repo, including the decrypted `.env`, data dirs and git-crypt blobs | Medium | ✅ Fixed | Added `.dockerignore` that denies the entire context (`*` + `!Dockerfile`). The Dockerfile only runs `apk`/`RUN` and never `COPY`s, so nothing is lost |
 | H5 | **World-readable secrets on disk** — `wireguard/wg0.json`, `comet-data/comet.db*`, CrowdSec LAPI credentials, `stremio-data/httpsCert.json` and the bean ledgers were `0644`; `wireguard/` and `traefik/logs/` were `0755` | Medium | ✅ Fixed | `chmod 600` on the files and `chmod 700` on the two dirs; `start-homelab.sh` now preflights `wireguard/wg0.json`, `crowdsec/config/local_api_credentials.yaml` and `traefik/logs`. Residual: `komga/config/sessions.sqlite*` are `root:root 0644` and need `sudo chmod 600` |
@@ -224,6 +224,38 @@ change is deleting the `cap_drop:` block and adding `SYS_MODULE` back; the
 tunnel itself only needs `NET_ADMIN` + `NET_RAW` (legacy iptables raw socket) +
 `DAC_OVERRIDE`.
 
+### 2026-11-23 — `markets` dashboard (new service)
+
+A new service, added with its controls in place — no finding to fix, recorded
+here so the posture is stated rather than implied by the compose file.
+
+| Control | Detail |
+|--------|--------|
+| No published port | The only way in is the Traefik router `markets` on `https://markets.${STREAMING_DOMAIN}` (labels-only; AdGuard rewrites `*.<STREAMING_DOMAIN>`). The container publishes nothing and `tests/status` asserts that with `check_no_published_ports` |
+| Middleware chain | `markets-local-only,auth,crowdsec,ratelimit,sec-headers`: the same chain as `fava` — browser-only surface, so `auth` stays. It also carries the app's own CSP (`script-src 'self'`, `frame-ancestors 'none'`) |
+| Unprivileged uid | Image and compose both pin `10001:10001` (`groupadd`/`useradd` in `markets/Dockerfile`, no shell login). Nothing is bind-mounted, so the uid only guards the process itself |
+| Immutable root filesystem | `read_only: true`; the only writable path is the tmpfs `/tmp/markets-cache` (`size=16m`, `nosuid,nodev,mode=0700`) that the upstream cache needs. `tests/status` asserts both the flag and the tmpfs |
+| Capabilities | `cap_drop: ALL` + `security_opt: no-new-privileges=true`; the service binds `:8080` and needs no capability |
+| Resource limit | `deploy.resources.limits.memory: 192M` |
+| No new secrets | The upstream (Onvista) is keyless, so nothing was added to `.env`: `MARKETS_DOMAIN` is an optional override with a nested default, and the service needs no database, token or credential |
+| Attack surface in the image | `pip` is never invoked (stdlib only, `server.py` + `instruments.json` + `static/`), `python:3.11-slim` is the base, the healthcheck is a stdlib `urllib` probe, and `markets/.dockerignore` keeps the build context to the service directory |
+| Vendored asset provenance | `static/vendor/chart.umd.min.js` is Chart.js **4.6.2** upstream (`sha256:3f288f4f26882c26b58931fb586a9b4f30370b5de38d69dc005b0bd05b08e113`), served same-origin under `script-src 'self'` — no CDN, so no SRI indirection and any swap shows up in the diff |
+
+#### Review findings
+
+| ID | Finding | Severity | Status | Detail |
+|----|---------|----------|--------|--------|
+| M1 | **Keep-alive request desync:** a request with a body was answered without the body being read, so the bytes were parsed as the next request on the same socket | Medium | ✅ Resolved | Reproduced before the fix (2026‑11‑23): one `POST /api/dashboard` with `Content-Length` returned `405` **and then served the smuggled `GET /api/healthz`** in its body. Nothing here accepts a body, so `_drop_body()` now sets `close_connection` for any `Content-Length != 0` / `Transfer-Encoding` and `_common_headers` advertises `Connection: close`; draining was rejected because the length is attacker-controlled. `markets/tests/test_server.py` pins it with 6 raw-socket checks (POST and GET: one response, smuggled request not served, `Connection: close`), and body-less pipelining still works. Traefik is the only reachable peer, so the exposed half was the desync of a *pooled* backend connection rather than a direct attack — still fixed before deploy |
+| M2 | `GET /api/dashboard?refresh=1` forces upstream fetches, bypassing the per-record TTLs | Low | 🔵 Accepted | The dashboard has a refresh button and the flag is the honest way to express "fetch now". Amplification is bounded on three sides: `markets-local-only` + `auth` in front, Traefik `ratelimit` (`average=20`, `burst=50`), and the process-wide `UPSTREAM_MIN_INTERVAL` rate limiter plus the fixed 10-instrument fan-out with a `REQUEST_DEADLINE` |
+| M3 | Third-party chart bundle vendored without a recorded checksum | Low | ✅ Resolved | Recorded in the row above (version + `sha256`); the bundle is committed, so a substitution is visible in review rather than inherited silently from a CDN |
+
+**Residual risk:** the dashboard renders third-party market data, so it is a
+read-only view — there is no write path, no upload and no user input beyond the
+range key, which is validated against a fixed `RANGES` map (`unknown range → 400`,
+asserted by `tests/status/test_markets.sh`), plus the `refresh` boolean behind
+M2. Upstream responses are size-capped and parsed before caching, and no request
+body is ever read (M1).
+
 ### Vulnerability Scanning Workflow
 
 A periodic CVE scanner is available:
@@ -272,10 +304,17 @@ docker inspect baobab-web --format '{{json .HostConfig.PortBindings}}'   # {}
 | Traefik config | 9 | 7 | 2 | 0 |
 | Container hardening | 5 | 3 | 1 | 1 |
 | WireGuard + host firewall (W1–W5, U1–U7) | 12 | 6 | 2 | 4 |
+| `markets` dashboard review (M1–M3) | 3 | 2 | 0 | 1 |
 | CVE scanning | 13 | 10 | 0 | 3 |
-| **Total** | **62** | **46** | **5** | **11** |
+| **Total** | **65** | **48** | **5** | **12** |
 
-The last-but-one row is the 2026‑11‑23 review. W1, W2, W5, U1, U5 and U6 are
-done (U5 deployed and verified 2026‑11‑23 22:19); its two remaining open items
-are U3 (decide on `192.168.0.0/16`) and U7 (optional DNS fallback), while
-W3/W4/U2/U4 are accepted.
+The `WireGuard + host firewall` row is the 2026‑11‑23 review. W1, W2, W5, U1,
+U5 and U6 are done (U5 deployed and verified 2026‑11‑23 22:19); its two
+remaining open items are U3 (decide on `192.168.0.0/16`) and U7 (optional DNS
+fallback), while W3/W4/U2/U4 are accepted.
+
+The `markets` row is the 2026‑11‑23 new-service review: M1 (keep-alive request
+desync) is fixed in `markets/server.py` with raw-socket regression checks in
+`markets/tests/test_server.py`, M3 (vendored Chart.js provenance) is recorded,
+and M2 (`?refresh=1`) is accepted. It has no `⚠️ Open` item, so the deploy can
+go ahead as-is.
