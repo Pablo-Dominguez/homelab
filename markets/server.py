@@ -1,0 +1,1538 @@
+#!/usr/bin/env python3
+"""Markets dashboard: Onvista quotes and chart history behind a small JSON API.
+
+The service is deliberately dependency-free (stdlib only) and read-only with
+respect to its inputs: it serves a static UI plus two JSON endpoints and keeps
+an on-disk cache so a restart or a short upstream outage does not blank the
+dashboard.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import re
+import signal
+import socket
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor, wait
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Callable, Iterable, Mapping
+
+LOG = logging.getLogger("markets")
+
+VERSION = "1.0.0"
+SERVICE_NAME = "markets"
+
+BASE_DIR = Path(__file__).resolve().parent
+STATIC_DIR = BASE_DIR / "static"
+
+ONVISTA_API = "https://api.onvista.de/api/v1"
+ONVISTA_REFERER = "https://www.onvista.de/"
+USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+def _env_str(name: str, default: str) -> str:
+    value = os.environ.get(name)
+    return default if value is None or value == "" else value
+
+
+def _env_int(name: str, default: int, minimum: int = 0) -> int:
+    try:
+        value = int(_env_str(name, str(default)))
+    except ValueError:
+        LOG.warning("%s is not an integer; using %s", name, default)
+        return default
+    return max(minimum, value)
+
+
+def _env_float(name: str, default: float, minimum: float = 0.0) -> float:
+    try:
+        value = float(_env_str(name, str(default)))
+    except ValueError:
+        LOG.warning("%s is not a number; using %s", name, default)
+        return default
+    return max(minimum, value)
+
+
+CONFIG_PATH = Path(_env_str("MARKETS_CONFIG", str(BASE_DIR / "instruments.json")))
+CACHE_DIR = Path(_env_str("MARKETS_CACHE_DIR", str(BASE_DIR / "cache")))
+BIND_ADDRESS = _env_str("MARKETS_BIND", "0.0.0.0")
+LISTEN_PORT = _env_int("MARKETS_PORT", 8080, 1)
+PREFER_IPV4 = _env_str("MARKETS_PREFER_IPV4", "1").strip().lower() not in {
+    "0",
+    "false",
+    "no",
+    "off",
+}
+UPSTREAM_TIMEOUT = _env_float("MARKETS_UPSTREAM_TIMEOUT", 8.0, 1.0)
+UPSTREAM_WORKERS = _env_int("MARKETS_UPSTREAM_WORKERS", 8, 1)
+UPSTREAM_MIN_INTERVAL = _env_float("MARKETS_UPSTREAM_MIN_INTERVAL", 0.10, 0.0)
+REQUEST_DEADLINE = _env_float("MARKETS_REQUEST_DEADLINE", 20.0, 1.0)
+QUOTE_TTL = _env_int("MARKETS_QUOTE_TTL", 300, 30)
+MAX_UPSTREAM_BYTES = _env_int("MARKETS_MAX_UPSTREAM_BYTES", 8 * 1024 * 1024, 1024)
+CACHE_RETRY_AFTER_FAILURE = 30
+CACHE_RETRY_AFTER_PARTIAL = 60
+DEFAULT_RANGE = "1m"
+
+# Onvista's own range codes.  The public keys are what the UI sends; keeping the
+# two apart means a UI change cannot silently request a different upstream range.
+RANGES: dict[str, dict[str, Any]] = {
+    "1w": {"label": "1W", "upstream": "W1", "ttl": 300},
+    "1m": {"label": "1M", "upstream": "M1", "ttl": 300},
+    "3m": {"label": "3M", "upstream": "M3", "ttl": 900},
+    "6m": {"label": "6M", "upstream": "M6", "ttl": 900},
+    "1y": {"label": "1Y", "upstream": "Y1", "ttl": 900},
+    "5y": {"label": "5Y", "upstream": "Y5", "ttl": 3600},
+    "max": {"label": "MAX", "upstream": "MAX", "ttl": 3600},
+}
+
+ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+ENTITY_TYPE_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,31}$")
+ENTITY_VALUE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
+
+
+class ConfigError(Exception):
+    """Raised when instruments.json cannot be used."""
+
+
+class UpstreamError(Exception):
+    """Raised when Onvista returns an unusable response."""
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+@dataclass(frozen=True)
+class Instrument:
+    id: str
+    label: str
+    name: str
+    entity_type: str
+    entity_value: str
+    isin: str = ""
+    badge: str = ""
+    currency: str = ""
+    unit_label: str = ""
+    decimals: int = 2
+    hint: str = ""
+
+
+@dataclass(frozen=True)
+class Tab:
+    id: str
+    label: str
+    instruments: tuple[str, ...] = field(default_factory=tuple)
+def _require_text(value: Any, what: str, *, allow_empty: bool = False) -> str:
+    if not isinstance(value, str):
+        raise ConfigError(f"{what} must be a string")
+    text = value.strip()
+    if not text and not allow_empty:
+        raise ConfigError(f"{what} must not be empty")
+    return text
+
+
+def load_config(path: Path) -> DashboardConfig:
+    """Load and validate instruments.json.
+
+    The table is small and hand-maintained, so validation is strict: a typo in
+    an entity type or an unknown instrument id should fail at startup, not
+    produce a card that silently stays empty forever.
+    """
+
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ConfigError(f"cannot read {path}: {exc}") from exc
+    try:
+        document = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ConfigError(f"{path} is not valid JSON: {exc}") from exc
+    if not isinstance(document, dict):
+        raise ConfigError(f"{path} must contain a JSON object")
+
+    raw_instruments = document.get("instruments")
+    if not isinstance(raw_instruments, dict) or not raw_instruments:
+        raise ConfigError("instruments must be a non-empty object")
+
+    instruments: dict[str, Instrument] = {}
+    for key, entry in raw_instruments.items():
+        if not isinstance(key, str) or not ID_RE.match(key):
+            raise ConfigError(f"invalid instrument id {key!r}")
+        if not isinstance(entry, dict):
+            raise ConfigError(f"instrument {key!r} must be an object")
+        label = _require_text(entry.get("label"), f"instruments.{key}.label")
+        entity_type = _require_text(
+            entry.get("entity_type"), f"instruments.{key}.entity_type"
+        )
+        if not ENTITY_TYPE_RE.match(entity_type):
+            raise ConfigError(f"instruments.{key}.entity_type is not a valid type")
+        entity_value = _require_text(
+            entry.get("entity_value"), f"instruments.{key}.entity_value"
+        )
+        if not ENTITY_VALUE_RE.match(entity_value):
+            raise ConfigError(f"instruments.{key}.entity_value is not URL-safe")
+        decimals = entry.get("decimals", 2)
+        if not isinstance(decimals, int) or isinstance(decimals, bool):
+            raise ConfigError(f"instruments.{key}.decimals must be an integer")
+        if not 0 <= decimals <= 8:
+            raise ConfigError(f"instruments.{key}.decimals must be between 0 and 8")
+        instruments[key] = Instrument(
+            id=key,
+            label=label,
+            name=_require_text(
+                entry.get("name", label), f"instruments.{key}.name", allow_empty=True
+            ),
+            entity_type=entity_type,
+            entity_value=entity_value,
+            isin=_require_text(
+                entry.get("isin", ""), f"instruments.{key}.isin", allow_empty=True
+            ),
+            badge=_require_text(
+                entry.get("badge", ""), f"instruments.{key}.badge", allow_empty=True
+            ),
+            currency=_require_text(
+                entry.get("currency", ""),
+                f"instruments.{key}.currency",
+                allow_empty=True,
+            ).upper(),
+            unit_label=_require_text(
+                entry.get("unit_label", ""),
+                f"instruments.{key}.unit_label",
+                allow_empty=True,
+            ),
+            decimals=decimals,
+            hint=_require_text(
+                entry.get("hint", ""), f"instruments.{key}.hint", allow_empty=True
+            ),
+        )
+
+    raw_tabs = document.get("tabs")
+    if not isinstance(raw_tabs, list) or not raw_tabs:
+        raise ConfigError("tabs must be a non-empty array")
+
+    tabs: list[Tab] = []
+    seen_tabs: set[str] = set()
+    seen_instruments: set[str] = set()
+    for index, entry in enumerate(raw_tabs):
+        if not isinstance(entry, dict):
+            raise ConfigError(f"tabs[{index}] must be an object")
+        tab_id = _require_text(entry.get("id"), f"tabs[{index}].id")
+        if not ID_RE.match(tab_id):
+            raise ConfigError(f"tabs[{index}].id is not a valid id")
+        if tab_id in seen_tabs:
+            raise ConfigError(f"duplicate tab id {tab_id!r}")
+        seen_tabs.add(tab_id)
+        label = _require_text(entry.get("label"), f"tabs[{index}].label")
+        ids = entry.get("instruments")
+        if not isinstance(ids, list) or not ids:
+            raise ConfigError(f"tabs[{index}].instruments must be a non-empty array")
+        resolved: list[str] = []
+        for item in ids:
+            if not isinstance(item, str):
+                raise ConfigError(f"tabs[{index}].instruments entries must be strings")
+            if item not in instruments:
+                raise ConfigError(f"tabs[{index}] references unknown instrument {item!r}")
+            if item in seen_instruments:
+                raise ConfigError(f"instrument {item!r} is listed in more than one tab")
+            seen_instruments.add(item)
+            resolved.append(item)
+        tabs.append(Tab(id=tab_id, label=label, instruments=tuple(resolved)))
+
+    missing = set(instruments) - seen_instruments
+    if missing:
+        raise ConfigError(
+            "instrument(s) not reachable from any tab: " + ", ".join(sorted(missing))
+        )
+
+    return DashboardConfig(tabs=tuple(tabs), instruments=instruments)
+
+
+
+@dataclass(frozen=True)
+class DashboardConfig:
+    tabs: tuple[Tab, ...]
+    instruments: Mapping[str, Instrument]
+
+def _as_float(value: Any) -> float | None:
+    """Return a finite float or None (bools are not numbers here)."""
+
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            number = float(text)
+        except ValueError:
+            return None
+    else:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def parse_time(value: Any) -> int | None:
+    """Convert Onvista's timestamps (epoch ms, epoch s or ISO 8601) to epoch ms."""
+
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        if not math.isfinite(value) or value == 0:
+            return None
+        magnitude = abs(value)
+        if magnitude >= 1e11:  # milliseconds (also negative, e.g. 1928)
+            return int(value)
+        if magnitude >= 1e9:  # seconds
+            return int(value * 1000)
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        if re.fullmatch(r"-?\d{9,13}", text):
+            return parse_time(int(text))
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except (ValueError, OverflowError):
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        try:
+            return int(parsed.timestamp() * 1000)
+        except (OverflowError, OSError, ValueError):
+            return None
+    return None
+
+
+def parse_series(payload: Any) -> tuple[list[list[float]], dict[str, str]]:
+    """Turn a simple_chart_history payload into sorted ``[[epoch_ms, value], ...]``."""
+
+    if not isinstance(payload, dict):
+        raise UpstreamError("history payload is not an object")
+    stamps = payload.get("datetimeTick")
+    values = payload.get("tick")
+    if not isinstance(stamps, list) or not isinstance(values, list):
+        raise UpstreamError("history payload has no datetimeTick/tick arrays")
+
+    deduped: dict[int, float] = {}
+    for raw_ts, raw_value in zip(stamps, values):
+        timestamp = parse_time(raw_ts)
+        number = _as_float(raw_value)
+        if timestamp is None or number is None:
+            continue
+        deduped[timestamp] = number
+
+    points = [[timestamp, deduped[timestamp]] for timestamp in sorted(deduped)]
+    meta = {
+        "currency": str(payload.get("isoCurrency") or ""),
+        "unit": str(payload.get("displayUnit") or ""),
+        "unit_type": str(payload.get("unitType") or ""),
+    }
+    return points, meta
+
+
+def window_stats(points: Iterable[Iterable[float]]) -> dict[str, Any] | None:
+    """First/last/absolute/percent change for a (possibly merged) series."""
+
+    series = [[int(point[0]), float(point[1])] for point in points]
+    if len(series) < 2:
+        return None
+    first_ts, first = series[0]
+    last_ts, last = series[-1]
+    change = last - first
+    change_pct = (last / first - 1.0) * 100.0 if first else None
+    return {
+        "first": first,
+        "last": last,
+        "change": change,
+        "change_pct": change_pct,
+        "first_ts": first_ts,
+        "last_ts": last_ts,
+        "count": len(series),
+    }
+
+
+def merge_quote(
+    points: Iterable[Iterable[float]], quote: Mapping[str, Any]
+) -> list[list[float]]:
+    """Append/replace the live quote in a history series when it is the newest point."""
+
+    merged = [[int(point[0]), float(point[1])] for point in points]
+    last = _as_float(quote.get("last"))
+    timestamp = parse_time(quote.get("ts"))
+    if last is None or timestamp is None:
+        return merged
+    if not merged:
+        return [[timestamp, last]]
+    if timestamp > merged[-1][0]:
+        merged.append([timestamp, last])
+    elif timestamp == merged[-1][0]:
+        merged[-1][1] = last
+    return merged
+
+
+def quote_from_payload(payload: Any, instrument: Instrument) -> dict[str, Any]:
+    """Normalise the /quote response; the card must not depend on series shape."""
+
+    if not isinstance(payload, dict):
+        raise UpstreamError("quote payload is not an object")
+    last = _as_float(payload.get("last"))
+    if last is None:
+        raise UpstreamError("quote payload has no usable last price")
+    previous = _as_float(payload.get("previousLast"))
+    change = _as_float(payload.get("performance"))
+    change_pct = _as_float(payload.get("performancePct"))
+    if change is None and previous is not None:
+        change = last - previous
+    if change_pct is None and previous not in (None, 0):
+        change_pct = (last / previous - 1.0) * 100.0
+    return {
+        "id": instrument.id,
+        "last": last,
+        "previous": previous,
+        "change": change,
+        "change_pct": change_pct,
+        "ts": parse_time(payload.get("datetimeLast")),
+        "currency": str(payload.get("isoCurrency") or instrument.currency),
+        "unit": str(payload.get("displayUnit") or instrument.unit_label),
+        "fetched_at": now_ms(),
+        "stale": False,
+    }
+
+
+def now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def iso_utc(timestamp_ms: int | None) -> str | None:
+    if timestamp_ms is None:
+        return None
+    try:
+        return datetime.fromtimestamp(timestamp_ms / 1000.0, tz=timezone.utc).isoformat(
+            timespec="seconds"
+        )
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def prefer_ipv4() -> None:
+    """Sort DNS answers so IPv4 is tried first.
+
+    One earlier upstream (Yahoo) answered 429 only over IPv6, and this host has
+    working dual-stack connectivity, so a v6-first resolution hid the problem.
+    The Onvista endpoints are v4-reachable; preferring A records keeps the
+    behaviour deterministic.  An explicit AF_INET6 request is left alone.
+    """
+
+    original = socket.getaddrinfo
+
+    def ipv4_first(
+        host: str,
+        port: Any,
+        family: int = 0,
+        type: int = 0,
+        proto: int = 0,
+        flags: int = 0,
+    ) -> list[Any]:
+        answers = original(host, port, family, type, proto, flags)
+        if family in (0, socket.AF_UNSPEC):
+            answers = sorted(
+                answers, key=lambda info: 0 if info[0] == socket.AF_INET else 1
+            )
+        return answers
+
+    socket.getaddrinfo = ipv4_first  # type: ignore[assignment]
+    LOG.info("DNS answers will prefer IPv4")
+
+
+class RateLimiter:
+    """Space out request starts without serialising the transfers themselves."""
+
+    def __init__(self, interval: float) -> None:
+        self.interval = max(0.0, interval)
+        self._lock = threading.Lock()
+        self._next_start = 0.0
+
+    def wait(self) -> None:
+        if self.interval <= 0:
+            return
+        with self._lock:
+            now = time.monotonic()
+            delay = max(0.0, self._next_start - now)
+            self._next_start = max(now, self._next_start) + self.interval
+        if delay:
+            time.sleep(delay)
+
+
+_RATE_LIMITER = RateLimiter(UPSTREAM_MIN_INTERVAL)
+
+
+def fetch_json(url: str) -> Any:
+    """GET a JSON document from Onvista with one retry for transient failures."""
+
+    last_error: UpstreamError | None = None
+    for attempt in range(2):
+        _RATE_LIMITER.wait()
+        request = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": USER_AGENT,
+                "Referer": ONVISTA_REFERER,
+                "Accept": "application/json, text/plain, */*",
+                "Accept-Language": "en-US,en;q=0.9,de;q=0.8",
+                "Accept-Encoding": "identity",
+                "Connection": "close",
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=UPSTREAM_TIMEOUT) as response:
+                status = getattr(response, "status", 200)
+                if status != HTTPStatus.OK:
+                    raise UpstreamError(f"HTTP {status}", int(status))
+                body = response.read(MAX_UPSTREAM_BYTES + 1)
+                if len(body) > MAX_UPSTREAM_BYTES:
+                    raise UpstreamError("response larger than the configured limit")
+                try:
+                    return json.loads(body)
+                except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                    raise UpstreamError(f"invalid JSON: {exc}") from exc
+        except urllib.error.HTTPError as exc:
+            error = UpstreamError(f"HTTP {exc.code}", int(exc.code))
+            if exc.code in (400, 401, 403, 404):
+                raise error from exc
+            last_error = error
+        except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as exc:
+            reason = getattr(exc, "reason", exc)
+            last_error = UpstreamError(f"network error: {reason}")
+        except UpstreamError:
+            raise
+        if attempt == 0:
+            time.sleep(0.6)
+    raise last_error or UpstreamError("request failed")
+
+def quote_url(instrument: Instrument) -> str:
+    entity_type = urllib.parse.quote(instrument.entity_type, safe="")
+    entity_value = urllib.parse.quote(instrument.entity_value, safe="")
+    return f"{ONVISTA_API}/instruments/{entity_type}/{entity_value}/quote"
+
+
+def history_url(instrument: Instrument, upstream_range: str) -> str:
+    entity_type = urllib.parse.quote(instrument.entity_type, safe="")
+    entity_value = urllib.parse.quote(instrument.entity_value, safe="")
+    upstream = urllib.parse.quote(upstream_range, safe="")
+    return (
+        f"{ONVISTA_API}/instruments/{entity_type}/{entity_value}"
+        f"/simple_chart_history?range={upstream}"
+    )
+
+
+def fetch_quote(instrument: Instrument) -> dict[str, Any]:
+    return quote_from_payload(fetch_json(quote_url(instrument)), instrument)
+
+
+def fetch_history(instrument: Instrument, upstream_range: str) -> dict[str, Any]:
+    points, meta = parse_series(fetch_json(history_url(instrument, upstream_range)))
+    if not points:
+        raise UpstreamError("history payload has no usable points")
+    return {
+        "id": instrument.id,
+        "points": points,
+        "currency": meta.get("currency") or instrument.currency,
+        "unit": meta.get("unit") or instrument.unit_label,
+        "fetched_at": now_ms(),
+        "stale": False,
+    }
+
+
+class DiskCache:
+    """Small JSON cache with atomic writes.
+
+    A missing or read-only cache directory is not fatal: the service keeps
+    serving from memory and simply loses warm data on restart.
+    """
+
+    def __init__(self, directory: Path) -> None:
+        self.directory = directory
+        self.writable = False
+        self._lock = threading.Lock()
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            probe = directory / ".write-probe"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink()
+            self.writable = True
+            LOG.info("cache directory %s is writable", directory)
+        except OSError as exc:
+            LOG.warning(
+                "cache directory %s is not writable (%s); continuing memory-only",
+                directory,
+                exc,
+            )
+
+    def load(self, key: str) -> dict[str, Any]:
+        path = self.directory / f"{key}.json"
+        try:
+            document = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            LOG.warning("ignoring cache %s: %s", path, exc)
+            return {}
+        if not isinstance(document, dict):
+            LOG.warning("ignoring cache %s: top level is not an object", path)
+            return {}
+        return {
+            item_id: record
+            for item_id, record in document.items()
+            if isinstance(item_id, str) and isinstance(record, dict)
+        }
+
+    def save(self, key: str, records: Mapping[str, Any]) -> None:
+        if not self.writable or not records:
+            return
+        payload = json.dumps(records, separators=(",", ":"), allow_nan=False)
+        with self._lock:
+            try:
+                handle_fd, temp_name = tempfile.mkstemp(
+                    prefix=f".{key}.", suffix=".tmp", dir=self.directory
+                )
+                try:
+                    with os.fdopen(handle_fd, "w", encoding="utf-8") as handle:
+                        handle.write(payload)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    os.replace(temp_name, self.directory / f"{key}.json")
+                except BaseException:
+                    try:
+                        os.unlink(temp_name)
+                    except OSError:
+                        pass
+                    raise
+            except OSError as exc:
+                LOG.warning("could not write cache %s: %s", key, exc)
+
+@dataclass
+class Snapshot:
+    value: dict[str, Any] = field(default_factory=dict)
+    errors: list[dict[str, str]] = field(default_factory=list)
+    expires_at: float = 0.0
+    fetched_at: float = 0.0
+    stale: bool = False
+
+
+RANGE_POINT_LIMITS = {
+    "1w": 600,
+    "1m": 500,
+    "3m": 500,
+    "6m": 500,
+    "1y": 600,
+    "5y": 800,
+    "max": 1000,
+}
+
+
+def downsample(points: list[list[float]], limit: int) -> list[list[float]]:
+    """Keep at most ``limit`` evenly-spaced points, always including the ends."""
+
+    if limit <= 2 or len(points) <= limit:
+        return points
+    step = (len(points) - 1) / float(limit - 1)
+    picked: list[list[float]] = []
+    previous_index = -1
+    for position in range(limit - 1):
+        index = int(round(position * step))
+        if index <= previous_index:
+            continue
+        picked.append(points[index])
+        previous_index = index
+    if picked and picked[-1] is not points[-1]:
+        picked.append(points[-1])
+    return picked
+
+
+class MarketData:
+    """Caches quotes and one chart series per range, with stale-while-error."""
+
+    def __init__(self, config: DashboardConfig, cache: DiskCache) -> None:
+        self.config = config
+        self.cache = cache
+        self.executor = ThreadPoolExecutor(
+            max_workers=UPSTREAM_WORKERS, thread_name_prefix="onvista"
+        )
+        self.join_pool = ThreadPoolExecutor(
+            max_workers=4, thread_name_prefix="markets-join"
+        )
+        self._quote_lock = threading.Lock()
+        self._quotes = Snapshot()
+        self._series_locks = {key: threading.Lock() for key in RANGES}
+        self._series = {key: Snapshot() for key in RANGES}
+        self._state_lock = threading.Lock()
+        self._recent_errors: deque[dict[str, Any]] = deque(maxlen=16)
+        self._started_at = time.time()
+        self._closed = False
+
+    # -- task fan-out -----------------------------------------------------
+
+    @staticmethod
+    def _guard(task: Callable[[], Any]) -> Any:
+        try:
+            return task()
+        except UpstreamError:
+            raise
+        except Exception as exc:  # a bug in one instrument must not sink the rest
+            raise UpstreamError(f"{type(exc).__name__}: {exc}") from exc
+
+    def _run_tasks(
+        self, tasks: Mapping[str, Callable[[], Any]], label: str
+    ) -> tuple[dict[str, Any], list[dict[str, str]]]:
+        if not tasks:
+            return {}, []
+        futures: dict[Any, str] = {}
+        errors: list[dict[str, str]] = []
+        for item_id, task in tasks.items():
+            try:
+                futures[self.executor.submit(self._guard, task)] = item_id
+            except RuntimeError as exc:
+                errors.append({"id": item_id, "message": f"worker pool closed: {exc}"})
+        done, not_done = wait(futures, timeout=max(0.1, REQUEST_DEADLINE))
+        results: dict[str, Any] = {}
+        for future in done:
+            item_id = futures[future]
+            try:
+                results[item_id] = future.result()
+            except Exception as exc:
+                message = str(exc).strip() or type(exc).__name__
+                errors.append({"id": item_id, "message": message[:300]})
+        for future in not_done:
+            item_id = futures[future]
+            future.cancel()
+            errors.append(
+                {"id": item_id, "message": f"timed out after {REQUEST_DEADLINE:.0f}s"}
+            )
+        errors.sort(key=lambda item: item["id"])
+        LOG.info("%s: %d ok, %d failed", label, len(results), len(errors))
+        return results, errors
+
+    @staticmethod
+    def _stale_copy(records: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            item_id: dict(record, stale=True)
+            for item_id, record in records.items()
+            if isinstance(record, dict)
+        }
+
+    def _record_errors(self, scope: str, errors: Iterable[dict[str, str]]) -> None:
+        stamp = iso_utc(now_ms())
+        with self._state_lock:
+            for error in errors:
+                self._recent_errors.append(
+                    {
+                        "scope": scope,
+                        "id": error.get("id", ""),
+                        "message": error.get("message", ""),
+                        "at": stamp,
+                        "_epoch": time.time(),
+                    }
+                )
+
+    # -- quotes -----------------------------------------------------------
+
+    def get_quotes(
+        self, force: bool = False
+    ) -> tuple[dict[str, Any], list[dict[str, str]], bool]:
+        now = time.monotonic()
+        with self._quote_lock:
+            snapshot = self._quotes
+            if force and time.time() - snapshot.fetched_at > 15:
+                snapshot.expires_at = 0.0
+            if snapshot.expires_at > now:
+                return snapshot.value, list(snapshot.errors), snapshot.stale
+
+            base = (
+                self._stale_copy(snapshot.value)
+                if snapshot.value
+                else self._stale_copy(self.cache.load("quotes"))
+            )
+            tasks = {
+                instrument.id: (lambda inst=instrument: fetch_quote(inst))
+                for instrument in self.config.instruments.values()
+            }
+            results, errors = self._run_tasks(tasks, "quotes")
+            merged = dict(base)
+            merged.update(results)
+            for item_id in self.config.instruments:
+                merged.setdefault(
+                    item_id, {"id": item_id, "last": None, "stale": True}
+                )
+
+            all_ok = len(results) == len(self.config.instruments)
+            snapshot.value = merged
+            snapshot.errors = errors
+            snapshot.stale = not all_ok
+            snapshot.fetched_at = time.time()
+            if all_ok:
+                snapshot.expires_at = now + QUOTE_TTL
+            elif results:
+                snapshot.expires_at = now + CACHE_RETRY_AFTER_PARTIAL
+            else:
+                snapshot.expires_at = now + CACHE_RETRY_AFTER_FAILURE
+            self.cache.save(
+                "quotes",
+                {
+                    item_id: record
+                    for item_id, record in merged.items()
+                    if record.get("last") is not None
+                },
+            )
+            self._record_errors("quote", errors)
+            return snapshot.value, list(errors), snapshot.stale
+
+    @staticmethod
+    def _normalise_points(points: Any) -> list[list[float]]:
+        if not isinstance(points, list):
+            return []
+        deduped: dict[int, float] = {}
+        for point in points:
+            if not isinstance(point, (list, tuple)) or len(point) < 2:
+                continue
+            timestamp = parse_time(point[0])
+            number = _as_float(point[1])
+            if timestamp is None or number is None:
+                continue
+            deduped[timestamp] = number
+        return [[timestamp, deduped[timestamp]] for timestamp in sorted(deduped)]
+
+    # -- chart series -----------------------------------------------------
+
+    def get_series(
+        self, range_key: str, force: bool = False
+    ) -> tuple[dict[str, Any], list[dict[str, str]], bool]:
+        if range_key not in RANGES:
+            raise KeyError(range_key)
+        now = time.monotonic()
+        lock = self._series_locks[range_key]
+        with lock:
+            snapshot = self._series[range_key]
+            if force and time.time() - snapshot.fetched_at > 15:
+                snapshot.expires_at = 0.0
+            if snapshot.expires_at > now:
+                return snapshot.value, list(snapshot.errors), snapshot.stale
+
+            cache_key = f"series-{range_key}"
+            if snapshot.value:
+                base = self._stale_copy(snapshot.value)
+            else:
+                base = {}
+                for item_id, record in self.cache.load(cache_key).items():
+                    points = self._normalise_points(record.get("points"))
+                    if points:
+                        base[item_id] = dict(record, points=points, stale=True)
+
+            upstream = RANGES[range_key]["upstream"]
+            tasks = {
+                instrument.id: (
+                    lambda inst=instrument, upstream=upstream: fetch_history(
+                        inst, upstream
+                    )
+                )
+                for instrument in self.config.instruments.values()
+            }
+            results, errors = self._run_tasks(tasks, f"series {range_key}")
+            merged = dict(base)
+            merged.update(results)
+            for item_id in self.config.instruments:
+                merged.setdefault(
+                    item_id, {"id": item_id, "points": [], "stale": True}
+                )
+
+            all_ok = len(results) == len(self.config.instruments)
+            snapshot.value = merged
+            snapshot.errors = errors
+            snapshot.stale = not all_ok
+            snapshot.fetched_at = time.time()
+            if all_ok:
+                snapshot.expires_at = now + float(RANGES[range_key]["ttl"])
+            elif results:
+                snapshot.expires_at = now + CACHE_RETRY_AFTER_PARTIAL
+            else:
+                snapshot.expires_at = now + CACHE_RETRY_AFTER_FAILURE
+            self.cache.save(
+                cache_key,
+                {
+                    item_id: record
+                    for item_id, record in merged.items()
+                    if record.get("points")
+                },
+            )
+            self._record_errors("series", errors)
+            return snapshot.value, list(errors), snapshot.stale
+
+    # -- dashboard payload ------------------------------------------------
+
+    def _collect(
+        self, range_key: str, force: bool
+    ) -> tuple[
+        dict[str, Any],
+        list[dict[str, Any]],
+        list[dict[str, str]],
+        list[dict[str, str]],
+        float,
+        float,
+    ]:
+        try:
+            quote_future = self.join_pool.submit(self.get_quotes, force)
+            series_future = self.join_pool.submit(self.get_series, range_key, force)
+            quotes, quote_errors, quote_stale = quote_future.result()
+            series, series_errors, series_stale = series_future.result()
+        except RuntimeError:
+            quotes, quote_errors, quote_stale = self.get_quotes(force)
+            series, series_errors, series_stale = self.get_series(range_key, force)
+        with self._quote_lock:
+            quotes_at = self._quotes.fetched_at
+        with self._series_locks[range_key]:
+            series_at = self._series[range_key].fetched_at
+        return (
+            quotes,
+            series,
+            quote_errors,
+            series_errors,
+            quotes_at,
+            series_at,
+        )
+
+    def dashboard(
+        self, range_key: str, force: bool = False
+    ) -> tuple[dict[str, Any], int]:
+        if range_key not in RANGES:
+            raise KeyError(range_key)
+        (
+            quotes,
+            series,
+            quote_errors,
+            series_errors,
+            quotes_at,
+            series_at,
+        ) = self._collect(range_key, force)
+
+        instruments: dict[str, Any] = {}
+        for item_id, instrument in self.config.instruments.items():
+            quote = quotes.get(item_id) or {}
+            history = series.get(item_id) or {}
+            points = self._normalise_points(history.get("points"))
+            points = merge_quote(points, quote)
+            window = window_stats(points)
+            chart_points = downsample(
+                points, RANGE_POINT_LIMITS.get(range_key, 600)
+            )
+
+            quote_last = _as_float(quote.get("last"))
+            if quote_last is not None:
+                quote_block: dict[str, Any] | None = {
+                    "last": quote_last,
+                    "previous": _as_float(quote.get("previous")),
+                    "change": _as_float(quote.get("change")),
+                    "change_pct": _as_float(quote.get("change_pct")),
+                    "ts": parse_time(quote.get("ts")),
+                    "fetched_at": parse_time(quote.get("fetched_at")),
+                    "stale": bool(quote.get("stale")),
+                    "derived": False,
+                }
+            elif points:
+                quote_block = {
+                    "last": points[-1][1],
+                    "previous": None,
+                    "change": None,
+                    "change_pct": None,
+                    "ts": points[-1][0],
+                    "fetched_at": None,
+                    "stale": bool(history.get("stale")),
+                    "derived": True,
+                }
+            else:
+                quote_block = None
+
+            if points:
+                last_value: float | None = points[-1][1]
+                as_of: int | None = points[-1][0]
+            elif quote_block is not None:
+                last_value = quote_block["last"]
+                as_of = quote_block["ts"]
+            else:
+                last_value = None
+                as_of = None
+
+            item_errors = [
+                {"scope": "quote", "message": error["message"]}
+                for error in quote_errors
+                if error.get("id") == item_id
+            ] + [
+                {"scope": "series", "message": error["message"]}
+                for error in series_errors
+                if error.get("id") == item_id
+            ]
+            series_stale = bool(history.get("stale"))
+            quote_stale = bool(quote.get("stale") and quote_last is not None)
+            instruments[item_id] = {
+                "id": item_id,
+                "label": instrument.label,
+                "name": instrument.name,
+                "isin": instrument.isin,
+                "badge": instrument.badge,
+                "hint": instrument.hint,
+                "currency": quote.get("currency") or instrument.currency,
+                "unit_label": instrument.unit_label or quote.get("unit") or "",
+                "decimals": instrument.decimals,
+                "last": last_value,
+                "as_of": as_of,
+                "points": chart_points,
+                "window": window,
+                "quote": quote_block,
+                "stale": series_stale
+                or quote_stale
+                or (last_value is None and not points),
+                "quote_stale": quote_stale,
+                "series_stale": series_stale,
+                "errors": item_errors,
+            }
+
+        all_errors = [
+            {"scope": "quote", "id": error.get("id", ""), "message": error["message"]}
+            for error in quote_errors
+        ] + [
+            {"scope": "series", "id": error.get("id", ""), "message": error["message"]}
+            for error in series_errors
+        ]
+        all_errors.sort(key=lambda error: (error["scope"], error["id"]))
+        available_count = sum(
+            1 for item in instruments.values() if item["last"] is not None
+        )
+        stale_count = sum(1 for item in instruments.values() if item["stale"])
+
+        payload: dict[str, Any] = {
+            "service": SERVICE_NAME,
+            "version": VERSION,
+            "generated_at": now_ms(),
+            "range": {"key": range_key, "label": RANGES[range_key]["label"]},
+            "available_ranges": [
+                {"key": key, "label": value["label"]} for key, value in RANGES.items()
+            ],
+            "tabs": [
+                {
+                    "id": tab.id,
+                    "label": tab.label,
+                    "instruments": list(tab.instruments),
+                }
+                for tab in self.config.tabs
+            ],
+            "instruments": instruments,
+            "source": {
+                "name": "Onvista",
+                "url": "https://www.onvista.de/",
+                "note": (
+                    "Public Onvista endpoints; values may be delayed or "
+                    "indicative. Not investment advice."
+                ),
+            },
+            "degraded": bool(all_errors),
+            "stale": stale_count > 0,
+            "errors": all_errors,
+            "counts": {
+                "instruments": len(instruments),
+                "available": available_count,
+                "stale": stale_count,
+                "errors": len(all_errors),
+            },
+            "cache": {
+                "writable": self.cache.writable,
+                "quotes_fetched_at": iso_utc(
+                    int(quotes_at * 1000) if quotes_at else None
+                ),
+                "series_fetched_at": iso_utc(
+                    int(series_at * 1000) if series_at else None
+                ),
+            },
+        }
+        return payload, (200 if available_count else 503)
+
+    # -- health / lifecycle ----------------------------------------------
+
+    @staticmethod
+    def _age_seconds(fetched_at: float) -> float | None:
+        return round(max(0.0, time.time() - fetched_at), 1) if fetched_at else None
+
+    def health(self) -> dict[str, Any]:
+        with self._quote_lock:
+            quotes = self._quotes
+            quotes_state = {
+                "cached": bool(quotes.value),
+                "age_seconds": self._age_seconds(quotes.fetched_at),
+                "fetched_at": iso_utc(
+                    int(quotes.fetched_at * 1000) if quotes.fetched_at else None
+                ),
+                "stale": quotes.stale,
+                "errors": len(quotes.errors),
+            }
+        ranges: dict[str, Any] = {}
+        for key in RANGES:
+            with self._series_locks[key]:
+                snapshot = self._series[key]
+                ranges[key] = {
+                    "cached": bool(snapshot.value),
+                    "age_seconds": self._age_seconds(snapshot.fetched_at),
+                    "fetched_at": iso_utc(
+                        int(snapshot.fetched_at * 1000) if snapshot.fetched_at else None
+                    ),
+                    "stale": snapshot.stale,
+                    "errors": len(snapshot.errors),
+                }
+        now = time.time()
+        with self._state_lock:
+            recent = [
+                error
+                for error in self._recent_errors
+                if now - float(error.get("_epoch", 0)) <= 900
+            ]
+        return {
+            "status": "degraded" if recent else "ok",
+            "service": SERVICE_NAME,
+            "version": VERSION,
+            "uptime_seconds": round(now - self._started_at, 1),
+            "instruments": len(self.config.instruments),
+            "quotes": quotes_state,
+            "ranges": ranges,
+            "cache": {
+                "writable": self.cache.writable,
+                "directory": str(self.cache.directory),
+            },
+            "last_errors": [
+                {key: value for key, value in error.items() if not key.startswith("_")}
+                for error in recent[-5:]
+            ],
+        }
+
+    def prefetch(self) -> None:
+        try:
+            self.get_quotes(False)
+            self.get_series(DEFAULT_RANGE, False)
+            LOG.info("initial data ready")
+        except Exception:
+            LOG.exception("initial data prefetch failed")
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self.executor.shutdown(wait=False, cancel_futures=True)
+        self.join_pool.shutdown(wait=False, cancel_futures=True)
+
+
+STATIC_ROUTES = {
+    "/": "index.html",
+    "/index.html": "index.html",
+    "/app.js": "app.js",
+    "/styles.css": "styles.css",
+    "/favicon.svg": "favicon.svg",
+}
+
+CONTENT_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".json": "application/json; charset=utf-8",
+    ".map": "application/json; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+}
+
+CSP = (
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; connect-src 'self'; font-src 'self'; "
+    "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+)
+
+
+class MarketsHandler(BaseHTTPRequestHandler):
+    server_version = f"{SERVICE_NAME}/{VERSION}"
+    sys_version = ""
+    protocol_version = "HTTP/1.1"
+
+    def _common_headers(self) -> None:
+        if self.close_connection:
+            # Tells the peer the socket dies with this response (see _drop_body).
+            self.send_header("Connection", "close")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header(
+            "Permissions-Policy", "geolocation=(), camera=(), microphone=()"
+        )
+        self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+        self.send_header("Content-Security-Policy", CSP)
+
+    def _send_body(
+        self,
+        status: int,
+        body: bytes,
+        content_type: str,
+        *,
+        cache_control: str = "no-store",
+        extra_headers: Mapping[str, str] | None = None,
+        head_only: bool = False,
+    ) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", cache_control)
+        self._common_headers()
+        for name, value in (extra_headers or {}).items():
+            self.send_header(name, value)
+        self.end_headers()
+        if not head_only:
+            self.wfile.write(body)
+
+    def _json(self, status: int, document: Any, *, head_only: bool = False) -> None:
+        body = json.dumps(
+            document, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")
+        self._send_body(
+            status,
+            body,
+            "application/json; charset=utf-8",
+            cache_control="no-store",
+            head_only=head_only,
+        )
+
+    def _error(self, status: int, message: str, *, head_only: bool = False) -> None:
+        self._json(status, {"error": message}, head_only=head_only)
+
+    def _serve_static(
+        self, relative: str, *, cache_control: str = "no-cache", head_only: bool
+    ) -> None:
+        root = STATIC_DIR.resolve()
+        candidate = (root / relative).resolve()
+        try:
+            candidate.relative_to(root)
+        except ValueError:
+            self._error(404, "not found", head_only=head_only)
+            return
+        if not candidate.is_file():
+            self._error(404, "not found", head_only=head_only)
+            return
+        try:
+            info = candidate.stat()
+            body = candidate.read_bytes()
+        except OSError as exc:
+            LOG.warning("could not read static file %s: %s", candidate, exc)
+            self._error(500, "could not read static file", head_only=head_only)
+            return
+        etag = f'"{info.st_mtime_ns:x}-{info.st_size:x}"'
+        if self.headers.get("If-None-Match") == etag:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", cache_control)
+            self._common_headers()
+            self.end_headers()
+            return
+        content_type = CONTENT_TYPES.get(
+            candidate.suffix.lower(), "application/octet-stream"
+        )
+        self._send_body(
+            200,
+            body,
+            content_type,
+            cache_control=cache_control,
+            extra_headers={"ETag": etag},
+            head_only=head_only,
+        )
+
+    # -- routing ----------------------------------------------------------
+
+    def do_GET(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
+        self._dispatch(head_only=False)
+
+    def do_HEAD(self) -> None:  # noqa: N802
+        self._dispatch(head_only=True)
+
+    def do_POST(self) -> None:  # noqa: N802
+        self._reject_method()
+
+    def do_PUT(self) -> None:  # noqa: N802
+        self._reject_method()
+
+    def do_PATCH(self) -> None:  # noqa: N802
+        self._reject_method()
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        self._reject_method()
+
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        self._reject_method()
+
+    def _reject_method(self) -> None:
+        self._drop_body()
+        body = json.dumps({"error": "method not allowed"}).encode("utf-8")
+        self.send_response(405)
+        self.send_header("Allow", "GET, HEAD")
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self._common_headers()
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _drop_body(self) -> None:
+        """Nothing here reads a request body, so never leave one in the socket.
+
+        With `protocol_version = HTTP/1.1` the connection is kept alive, so an
+        unread body would be parsed as the *next* request on the same socket.
+        Reproduced before this guard existed: `POST /api/dashboard` with
+        `Content-Length` answered `405` and then served the body's smuggled
+        `GET /api/healthz`. Draining is not an option (the length is
+        attacker-controlled), so the connection is closed instead.
+        """
+        if (self.headers.get("Transfer-Encoding") or "").strip():
+            self.close_connection = True
+            return
+        length = (self.headers.get("Content-Length") or "").strip()
+        if length and length != "0":
+            self.close_connection = True
+
+    def _dispatch(self, *, head_only: bool) -> None:
+        try:
+            self._drop_body()
+            self._route(head_only=head_only)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception:
+            LOG.exception("request failed: %s", self.path)
+            try:
+                self._error(500, "internal server error", head_only=head_only)
+            except Exception:
+                pass
+
+    def _route(self, *, head_only: bool) -> None:
+        parsed = urllib.parse.urlsplit(self.path)
+        path = parsed.path or "/"
+
+        if path == "/api/healthz":
+            data = getattr(self.server, "data", None)
+            if data is None:
+                self._error(503, "data layer not ready", head_only=head_only)
+                return
+            self._json(200, data.health(), head_only=head_only)
+            return
+
+        if path == "/api/dashboard":
+            data = getattr(self.server, "data", None)
+            if data is None:
+                self._error(503, "data layer not ready", head_only=head_only)
+                return
+            params = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+            requested = params.get("range", [DEFAULT_RANGE])
+            if len(requested) != 1:
+                self._error(400, "range must be given once", head_only=head_only)
+                return
+            range_key = requested[0]
+            if range_key not in RANGES:
+                self._json(
+                    400,
+                    {
+                        "error": f"unknown range {range_key!r}",
+                        "available": list(RANGES),
+                    },
+                    head_only=head_only,
+                )
+                return
+            force = params.get("refresh", ["0"])[0].strip().lower() in {
+                "1",
+                "true",
+                "yes",
+                "on",
+            }
+            try:
+                payload, status = data.dashboard(range_key, force)
+            except KeyError:
+                self._error(400, "unknown range", head_only=head_only)
+                return
+            self._json(status, payload, head_only=head_only)
+            return
+
+        if path.startswith("/api/"):
+            self._error(404, "unknown endpoint", head_only=head_only)
+            return
+
+        if path == "/robots.txt":
+            self._send_body(
+                200,
+                b"User-agent: *\nDisallow: /\n",
+                "text/plain; charset=utf-8",
+                cache_control="public, max-age=3600",
+                head_only=head_only,
+            )
+            return
+
+        if path.startswith("/vendor/"):
+            relative = path[len("/vendor/") :]
+            if not relative or ".." in Path(relative).parts:
+                self._error(404, "not found", head_only=head_only)
+                return
+
+            self._serve_static(
+                str(Path("vendor") / relative),
+                cache_control="no-cache",
+                head_only=head_only,
+            )
+            return
+
+        if path in STATIC_ROUTES:
+            self._serve_static(STATIC_ROUTES[path], head_only=head_only)
+            return
+
+        self._error(404, "not found", head_only=head_only)
+
+    def log_request(self, code: Any = "-", size: Any = "-") -> None:
+        if self.path.startswith("/api/"):
+            LOG.info("%s %s -> %s", self.address_string(), self.path, code)
+        else:
+            LOG.debug("%s %s -> %s", self.address_string(), self.path, code)
+
+
+USAGE = """usage: server.py [--check-config] [--version]
+
+Environment:
+  MARKETS_CONFIG              instruments.json path (default: ./instruments.json)
+  MARKETS_CACHE_DIR           writable cache directory (default: ./cache)
+  MARKETS_BIND                listen address (default: 0.0.0.0)
+  MARKETS_PORT                listen port (default: 8080)
+  MARKETS_PREFER_IPV4         1 (default) or 0
+  MARKETS_UPSTREAM_TIMEOUT    per-request timeout in seconds (default: 8)
+  MARKETS_UPSTREAM_WORKERS    concurrent upstream requests (default: 8)
+  MARKETS_UPSTREAM_MIN_INTERVAL  minimum spacing between request starts (default: 0.1)
+  MARKETS_REQUEST_DEADLINE    max seconds a dashboard build waits for upstream (default: 20)
+  MARKETS_QUOTE_TTL           quote cache lifetime in seconds (default: 300)
+  MARKETS_LOG_LEVEL           DEBUG, INFO (default), WARNING, ...
+"""
+
+REQUIRED_STATIC = (
+    "index.html",
+    "app.js",
+    "styles.css",
+    "favicon.svg",
+    "vendor/chart.umd.min.js",
+)
+
+
+def missing_static_files() -> list[str]:
+    return [name for name in REQUIRED_STATIC if not (STATIC_DIR / name).is_file()]
+
+
+def _handle_signal(signum: int, frame: Any) -> None:
+    LOG.info("received signal %s; shutting down", signum)
+    raise KeyboardInterrupt
+
+
+def main(argv: list[str] | None = None) -> int:
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    logging.basicConfig(
+        level=_env_str("MARKETS_LOG_LEVEL", "INFO").upper(),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        stream=sys.stdout,
+    )
+
+    if "--help" in arguments or "-h" in arguments:
+        print(USAGE, end="")
+        return 0
+    if "--version" in arguments:
+        print(f"{SERVICE_NAME} {VERSION}")
+        return 0
+    unknown = [item for item in arguments if item != "--check-config"]
+    if unknown:
+        print(f"unknown argument(s): {' '.join(unknown)}", file=sys.stderr)
+        print(USAGE, end="", file=sys.stderr)
+        return 2
+
+    try:
+        config = load_config(CONFIG_PATH)
+    except ConfigError as exc:
+        print(f"configuration error: {exc}", file=sys.stderr)
+        return 2
+
+    missing = missing_static_files()
+    if missing:
+        print(f"missing static file(s): {', '.join(missing)}", file=sys.stderr)
+        return 2
+
+    if "--check-config" in arguments:
+        print(
+            f"ok: {len(config.instruments)} instruments, {len(config.tabs)} tab(s); "
+            f"config={CONFIG_PATH}"
+        )
+        return 0
+
+    if PREFER_IPV4:
+        prefer_ipv4()
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        LOG.warning("running as root; the container image uses uid 10001")
+
+    cache = DiskCache(CACHE_DIR)
+    data = MarketData(config, cache)
+    try:
+        server = ThreadingHTTPServer((BIND_ADDRESS, LISTEN_PORT), MarketsHandler)
+    except OSError as exc:
+        LOG.error("cannot bind %s:%s: %s", BIND_ADDRESS, LISTEN_PORT, exc)
+        data.close()
+        return 1
+    server.daemon_threads = True
+    server.request_queue_size = 64
+    server.data = data  # type: ignore[attr-defined]
+
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
+    threading.Thread(
+        target=data.prefetch, name="markets-prefetch", daemon=True
+    ).start()
+
+    LOG.info(
+        "%s %s listening on http://%s:%s (config=%s cache=%s)",
+        SERVICE_NAME,
+        VERSION,
+        BIND_ADDRESS,
+        LISTEN_PORT,
+        CONFIG_PATH,
+        CACHE_DIR,
+    )
+    try:
+        server.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        LOG.info("shutdown requested")
+    finally:
+        server.server_close()
+        data.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -24,6 +24,10 @@ COMPOSE_FILES=(
   docker-compose.nextcloud.yml
 )
 
+# Locally built images. `markets` deliberately needs no entry here: its compose
+# service has only `build:` and no `image:`, so derive_images never emits it. If
+# an `image:` is ever added there, add that ref here too, otherwise the CVE scan
+# tries to pull a registry image that does not exist.
 LOCAL_BUILDS=( "my-stremio-amd:latest" )
 
 is_local_build() {

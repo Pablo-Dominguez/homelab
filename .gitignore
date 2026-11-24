@@ -22,3 +22,8 @@ storage-analyzer/
 vulnerabilities-report*.txt
 vulnerabilities-report*.json
 vulnerabilities-report*.stderr.log
+# markets caches upstream responses; a local `python server.py` run writes there
+# (the container uses the tmpfs /tmp/markets-cache instead)
+markets/cache/
+# byte-code from running markets/tests/test_server.py (and any other Python run)
+__pycache__/

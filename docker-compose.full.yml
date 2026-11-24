@@ -585,6 +585,38 @@ services:
         source: /home/user/Documents/homelab/komga/config
         target: /config
         type: bind
+  markets:
+    build:
+      context: /home/user/Documents/homelab/markets
+      dockerfile: Dockerfile
+    cap_drop:
+      - ALL
+    container_name: markets
+    deploy:
+      resources:
+        limits:
+          memory: 192M
+    environment:
+      - MARKETS_PORT=8080
+      - MARKETS_CACHE_DIR=/tmp/markets-cache
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.markets.rule=Host(`${MARKETS_DOMAIN:-markets.${STREAMING_DOMAIN:?Streaming domain not set}}`)
+      - traefik.http.routers.markets.entrypoints=websecure
+      - traefik.http.routers.markets.tls=true
+      - traefik.http.routers.markets.tls.certresolver=letsencrypt
+      - traefik.http.services.markets.loadbalancer.server.port=8080
+      - traefik.http.middlewares.markets-local-only.ipallowlist.sourcerange=127.0.0.1/32,192.168.0.0/16,10.8.0.0/24,172.16.0.0/12
+      - traefik.http.routers.markets.middlewares=markets-local-only,auth,crowdsec,ratelimit,sec-headers
+    networks:
+      proxy: null
+    read_only: true
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges=true
+    tmpfs:
+      - /tmp/markets-cache:rw,nosuid,nodev,size=16m,mode=0700,uid=10001,gid=10001
+    user: 10001:10001
   nextcloud-app:
     container_name: nextcloud-app
     depends_on:

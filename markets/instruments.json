@@ -1,0 +1,134 @@
+{
+  "tabs": [
+    {
+      "id": "portfolio",
+      "label": "Portfolio",
+      "instruments": ["world", "em", "europe", "smallcap"]
+    },
+    {
+      "id": "markets",
+      "label": "Markets",
+      "instruments": ["sp500", "nasdaq", "brent", "gold_eur", "usdeur", "btc_eur"]
+    }
+  ],
+  "instruments": {
+    "world": {
+      "label": "Developed World",
+      "name": "iShares Developed World Index Fund (IE) - S EUR ACC",
+      "isin": "IE000ZYRH0Q7",
+      "badge": "Fund",
+      "entity_type": "FUND",
+      "entity_value": "302303457",
+      "currency": "EUR",
+      "unit_label": "EUR",
+      "decimals": 2,
+      "hint": "NAV, EUR"
+    },
+    "em": {
+      "label": "Emerging Markets",
+      "name": "iShares Emerging Markets Index Fund (IE) - S EUR ACC",
+      "isin": "IE000QAZP7L2",
+      "badge": "Fund",
+      "entity_type": "FUND",
+      "entity_value": "302303459",
+      "currency": "EUR",
+      "unit_label": "EUR",
+      "decimals": 2,
+      "hint": "NAV, EUR"
+    },
+    "europe": {
+      "label": "Europe",
+      "name": "Vanguard European Stock Index Fund - EUR ACC",
+      "isin": "IE0007987708",
+      "badge": "Fund",
+      "entity_type": "FUND",
+      "entity_value": "6280638",
+      "currency": "EUR",
+      "unit_label": "EUR",
+      "decimals": 2,
+      "hint": "NAV, EUR"
+    },
+    "smallcap": {
+      "label": "Global Small Cap",
+      "name": "Vanguard Global Small-Cap Index Fund - EUR ACC",
+      "isin": "IE00B42W4L06",
+      "badge": "Fund",
+      "entity_type": "FUND",
+      "entity_value": "28851906",
+      "currency": "EUR",
+      "unit_label": "EUR",
+      "decimals": 2,
+      "hint": "NAV, EUR"
+    },
+    "sp500": {
+      "label": "S&P 500",
+      "name": "S&P 500",
+      "isin": "US78378X1072",
+      "badge": "Index",
+      "entity_type": "INDEX",
+      "entity_value": "4359526",
+      "currency": "USD",
+      "unit_label": "pts",
+      "decimals": 2,
+      "hint": "USD, index points"
+    },
+    "nasdaq": {
+      "label": "NASDAQ Composite",
+      "name": "NASDAQ Composite",
+      "badge": "Index",
+      "entity_type": "INDEX",
+      "entity_value": "324985",
+      "currency": "USD",
+      "unit_label": "pts",
+      "decimals": 2,
+      "hint": "USD, index points"
+    },
+    "brent": {
+      "label": "Brent Crude",
+      "name": "Ölpreis Brent",
+      "isin": "XC0009677409",
+      "badge": "Commodity",
+      "entity_type": "COMMODITY",
+      "entity_value": "7743988",
+      "currency": "USD",
+      "unit_label": "USD",
+      "decimals": 2,
+      "hint": "USD per barrel"
+    },
+    "gold_eur": {
+      "label": "Gold",
+      "name": "Gold in Euro",
+      "badge": "Metal",
+      "entity_type": "PRECIOUS_METAL",
+      "entity_value": "22847654",
+      "currency": "EUR",
+      "unit_label": "EUR",
+      "decimals": 2,
+      "hint": "Spot, EUR"
+    },
+    "usdeur": {
+      "label": "USD / EUR",
+      "name": "Dollarkurs",
+      "isin": "XC0009666410",
+      "badge": "FX",
+      "entity_type": "CURRENCY",
+      "entity_value": "USDEUR",
+      "currency": "EUR",
+      "unit_label": "EUR",
+      "decimals": 4,
+      "hint": "EUR per 1 USD"
+    },
+    "btc_eur": {
+      "label": "Bitcoin",
+      "name": "Bitcoin Kurs in Euro",
+      "isin": "EU000A2YZK67",
+      "badge": "Crypto",
+      "entity_type": "CRYPTO",
+      "entity_value": "BTCEUR",
+      "currency": "EUR",
+      "unit_label": "EUR",
+      "decimals": 2,
+      "hint": "EUR per BTC"
+    }
+  }
+}

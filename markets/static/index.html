@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Portfolio &amp; Markets</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#cards">Skip to data</a>
+
+  <header class="topbar">
+    <div class="brand">
+      <img class="brand-mark" src="/favicon.svg" alt="" width="30" height="30">
+      <div class="brand-text">
+        <h1>Portfolio &amp; Markets</h1>
+        <p id="subtitle" class="subtitle">Loading&hellip;</p>
+      </div>
+    </div>
+    <div class="controls">
+      <nav id="ranges" class="ranges" aria-label="Time window"></nav>
+      <button id="refresh" class="refresh" type="button">
+        <span class="refresh-icon" aria-hidden="true">&#10227;</span>
+        <span>Refresh</span>
+      </button>
+    </div>
+  </header>
+
+  <nav id="tabs" class="tabs" role="tablist" aria-label="Dashboard tabs"></nav>
+
+  <main>
+    <p id="notice" class="notice" role="status" aria-live="polite" hidden></p>
+    <section id="cards" class="cards" aria-live="polite" aria-busy="true"></section>
+  </main>
+
+  <footer class="footer">
+    <p class="footer-source">
+      <span id="source">Source: Onvista</span>
+      <span class="footer-sep" aria-hidden="true">&middot;</span>
+      <span>values may be delayed or indicative &mdash; not investment advice</span>
+    </p>
+    <p id="generated" class="footer-meta"></p>
+  </footer>
+
+  <noscript>
+    <p class="notice notice-error">
+      This dashboard needs JavaScript to render the charts.
+      The raw data is available at <a href="/api/dashboard?range=1m">/api/dashboard</a>.
+    </p>
+  </noscript>
+
+  <script src="/vendor/chart.umd.min.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

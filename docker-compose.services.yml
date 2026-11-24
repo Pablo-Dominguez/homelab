@@ -27,6 +27,52 @@ services:
       # Combines local IP lock, your existing Basic Auth, headers, and Crowdsec
       - traefik.http.routers.fava.middlewares=fava-local-only,auth,sec-headers,crowdsec
 
+  markets:
+    container_name: markets
+    # Portfolio/markets dashboard: stdlib-only Python service serving the static
+    # UI plus /api/dashboard. Built from ./markets so the UI, the parsers and
+    # the instrument map ship as one artifact. Upstream is Onvista only.
+    build: ./markets
+    restart: unless-stopped
+    # The image already runs as 10001:10001; repeated here so the compose file
+    # states it and tests/status can assert it without reading the Dockerfile.
+    user: "10001:10001"
+    # Nothing in /app is written at runtime: the HTTP cache lives on the tmpfs
+    # below, so the root filesystem can stay read-only.
+    read_only: true
+    tmpfs:
+      - /tmp/markets-cache:rw,nosuid,nodev,size=16m,mode=0700,uid=10001,gid=10001
+    security_opt:
+      - no-new-privileges=true
+    cap_drop:
+      - ALL
+    environment:
+      - MARKETS_PORT=8080
+      - MARKETS_CACHE_DIR=/tmp/markets-cache
+    networks:
+      - proxy # Only needs proxy to talk to Traefik
+    deploy:
+      resources:
+        limits:
+          memory: 192M
+    labels:
+      - traefik.enable=true
+      # A new subdomain of ${STREAMING_DOMAIN} is labels-only: AdGuard rewrites
+      # *.<STREAMING_DOMAIN> to this host and DuckDNS answers every subname with
+      # the WAN IP, so no record and no published port are involved. (On
+      # ${DOMAIN} itself the name would hairpin to the WAN IP and the allowlist
+      # would answer 403.)
+      - traefik.http.routers.markets.rule=Host(`${MARKETS_DOMAIN:-markets.${STREAMING_DOMAIN:?Streaming domain not set}}`)
+      - traefik.http.routers.markets.entrypoints=websecure
+      - traefik.http.routers.markets.tls=true
+      - traefik.http.routers.markets.tls.certresolver=letsencrypt
+      - traefik.http.services.markets.loadbalancer.server.port=8080
+      # Personal portfolio data behind the shared `auth`, and LAN/WireGuard only
+      # (same allowlist as fava/immich). The JSON API is same-origin, so the
+      # browser sends the basic-auth credentials with every request.
+      - traefik.http.middlewares.markets-local-only.ipallowlist.sourcerange=127.0.0.1/32,192.168.0.0/16,10.8.0.0/24,172.16.0.0/12
+      - traefik.http.routers.markets.middlewares=markets-local-only,auth,crowdsec,ratelimit,sec-headers
+
   price-fetcher:
     container_name: price-fetcher
     image: python:3.11-slim
