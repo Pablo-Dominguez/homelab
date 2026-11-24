@@ -79,6 +79,7 @@ ALL_TESTS=(
     "portainer:Portainer"
     "doku:Doku"
     "fava:Fava Ledger"
+    "markets:Markets Dashboard"
     "price_fetcher:Price Fetcher"
 )
 

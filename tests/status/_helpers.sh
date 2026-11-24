@@ -83,6 +83,11 @@ STREMIO_DOMAIN="${STREMIO_DOMAIN:-stremio.${DOMAIN}}"
 STREAMING_DOMAIN="${STREAMING_DOMAIN:-streaming.${DOMAIN}}"
 STREMIO_JACKETT_DOMAIN="${STREMIO_JACKETT_DOMAIN:-comet.${DOMAIN}}"
 FAVA_DOMAIN="${FAVA_DOMAIN:-fava.${DOMAIN}}"
+# markets is routed on <name>.$STREAMING_DOMAIN (compose default for
+# MARKETS_DOMAIN) rather than <name>.$DOMAIN: AdGuard only rewrites
+# *.<STREAMING_DOMAIN> to this host, so the same default must exist here or the
+# test would probe a name that hairpins to the WAN IP.
+MARKETS_DOMAIN="${MARKETS_DOMAIN:-markets.${STREAMING_DOMAIN}}"
 # The admin UIs (adguard/portainer/komga/wg) are routed as <name>.$ADMIN_DOMAIN,
 # and the compose files default that to $STREAMING_DOMAIN. AdGuard rewrites only
 # *.<STREAMING_DOMAIN> to this host: <name>.${DOMAIN} resolves to the WAN IP from
