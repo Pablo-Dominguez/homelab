@@ -143,27 +143,42 @@ check_container_running() {
 }
 
 # check_container_healthy <container_name>
+# "starting" is a race with `up`, not a broken deploy: Docker has not produced
+# its first health verdict yet (default interval 30s; markets' is 60s with a
+# 20s start period). Poll for up to HEALTH_WAIT_SECONDS (default 90) before
+# failing, so running the suite right after a deploy does not report a healthy
+# container as a failure. An unhealthy verdict still fails immediately.
 check_container_healthy() {
     local name="$1"
     if [ "$SKIP_DOCKER_CHECKS" = "1" ] || [ "$SKIP_CONTAINER_CHECKS" = "1" ]; then
         log_skip "Container '$name' health — container checks disabled"
         return 0
     fi
-    local health
+    local health waited=0 limit="${HEALTH_WAIT_SECONDS:-90}"
     health=$(docker_cmd inspect -f '{{.State.Health.Status}}' "$name" 2>/dev/null)
-    if [ "$health" = "healthy" ]; then
-        log_pass "Container '$name' health check: healthy"
-        return 0
-    elif [ "$health" = "starting" ]; then
-        log_fail "Container '$name' health check: still starting"
-        return 1
-    elif [ -z "$health" ]; then
-        log_skip "Container '$name' has no health check configured"
-        return 0
-    else
-        log_fail "Container '$name' health check: $health"
-        return 1
-    fi
+    while [ "$health" = "starting" ] && [ "$waited" -lt "$limit" ]; do
+        sleep 5
+        waited=$((waited + 5))
+        health=$(docker_cmd inspect -f '{{.State.Health.Status}}' "$name" 2>/dev/null)
+    done
+    case "$health" in
+        healthy)
+            if [ "$waited" -gt 0 ]; then
+                log_pass "Container '$name' health check: healthy (first verdict after ${waited}s)"
+            else
+                log_pass "Container '$name' health check: healthy"
+            fi
+            return 0 ;;
+        starting)
+            log_fail "Container '$name' health check: still starting after ${limit}s"
+            return 1 ;;
+        "")
+            log_skip "Container '$name' has no health check configured"
+            return 0 ;;
+        *)
+            log_fail "Container '$name' health check: $health"
+            return 1 ;;
+    esac
 }
 
 # docker_exec <container> <command...>
@@ -311,6 +326,16 @@ check_http_redirect_to_https() {
     fi
 }
 
+# _tls_issuer_cn — reads the "issuer=..." line from `openssl x509 -issuer` and
+# prints the issuer CN (or the whole DN when it has none).
+# OpenSSL 3 prints distinguished names RFC 2253 style ("CN=YR2"), OpenSSL 1.x
+# printed "CN = YR2". Parsing only the spaced form left the DN's first RDN, so
+# every Let's Encrypt certificate read as "C=US" and check_tls_cert failed on
+# fava/traefik/markets alike (found 2026-11-24).
+_tls_issuer_cn() {
+    sed -E 's/^issuer=//; s/.*CN[[:space:]]*=[[:space:]]*//; s/[,/].*//'
+}
+
 # check_tls_cert <hostname> [port]
 check_tls_cert() {
     local host="$1"
@@ -322,8 +347,25 @@ check_tls_cert() {
         return 0
     fi
 
-    local cert_info
-    cert_info=$(echo | openssl s_client -servername "$host" -connect "${host}:${port}" 2>/dev/null | openssl x509 -noout -issuer -enddate 2>/dev/null)
+    # A hostname that just gained a router gets its certificate from ACME
+    # asynchronously (DuckDNS + HTTP-01: seconds, or minutes when a validation
+    # has to be retried). Until then Traefik completes the handshake with its
+    # own self-signed default certificate, so poll for up to TLS_WAIT_SECONDS
+    # (default 60) before calling the issuer wrong — otherwise the first run
+    # after a deploy always reports a failure for a brand-new hostname.
+    local cert_info issuer enddate attempts=0
+    local max_attempts=$(( ${TLS_WAIT_SECONDS:-60} / 5 ))
+    while :; do
+        cert_info=$(echo | openssl s_client -servername "$host" -connect "${host}:${port}" 2>/dev/null | openssl x509 -noout -issuer -enddate 2>/dev/null)
+        issuer=$(echo "$cert_info" | grep 'issuer=' | _tls_issuer_cn)
+        if echo "$issuer" | grep -qi 'Let.s Encrypt\|R3\|E1\|E5\|E6\|YR1\|YR2\|YR3\|YR4'; then
+            break
+        fi
+        [ "$attempts" -ge "$max_attempts" ] && break
+        attempts=$((attempts + 1))
+        sleep 5
+    done
+
     if [ -z "$cert_info" ]; then
         if ! $ENV_LOADED; then
             log_skip "TLS cert for $host:$port — cannot verify (.env not loaded)"
@@ -333,8 +375,8 @@ check_tls_cert() {
         return 1
     fi
 
-    local issuer enddate end_epoch now_epoch days_left
-    issuer=$(echo "$cert_info" | grep 'issuer=' | sed 's/.*CN = //' | sed 's/,.*//')
+    local end_epoch now_epoch days_left
+    issuer=$(echo "$cert_info" | grep 'issuer=' | _tls_issuer_cn)
     enddate=$(echo "$cert_info" | grep 'notAfter=' | sed 's/notAfter=//')
 
     # Check issuer
