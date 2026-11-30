@@ -4,6 +4,15 @@
 # ============================================================
 set -o pipefail
 
+# --- Guard: a library, not a program ---------------------------------------
+# Executing this file defines helpers, prints a run-mode line and exits 0,
+# which reads like a passing test. Every test_*.sh sources it.
+if [ -n "${BASH_VERSION:-}" ] && [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    echo "ERROR: tests/status/_helpers.sh is a library, not a program — it must be sourced." >&2
+    echo "       Run the suite instead: bash tests/status/run_all.sh [--service NAME] [-v]" >&2
+    exit 2
+fi
+
 # --- Color output ---
 RED='\033[0;31m'
 GREEN='\033[0;32m'

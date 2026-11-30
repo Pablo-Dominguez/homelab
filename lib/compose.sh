@@ -22,6 +22,20 @@
 #   homelab_env_value KEY     — read KEY from the environment or repo .env
 #   homelab_check_compose_files — warn about unlisted docker-compose.*.yml
 
+# --- Guard: a library, not a program ---------------------------------------
+# Executing this file defines a few arrays/functions and exits 0, which reads
+# exactly like a successful check (`bash lib/compose.sh`, or `./lib/compose.sh`
+# after a future chmod +x). Sourcing leaves BASH_SOURCE[0] pointing at this
+# file while $0 stays with the caller, so the two can be compared.
+if [ -n "${BASH_VERSION:-}" ] && [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  echo "ERROR: lib/compose.sh is a library, not a program — it must be sourced." >&2
+  echo "       For example:" >&2
+  echo "         source lib/compose.sh && docker compose \"\${HOMELAB_COMPOSE_ARGS[@]}\" config -q" >&2
+  echo "         source lib/compose.sh && homelab_check_compose_files" >&2
+  echo "       ./start-homelab.sh and ./stop-homelab.sh use it for you." >&2
+  exit 2
+fi
+
 _HOMELAB_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HOMELAB_REPO_ROOT="$(cd "$_HOMELAB_LIB_DIR/.." && pwd)"
 

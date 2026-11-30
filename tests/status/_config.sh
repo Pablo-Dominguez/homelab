@@ -5,6 +5,16 @@
 # Override these in your shell or create a tests/status/.env file.
 # ============================================================
 
+# --- Guard: a library, not a program ---------------------------------------
+# Executing this file prints the detected mode and exits 0, which reads like a
+# passing test run. It is only meaningful when sourced by run_all.sh or a
+# test_*.sh.
+if [ -n "${BASH_VERSION:-}" ] && [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  echo "ERROR: tests/status/_config.sh is a library, not a program — it must be sourced." >&2
+  echo "       Run the suite instead: bash tests/status/run_all.sh [--service NAME] [-v]" >&2
+  exit 2
+fi
+
 # The homelab host IP or hostname (required for remote testing)
 # If empty, tests assume they're running ON the homelab host.
 HOMELAB_HOST="${HOMELAB_HOST:-}"
