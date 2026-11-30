@@ -1,6 +1,6 @@
 # Homelab Security Report
 
-_Last reviewed: 2026-11-23_
+_Last reviewed: 2026-11-28_
 
 ---
 
@@ -91,6 +91,7 @@ _Last reviewed: 2026-11-23_
 | H4 | **No `.dockerignore`** — the `stremio` build context (`build: .`) was the whole repo, including the decrypted `.env`, data dirs and git-crypt blobs | Medium | ✅ Fixed | Added `.dockerignore` that denies the entire context (`*` + `!Dockerfile`). The Dockerfile only runs `apk`/`RUN` and never `COPY`s, so nothing is lost |
 | H5 | **World-readable secrets on disk** — `wireguard/wg0.json`, `comet-data/comet.db*`, CrowdSec LAPI credentials, `stremio-data/httpsCert.json` and the bean ledgers were `0644`; `wireguard/` and `traefik/logs/` were `0755` | Medium | ✅ Fixed | `chmod 600` on the files and `chmod 700` on the two dirs; `start-homelab.sh` now preflights `wireguard/wg0.json`, `crowdsec/config/local_api_credentials.yaml` and `traefik/logs`. Residual: `komga/config/sessions.sqlite*` are `root:root 0644` and need `sudo chmod 600` |
 | H6 | **`adguardhome`** ran as root and rewrote its git-crypt-tracked config through `renameio` (temp file + rename, mode `0600`), so every save left a **new** `root:root 0600` inode at `adguard/conf/AdGuardHome.yaml` and `git add` as user failed with "Permission denied" | Medium | ✅ Fixed | Runs as `user: "1000:1000"` (same pattern as H1), so AdGuard's atomic rewrites stay user-owned and git-crypt/git keep working; `sysctls: net.ipv4.ip_unprivileged_port_start=0` (already Moby's default in a private netns) keeps `:53`/`:80` bindable, and the image's CMD already passes `--no-check-update`, so nothing rewrites the binary. `start-homelab.sh` refuses to start unless `adguard/conf` + `adguard/work` are uid-1000-owned **recursively** — a left-over root-owned config would make AdGuard abort while parsing it, i.e. no LAN DNS |
+| H7 | **`homeassistant`** runs as **root** (the upstream image has no supported non-root mode: its `/config` is written by the Python process itself and several integrations shell out) | Medium | 🔵 Accepted | Shaped like H3 and bounded like it: no published port (`:8123` is reachable only through Traefik), `cap_drop: ALL` + `cap_add: NET_RAW` only, `no-new-privileges`, memory `1G`, no `privileged` and no `network_mode: host` (both of which upstream's example compose uses), and **no `init: true`** (the image's s6-overlay must own PID 1). What root can reach is the bind mount `${HOMEASSISTANT_CONFIG_DIR:-/mnt/disk1/homeassistant}` — a dedicated state directory on the data drive, **outside the repo**, so no git-crypt-tracked file and no shell/credential directory is inside the container's writable path. Residual: a compromised HA integration can rewrite HA's own auth store (`/config/.storage/`), i.e. it owns the hub — accepted, since an integration already executes arbitrary Python *inside* the process |
 
 ---
 
@@ -256,6 +257,34 @@ asserted by `tests/status/test_markets.sh`), plus the `refresh` boolean behind
 M2. Upstream responses are size-capped and parsed before caching, and no request
 body is ever read (M1).
 
+### 2026-11-28 — `homeassistant` (new service)
+
+A new service, added with its controls in place. The only numbered finding is
+**H7** (the image runs as root); everything else is recorded here so the posture
+is stated rather than implied by the compose file.
+
+| Control | Detail |
+|--------|--------|
+| No published port | The only entry point is the Traefik router `homeassistant` on `https://homeassistant.<STREAMING_DOMAIN>` (labels-only; AdGuard already rewrites `*.<STREAMING_DOMAIN>` to the host). Nothing is published on the host and `tests/status/test_homeassistant.sh` asserts that with `check_no_published_ports` |
+| Middleware chain | `homeassistant-local-only,crowdsec,ratelimit-gui,sec-headers` — an IP allowlist (localhost, LAN, WireGuard, Docker), CrowdSec, a GUI-sized bucket and the shared headers. Deliberately **no `auth`**: the iOS/Android companion apps cannot answer a basic-auth challenge, so `auth` breaks the app while a browser keeps working (the N2/N9 rule). HA's own login (`/config/.storage/auth`) is the authentication layer, and only allowlisted networks ever reach it |
+| `ratelimit-gui`, not `ratelimit` | A cold frontend fetches dozens of JS chunks in one burst and then upgrades `/api/websocket`; the shared bucket (`average=20`) would answer the handshake `429`, which is the exact failure recorded in T6 for baobab's noVNC. `ratelimit-gui` is `average=150`/`burst=300`, and the test asserts the WebSocket answers `101` |
+| Capabilities | `cap_drop: ALL` + `cap_add: NET_RAW` only — ICMP-based integrations (ping/device trackers, DHCP discovery) open raw sockets and fail with `EPERM` without it. `bootproto`/`sys_admin`/`net_admin` are **not** granted, and the container is not `privileged` |
+| No host networking | `networks: [proxy]` only (no `network_mode`), so the only way in is Traefik and the container cannot bind host ports or sniff the LAN. Upstream's compose example uses `network_mode: host` + `privileged: true`; that is rejected here |
+| `no-new-privileges` (and **no** `init: true`) | setuid binaries cannot escalate. `init: true` is deliberately absent: the image is s6-overlay based and its PID-1 shim aborts with `s6-overlay-suexec: fatal: can only run as pid 1` (exit 100, endless restarts) when docker-init owns PID 1 — verified 2026-11-28; s6 already supervises the processes it starts. `tests/status/test_homeassistant.sh` asserts both halves so `init:` cannot be "fixed" back in |
+| Resource limit | `deploy.resources.limits.memory: 1G` |
+| State outside the repo | `${HOMEASSISTANT_CONFIG_DIR:-/mnt/disk1/homeassistant}` → `/config` holds `configuration.yaml`, `.storage/` (owner account, refresh/long-lived tokens), the recorder SQLite DB and `custom_components/`. It must stay outside the checkout: the process is root, so an in-repo directory would be root-owned (the H6 failure mode) *and* would put an auth store on an unencrypted git path. `start-homelab.sh` preflights it; the test fails if the variable ever points inside the repo |
+| Pinned image | `ghcr.io/home-assistant/home-assistant:2026.11.3` — the release `stable` resolved to on 2026-11-28 (`sha256:fbbd521b…`). Pinned rather than floating because HA ships breaking changes every month and offers no downgrade path, so an unattended `stable` bump is a worse risk here than a delayed CVE fix (H2 covers the remaining `:latest` tags) |
+| No new secrets | No token, DB or key was added to `.env`; the owner account is created in the HA UI on first boot and stored in `/config/.storage/` |
+| Known `sec-headers` interactions | `permissionsPolicy` (T9) drops geolocation/microphone/camera — browser Assist voice input therefore does not work — and `frameDeny` blocks embedding dashboards in iframes. Both are documented trade-offs, not regressions |
+| Reverse-proxy config | `use_x_forwarded_for: true` + `trusted_proxies: [172.16.0.0/12]` in the **stable** slot of `/config/.storage/http` (HA 2026.11 ignores the `http:` YAML block after a one-time import, and a staged config is a 5-minute trial). Without it HA answers every proxied request `400`, so `./start-homelab.sh` writes it and `tests/status/test_homeassistant.sh` asserts it; it also makes HA log the real client address instead of Traefik's bridge address. `devices:`/`group_add` only if a Zigbee/Z-Wave stick is ever attached |
+
+**Residual risk:** HA is the hub, so a malicious or compromised integration
+already runs arbitrary Python inside the service that holds the automations and
+can unlock/arm whatever it controls. The controls above bound *reach* (LAN-only,
+no host network, no ports, no privileges), not *behaviour*; the only real answer to
+behaviour is keeping `custom_components/` to vetted sources and bumping the pin
+deliberately.
+
 ### Vulnerability Scanning Workflow
 
 A periodic CVE scanner is available:
@@ -302,11 +331,15 @@ docker inspect baobab-web --format '{{json .HostConfig.PortBindings}}'   # {}
 | Container isolation | 5 | 2 | 0 | 3 |
 | Network exposure | 13 | 13 | 0 | 0 |
 | Traefik config | 9 | 7 | 2 | 0 |
-| Container hardening | 5 | 3 | 1 | 1 |
+| Container hardening (H1–H7) | 7 | 4 | 1 | 2 |
 | WireGuard + host firewall (W1–W5, U1–U7) | 12 | 6 | 2 | 4 |
 | `markets` dashboard review (M1–M3) | 3 | 2 | 0 | 1 |
 | CVE scanning | 13 | 10 | 0 | 3 |
-| **Total** | **65** | **48** | **5** | **12** |
+| **Total** | **67** | **49** | **5** | **13** |
+
+The `Container hardening` row had drifted: H1–H6 already existed while the row
+still said 5, and H7 was added with the 2026‑11‑28 Home Assistant review, so the
+row and the total now count the seven findings that are actually in the table.
 
 The `WireGuard + host firewall` row is the 2026‑11‑23 review. W1, W2, W5, U1,
 U5 and U6 are done (U5 deployed and verified 2026‑11‑23 22:19); its two
@@ -318,3 +351,9 @@ desync) is fixed in `markets/server.py` with raw-socket regression checks in
 `markets/tests/test_server.py`, M3 (vendored Chart.js provenance) is recorded,
 and M2 (`?refresh=1`) is accepted. It has no `⚠️ Open` item, so the deploy can
 go ahead as-is.
+
+The 2026‑11‑28 `homeassistant` review adds one accepted item (H7 — the upstream
+image runs as root) and no open ones: its controls are listed in the dated section
+above, and `tests/status/test_homeassistant.sh` asserts them (no published port,
+no `auth` middleware, WebSocket `101` through `ratelimit-gui`, `cap_drop: ALL` +
+`NET_RAW`, not privileged, state directory outside the repo).

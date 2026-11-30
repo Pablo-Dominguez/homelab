@@ -666,9 +666,9 @@ the window selected in the header (`1W … MAX`). The browser refreshes every
   missing, so **after editing `markets/` you must rebuild explicitly**. A bare
   `sudo docker compose build markets` fails with
   `no configuration file provided: not found` — the repo has **no** root
-  `compose.yaml`, the stack is only the 8 split files merged in order. Either use
+  `compose.yaml`, the stack is only the 9 split files merged in order. Either use
   the script, or repeat the `-f` list by hand:
-  `sudo docker compose -f docker-compose.base.yml -f docker-compose.proxy.yml -f docker-compose.vpn.yml -f docker-compose.media.yml -f docker-compose.home.yml -f docker-compose.services.yml -f docker-compose.immich.yml -f docker-compose.nextcloud.yml build markets`
+  `sudo docker compose -f docker-compose.base.yml -f docker-compose.proxy.yml -f docker-compose.vpn.yml -f docker-compose.media.yml -f docker-compose.home.yml -f docker-compose.services.yml -f docker-compose.immich.yml -f docker-compose.nextcloud.yml -f docker-compose.homeassistant.yml build markets`
   (then `… up -d markets`, or `… up -d --build markets` in one go), and finish
   with `bash tests/status/test_markets.sh`.
 - No request bodies: the handler never reads one, so anything carrying
@@ -686,6 +686,67 @@ the window selected in the header (`1W … MAX`). The browser refreshes every
   headers) against fake fetch functions — no network and no Docker needed. It is
   excluded from the image; the deployed cost is covered by
   `tests/status/test_markets.sh`.
+
+### 9.10 Home Assistant (Home Automation)
+
+- Nothing to configure: the service is defined in
+  `docker-compose.homeassistant.yml` with labels only. The hostname is
+  `homeassistant.${STREAMING_DOMAIN}` — `HOMEASSISTANT_DOMAIN` is an optional
+  override with a nested default, so no `.env` entry is needed (AdGuard already
+  rewrites `*.<STREAMING_DOMAIN>` to this host and the existing `letsencrypt`
+  resolver issues the certificate).
+- State lives **outside the repo**: `${HOMEASSISTANT_CONFIG_DIR:-/mnt/disk1/homeassistant}`
+  → `/config`. Set `HOMEASSISTANT_CONFIG_DIR` in `.env` to move it; the path must
+  be absolute, **owned by root** and already exist on a mounted drive
+  (`sudo mkdir -p /mnt/disk1/homeassistant && sudo chown -R 0:0 /mnt/disk1/homeassistant`),
+  which `./start-homelab.sh` preflights — it refuses to start otherwise, so an
+  unmounted drive cannot make Docker create the directory on the root
+  filesystem. The owner matters: the container has `cap_drop: ALL` (no
+  `CAP_DAC_OVERRIDE`), so a directory created as `user` makes HA abort with
+  `PermissionError: [Errno 13] Permission denied: '/config/.ha_run.lock'` and
+  restart-loop. Do not point it into the checkout — the container runs as root,
+  so an in-repo directory becomes root-owned (the AdGuard problem) and would put
+  HA's auth store and database on a git path that git-crypt does not cover.
+- **`http:` YAML is dead as of 2026.11**, and this deployment does not rely on it.
+  HA imports the YAML block **once** into `/config/.storage/http` and then obeys
+  only that store; a config staged there is a five-minute *trial* that
+  auto-reverts (and restarts HA) unless it is promoted in
+  Settings → System → Network. `./start-homelab.sh` therefore owns the store in
+  its preflight: it promotes a pending trial if there is one, otherwise adds
+  `use_x_forwarded_for: true` + `trusted_proxies: [172.16.0.0/12]` to the
+  **stable** slot (stopping the container first — HA would otherwise rewrite the
+  file from memory). That block is mandatory, not cosmetic: Traefik always sends
+  `X-Forwarded-For`, and without it HA answers **every** proxied request with
+  `400: Bad Request` (the router, `/api/` and the WebSocket all break; the log
+  says *"not set-up for reverse proxies"*). With it HA also logs the real client
+  address instead of Traefik's bridge address. Change those values later through
+  Settings → System → Network, not in `configuration.yaml` — an `http:` block
+  there only produces a `yaml_still_present_after_migration` repair.
+- First boot: open `https://homeassistant.<STREAMING_DOMAIN>` (LAN or WireGuard
+  only — a WAN client gets `403` from the allowlist), create the owner account,
+  then pair the companion apps. There is no Traefik basic auth **on purpose**: the
+  iOS/Android apps cannot answer a basic-auth challenge, so `auth` would break
+  them while the browser kept working.
+- The image is **pinned** (`2026.11.3`, the release `stable` resolved to on
+  2026-11-28) because HA ships breaking changes every month and cannot be
+  downgraded: bump it deliberately, read the release notes, then
+  `./start-homelab.sh` (a new `-f` file means the generated
+  `docker-compose.full.yml` has to be regenerated too — the script does that).
+- Hardening: `cap_drop: ALL` + `NET_RAW` only, `no-new-privileges`,
+  memory `1G`, no published port, not privileged and not `network_mode: host`.
+  Do **not** add `init: true`: the image is s6-overlay based and its PID-1 shim
+  aborts with `s6-overlay-suexec: fatal: can only run as pid 1` (exit `100`,
+  restart loop) as soon as docker-init owns PID 1 — the first deploy hit exactly
+  that; s6 supervises what it starts. A Zigbee/Z-Wave USB stick is the only
+  expected change (`devices:` + `group_add: "20"`), and it must be uncommented
+  in the compose file.
+- Known limits: `sec-headers` disables geolocation/microphone (browser Assist
+  voice input will not work) and forbids iframes, and `ratelimit-gui` — not the
+  shared `ratelimit` — is required so the cold frontend burst and the
+  `/api/websocket` upgrade are not answered `429`.
+- Verify with `bash tests/status/test_homeassistant.sh` (container health, no
+  published ports, hardening, router `200`, `/api/` `401` without a
+  `WWW-Authenticate` challenge, WebSocket `101`, state outside the repo, TLS).
 
 ---
 
@@ -804,6 +865,7 @@ git-crypt unlock  # Requires your git-crypt key
 | **Fava** | **Unauthorized access blocked (401)**, IP allowlist verified (4 ranges), **full middleware chain audit** (fava-local-only, auth, sec-headers, crowdsec), TLS cert, bean files present |
 | **Price Fetcher** | Prices file updated within 25h, correct file ownership, valid Beancount format, expected fund tickers present |
 | **Markets** | **Unauthorized access blocked (401)** at the router and `/api/*`, read-only rootfs + `cap_drop: ALL` + `no-new-privileges`, tmpfs-only cache, `/api/healthz` window map, unknown range answered `400`, Chart.js bundle served |
+| **Home Assistant** | Container healthy, **no published ports**, hardening (`cap_drop: ALL` + `NET_RAW`, `no-new-privileges`, not privileged, memory limit), **no `docker-init` and PID 1 is the image's own s6 `/init`**, router redirects/reachable, `/manifest.json` answered, `/api/` answered `401` **without** a basic-auth challenge, **`use_x_forwarded_for` + `trusted_proxies` in the stable slot of `.storage/http`** (a proxied request is answered `400` without it), WebSocket `/api/websocket` answered `101` over `--http1.1` (the `ratelimit-gui` proof), state directory outside the repo and root-owned, `configuration.yaml` present, TLS cert |
 
 ### Security-Focused Tests
 
