@@ -78,6 +78,7 @@ ALL_TESTS=(
     "homepage:Homepage Dashboard"
     "portainer:Portainer"
     "doku:Doku"
+    "homeassistant:Home Assistant"
     "fava:Fava Ledger"
     "markets:Markets Dashboard"
     "price_fetcher:Price Fetcher"

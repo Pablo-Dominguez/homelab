@@ -88,6 +88,10 @@ FAVA_DOMAIN="${FAVA_DOMAIN:-fava.${DOMAIN}}"
 # *.<STREAMING_DOMAIN> to this host, so the same default must exist here or the
 # test would probe a name that hairpins to the WAN IP.
 MARKETS_DOMAIN="${MARKETS_DOMAIN:-markets.${STREAMING_DOMAIN}}"
+# homeassistant follows the same rule (compose default:
+# homeassistant.<STREAMING_DOMAIN>) — on the ${DOMAIN} apex it would hairpin to
+# the WAN IP and the router's ipallowlist would answer 403.
+HOMEASSISTANT_DOMAIN="${HOMEASSISTANT_DOMAIN:-homeassistant.${STREAMING_DOMAIN}}"
 # The admin UIs (adguard/portainer/komga/wg) are routed as <name>.$ADMIN_DOMAIN,
 # and the compose files default that to $STREAMING_DOMAIN. AdGuard rewrites only
 # *.<STREAMING_DOMAIN> to this host: <name>.${DOMAIN} resolves to the WAN IP from
