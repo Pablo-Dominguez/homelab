@@ -34,6 +34,7 @@ COMPOSE_FILES=(
   -f docker-compose.services.yml
   -f docker-compose.immich.yml
   -f docker-compose.nextcloud.yml
+  -f docker-compose.homeassistant.yml
 )
 
 # 2. Take the stack down. --remove-orphans also removes containers whose

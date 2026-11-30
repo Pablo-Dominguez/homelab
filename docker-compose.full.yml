@@ -385,6 +385,54 @@ services:
         source: /home/user/Documents/homelab/windscribe.ovpn
         target: /gluetun/custom.conf
         type: bind
+  homeassistant:
+    cap_add:
+      - NET_RAW
+    cap_drop:
+      - ALL
+    container_name: homeassistant
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+    environment:
+      - TZ=${TZ:-Europe/Madrid}
+    healthcheck:
+      interval: 30s
+      retries: 3
+      start_period: 120s
+      test:
+        - CMD
+        - python3
+        - -c
+        - import http.client;c=http.client.HTTPConnection('127.0.0.1',8123,timeout=5);c.request('GET','/manifest.json');r=c.getresponse();raise SystemExit(0 if r.status<500 else 1)
+      timeout: 10s
+    image: ghcr.io/home-assistant/home-assistant:2026.11.3
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.homeassistant.rule=Host(`${HOMEASSISTANT_DOMAIN:-homeassistant.${STREAMING_DOMAIN:?Streaming domain not set}}`)
+      - traefik.http.routers.homeassistant.entrypoints=websecure
+      - traefik.http.routers.homeassistant.tls=true
+      - traefik.http.routers.homeassistant.tls.certresolver=letsencrypt
+      - traefik.http.services.homeassistant.loadbalancer.server.port=8123
+      - traefik.http.middlewares.homeassistant-local-only.ipallowlist.sourcerange=127.0.0.1/32,192.168.0.0/16,10.8.0.0/24,172.16.0.0/12
+      - traefik.http.routers.homeassistant.middlewares=homeassistant-local-only,crowdsec,ratelimit-gui,sec-headers
+    networks:
+      proxy: null
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges=true
+    volumes:
+      - source: ${HOMEASSISTANT_CONFIG_DIR:-/mnt/disk1/homeassistant}
+        target: /config
+        type: volume
+        volume: {}
+      - bind:
+          create_host_path: true
+        read_only: true
+        source: /etc/localtime
+        target: /etc/localtime
+        type: bind
   homepage:
     container_name: homepage
     environment:

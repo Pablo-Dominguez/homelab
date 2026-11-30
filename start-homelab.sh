@@ -20,8 +20,12 @@ Usage: ./start-homelab.sh [--no-pull] [--no-prune]
   --no-prune  Skip pruning dangling images after the stack starts.
 
 Preflight checks verify required secrets/state files exist with private
-permissions, data-drive mounts are present, the Nextcloud data root is owned
-and writable/searchable by www-data (uid 33), the AdGuard conf/work trees are
+permissions, the data drive is mounted with the Immich and Home Assistant
+state directories on it (the Home Assistant one root-owned, because its
+container drops all capabilities and cannot override permissions), that Home
+Assistant's HTTP store trusts Traefik's X-Forwarded-For (it writes the stable
+slot if not, stopping the container first), the Nextcloud data root exists and
+is writable/searchable by www-data (uid 33), the AdGuard conf/work trees are
 owned by uid 1000 (its container runs as user, so AdGuard's own config
 rewrites stay readable by git), and the baobab scan anchor (/srv/baobab) exists
 on the home filesystem holding only the bind-mount targets Docker creates. The
@@ -44,10 +48,11 @@ COMPOSE_FILES=(
   -f docker-compose.services.yml
   -f docker-compose.immich.yml
   -f docker-compose.nextcloud.yml
+  -f docker-compose.homeassistant.yml
 )
 
 # 2. Preflight: check required tools and Docker access before making changes.
-for tool in docker find findmnt stat sed tail; do
+for tool in docker find findmnt python3 stat sed tail; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "ERROR: required command '$tool' is not installed or not in PATH." >&2
     exit 1
@@ -156,6 +161,24 @@ case "$IMMICH_UPLOAD_LOCATION" in
     ;;
 esac
 
+# Home Assistant keeps all of its state (configuration.yaml, .storage/ with the
+# owner account and its tokens, the recorder database, custom_components) on
+# the same drive, outside the repo: the image runs as root, and a config
+# directory inside the checkout would be root-owned — the failure that once
+# made `git add` refuse AdGuard's config file (see docker-compose.home.yml).
+# Same rules as the Immich paths: absolute, already existing, and on the
+# mounted filesystem, so an unmounted drive cannot make Docker create the
+# directory on the root filesystem instead.
+HOMEASSISTANT_CONFIG_DIR="$(env_value HOMEASSISTANT_CONFIG_DIR)"
+HOMEASSISTANT_CONFIG_DIR="${HOMEASSISTANT_CONFIG_DIR:-/mnt/disk1/homeassistant}"
+case "$HOMEASSISTANT_CONFIG_DIR" in
+  /*) ;;
+  *)
+    echo "ERROR: HOMEASSISTANT_CONFIG_DIR must be an absolute host path." >&2
+    exit 1
+    ;;
+esac
+
 if ! findmnt --mountpoint "$DATA_MOUNT" >/dev/null 2>&1; then
   echo "ERROR: $DATA_MOUNT is not a mounted filesystem." >&2
   echo "       Refusing to start - containers would write to the root filesystem." >&2
@@ -167,6 +190,7 @@ DATA_MOUNTPOINT="$(findmnt -n -o TARGET --mountpoint "$DATA_MOUNT")"
 DATA_PATHS=(
   "$IMMICH_UPLOAD_LOCATION"        # Immich upload root
   "/mnt/disk1/external_libraries"  # Immich external libraries (read-only)
+  "$HOMEASSISTANT_CONFIG_DIR"      # Home Assistant state (/config)
 )
 for path in "${DATA_PATHS[@]}"; do
   if [ ! -d "$path" ]; then
@@ -178,6 +202,154 @@ for path in "${DATA_PATHS[@]}"; do
     exit 1
   fi
 done
+
+# The Home Assistant image runs as root, but the compose file drops *all*
+# capabilities and adds only NET_RAW — which removes CAP_DAC_OVERRIDE. Root
+# inside that container can then write only where the mode/owner bits allow it,
+# so a state directory owned by anyone else makes HA abort on its very first
+# write:
+#   PermissionError: [Errno 13] Permission denied: '/config/.ha_run.lock'
+# and the container restart-loops (exit 1, seen on the first deploy 2026-11-28,
+# because the directory had been created as user). Refuse to start instead.
+HA_OWNER="$(stat -c %u -- "$HOMEASSISTANT_CONFIG_DIR")"
+HA_MODE="$(stat -c %a -- "$HOMEASSISTANT_CONFIG_DIR")"
+if [ "$HA_OWNER" != "0" ]; then
+  echo "ERROR: $HOMEASSISTANT_CONFIG_DIR is owned by uid $HA_OWNER, not root (0)." >&2
+  echo "       Home Assistant runs as root with cap_drop: ALL, so it has no" >&2
+  echo "       CAP_DAC_OVERRIDE and cannot write into a directory it does not own." >&2
+  echo "       Try: sudo chown 0:0 '$HOMEASSISTANT_CONFIG_DIR'" >&2
+  exit 1
+fi
+if ! (( (8#$HA_MODE & 0700) == 0700 )); then
+  echo "ERROR: $HOMEASSISTANT_CONFIG_DIR (mode $HA_MODE) must grant root owner read, write, and search access." >&2
+  echo "       Try: sudo chmod u+rwx '$HOMEASSISTANT_CONFIG_DIR'" >&2
+  exit 1
+fi
+
+# Home Assistant answers *every* proxied request with "400: Bad Request" when
+# Traefik's X-Forwarded-For arrives without `use_x_forwarded_for: true` plus
+# `trusted_proxies`, and logs
+#   ERROR ... A request from a reverse proxy was received from 172.x.y.z, but
+#   your HTTP integration is not set-up for reverse proxies
+# (verified 2026-11-28: router, /api/ and the WebSocket all answered 400).
+# Since 2026.11 the `http:` block in configuration.yaml is not read any more: HA
+# imports it once into .storage/http and every later boot obeys only that store.
+# Worse, a staged config is a *trial* that auto-reverts — and restarts HA — after
+# five minutes unless it is promoted in Settings -> System -> Network, so a YAML
+# block or a staged config cannot be the source of truth for an unattended
+# stack. This preflight owns the store instead and only ever writes the
+# `stable` slot, which is exactly the promoted end state: no trial, no revert,
+# no browser step. It promotes a pending trial if one exists (that is the
+# post-migration state of a fresh install) and otherwise adds the two keys.
+HA_CONFIG_FILE="$HOMEASSISTANT_CONFIG_DIR/configuration.yaml"
+HA_HTTP_STORE="$HOMEASSISTANT_CONFIG_DIR/.storage/http"
+# HA writes configuration.yaml itself on the first start, so seed the same
+# upstream template (deliberately without an `http:` block, see above): an
+# imported YAML block would only produce a "yaml_still_present_after_migration"
+# repair. An existing file belongs to the user and is never rewritten.
+if [ ! -f "$HA_CONFIG_FILE" ]; then
+  if ! cat > "$HA_CONFIG_FILE" <<'HA_CONFIG'
+# Loads default set of integrations. Do not remove.
+default_config:
+
+# Load frontend themes from the themes folder
+frontend:
+  themes: !include_dir_merge_named themes
+
+automation: !include automations.yaml
+script: !include scripts.yaml
+scene: !include scenes.yaml
+HA_CONFIG
+  then
+    echo "ERROR: cannot write $HA_CONFIG_FILE (run ./start-homelab.sh with sudo)." >&2
+    exit 1
+  fi
+  echo "INFO: created $HA_CONFIG_FILE (Home Assistant's default template)."
+fi
+
+read -r -d '' HA_HTTP_PY <<'HA_PY' || true
+import json
+import os
+import sys
+import tempfile
+from datetime import datetime, timezone
+
+path, mode = sys.argv[1], sys.argv[2]
+PROXY = "172.16.0.0/12"
+DEFAULTS = {
+    "server_port": 8123,
+    "cors_allowed_origins": ["https://cast.home-assistant.io"],
+    "login_attempts_threshold": -1,
+    "ip_ban_enabled": True,
+    "ssl_profile": "intermediate_v6",
+    "use_x_frame_options": True,
+}
+STORE_DEFAULTS = {"version": 3, "minor_version": 1, "key": "http"}
+
+
+def configured(conf):
+    """True when this slot already trusts Traefik's X-Forwarded-For."""
+    if not conf:
+        return False
+    trusted = conf.get("trusted_proxies") or []
+    return conf.get("use_x_forwarded_for") is True and PROXY in trusted
+
+
+raw = None
+if os.path.exists(path):
+    with open(path, encoding="utf-8") as handle:
+        raw = json.load(handle)
+data = (raw or {}).get("data") or {}
+if configured(data.get("stable")):
+    sys.exit(0)
+if mode == "check":
+    sys.exit(3)
+
+if raw is None:
+    raw = dict(STORE_DEFAULTS)
+    raw["data"] = {"stable": dict(DEFAULTS), "pending": None}
+    data = raw["data"]
+stable = dict(DEFAULTS, **(data.get("stable") or {}))
+pending = data.get("pending")
+if configured(pending) and not pending.get("error"):
+    stable = dict(pending)
+    verdict = "promoted the pending config (a trial would have reverted it after 5 minutes)"
+else:
+    stable["use_x_forwarded_for"] = True
+    proxies = list(stable.get("trusted_proxies") or [])
+    if PROXY not in proxies:
+        proxies.append(PROXY)
+    stable["trusted_proxies"] = proxies
+    verdict = "enabled use_x_forwarded_for with trusted_proxies " + PROXY
+stable.setdefault("created_at", datetime.now(timezone.utc).isoformat())
+stable.setdefault("error", None)
+stable.setdefault("error_message", None)
+raw = {**STORE_DEFAULTS, **raw}
+raw["data"] = {"stable": stable, "pending": None, "yaml_migration_done": True}
+os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".http.")
+with os.fdopen(fd, "w", encoding="utf-8") as handle:
+    json.dump(raw, handle, indent=2)
+    handle.write("\n")
+os.chmod(tmp, 0o600)
+os.replace(tmp, path)
+print(verdict)
+HA_PY
+
+if ! python3 -c "$HA_HTTP_PY" "$HA_HTTP_STORE" check; then
+  # Home Assistant keeps the parsed config in memory and rewrites the store on
+  # its next persist, so a running container has to be stopped before the file
+  # is fixed. The `up` below brings it straight back with the repaired config.
+  if [ "$(docker inspect -f '{{.State.Running}}' homeassistant 2>/dev/null || true)" = "true" ]; then
+    echo "INFO: stopping homeassistant to repair its HTTP config (X-Forwarded-For)."
+    docker stop homeassistant >/dev/null
+  fi
+  if ! HA_HTTP_VERDICT="$(python3 -c "$HA_HTTP_PY" "$HA_HTTP_STORE" write)"; then
+    echo "ERROR: could not write $HA_HTTP_STORE (run ./start-homelab.sh with sudo)." >&2
+    exit 1
+  fi
+  echo "INFO: Home Assistant HTTP config: $HA_HTTP_VERDICT"
+fi
 
 # 4. Nextcloud data directory. docker-compose.nextcloud.yml bind-mounts it at
 #     /var/www/html/data and Apache runs there as www-data (uid 33). Nextcloud

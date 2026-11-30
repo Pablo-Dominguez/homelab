@@ -56,6 +56,7 @@ COMPOSE_FILES=(
   -f docker-compose.services.yml
   -f docker-compose.immich.yml
   -f docker-compose.nextcloud.yml
+  -f docker-compose.homeassistant.yml
 )
 
 DEFAULT_TARGET_MAJOR=35
