@@ -11,187 +11,135 @@
 > **Rendering.** GitHub/GitLab render Mermaid inline; in VS Code use a Markdown
 > preview with Mermaid support; otherwise paste a block into <https://mermaid.live>.
 >
-> **Reading the graph.** Nodes are containers unless shaped as a cylinder/diamond
-> (host path, Docker volume, hardware). Solid arrows are traffic; dashed arrows are
-> control or state (config files, DNS answers, `depends_on`, log analysis). A
-> `subgraph` is network membership — it is not an extra hop, so `traefik` reaches a
-> backend over `proxy_network` in every routed case.
+> **Reading the diagrams.** A box is a container, a *card* that groups the
+> containers named inside it, a host path, or — in 1.2 — a whole Docker
+> network listing its members. Arrows follow the direction traffic flows and are
+> labelled with what crosses them; one arrow into a card stands for every route
+> that ends in that group, because section 3 lists all 14 routers individually.
 
-## 1. Full topology
+## 1. Topology
+
+### 1.1 Traffic at a glance
+
+Five layers — clients, edge, apps, state — with the containers folded into cards,
+so one arrow stands for a whole group. `socket-proxy`, `duckdns` and
+`price-fetcher` carry no user traffic and only appear in 1.2.
 
 ```mermaid
-flowchart TB
-  %% ======================= external world =======================
-  subgraph ext["Internet"]
+flowchart LR
+  subgraph clients["Clients"]
     direction TB
-    lan_clients["LAN clients<br/>192.168.1.0/24"]
-    wg_clients["Remote clients<br/>WireGuard 10.8.0.0/24"]
-    wan_clients["Internet clients<br/>WAN IP"]
-    stremio_clients["Stremio clients<br/>addon + player"]
-    duckdns_ext["DuckDNS<br/>public A records"]
-    letsencrypt["Let's Encrypt<br/>ACME HTTP-01"]
-    windscribe["Windscribe<br/>OpenVPN endpoint"]
-    yahoo["Yahoo Finance"]
+    lan["LAN clients<br/>192.168.1.0/24"]
+    wg["WireGuard clients<br/>10.8.0.0/24"]
+    remote["Internet clients<br/>WAN IP"]
+    stremio_clients["Stremio player<br/>+ comet addon"]
   end
 
-  router["Home router / NAT<br/>forwarded: 80/tcp · 443/tcp · 51820/udp"]
-
-  %% ======================= host =======================
-  subgraph host["Host 192.168.1.100 — one Compose project, 9 files"]
-    subgraph proxy["proxy_network — the only edge network"]
-      traefik["traefik v3.7.13<br/>:80 redirect → :443 TLS<br/>routers · middlewares · ACME"]
-      crowdsec["crowdsec v1.8.1<br/>IDS + LAPI :8080"]
-      wg_easy["wg-easy v14<br/>:51820/udp · UI :51821"]
-      adguard["adguardhome<br/>DNS :53 tcp+udp · UI :80<br/>blocklists + DNS rewrites"]
-      homepage["homepage :3000<br/>LAN-only :3005"]
-      portainer["portainer :9000<br/>raw Docker socket"]
-      doku["doku :9090<br/>disk usage"]
-      baobab["baobab-web :5800<br/>noVNC disk analyser"]
-      fava["fava :5000<br/>Beancount ledger UI"]
-      markets["markets :8080<br/>portfolio dashboard"]
-      komga["komga :25600<br/>comics + OPDS"]
-      nextcloud_app["nextcloud-app :80<br/>path /nextcloud"]
-      immich_server["immich-server :2283"]
-      immich_ml["immich-machine-learning"]
-      homeassistant["homeassistant :8123<br/>pinned 2026.11.3"]
-
-      subgraph vpnnetns["gluetun netns — no own IP, reachable only via gluetun's ports"]
-        gluetun["gluetun<br/>OpenVPN client + kill switch<br/>publishes :11470 and :9117"]
-        stremio_server["stremio-server :11470<br/>custom image · ffmpeg VA-API"]
-        jackett["jackett :9117"]
-        flaresolverr["flaresolverr :8191"]
-      end
-    end
-
-    subgraph cometnet["comet-net — isolated edge"]
-      comet["comet :3000<br/>Stremio addon · /s/TOKEN"]
-    end
-
-    subgraph socknet["docker-socket — internal"]
-      socket_proxy["socket-proxy :2375<br/>CONTAINERS=1"]
-    end
-
-    subgraph bim["backend-immich — internal, no gateway"]
-      immich_pg[("immich-postgres<br/>pgvector/pg17 :5432")]
-      immich_redis[("immich-redis<br/>redis 7 · requirepass")]
-    end
-
-    subgraph bnc["backend-nextcloud — internal, no gateway"]
-      nc_pg[("nextcloud-postgres<br/>postgres 16 :5432")]
-      nc_redis[("nextcloud-redis<br/>redis 7 · no auth")]
-    end
-
-    subgraph egress["default bridge — outbound only"]
-      duckdns_svc["duckdns<br/>DDNS updater"]
-      price_fetcher["price-fetcher<br/>uid 1000 · 24 h loop"]
-    end
-
-    docker_engine["Docker Engine<br/>/var/run/docker.sock"]
-
-    subgraph storage["Host storage (outside the repo)"]
-      disk1[("/mnt/disk1<br/>Immich uploads · HA state · external libs")]
-      disk2[("/mnt/disk2<br/>Nextcloud user data")]
-      srv_baobab[("/srv/baobab<br/>scan anchor · home fs")]
-      bean_folder[("/bean_folder<br/>main.bean + prices.bean")]
-      nc_html[("volume nextcloud-html<br/>Nextcloud webroot")]
-      acme[("traefik/acme.json<br/>git-crypt")]
-      wg_cfg[("wireguard/wg0.*<br/>git-crypt")]
-      gpu{{"AMD GPU<br/>/dev/dri · /dev/kfd"}}
-    end
+  subgraph edge["Edge — what the router forwards to"]
+    direction TB
+    dns["AdGuard Home :53<br/>blocklists · LAN rewrites"]
+    router["Router / NAT<br/>forwards 80 · 443 · 51820"]
+    traefik["Traefik :443<br/>routers · middlewares · ACME"]
+    crowdsec["CrowdSec<br/>bouncer + LAPI"]
+    wg_easy["wg-easy v14<br/>tunnel :51820 · UI :51821"]
   end
-  %% ======================= ingress =======================
-  lan_clients -->|"DNS :53"| adguard
-  adguard -.->|"answers: *.${STREAMING_DOMAIN} → 192.168.1.100<br/>and the ${DOMAIN} apex → 192.168.1.100"| lan_clients
-  lan_clients -->|"HTTPS :443 direct (host-mode entrypoint)"| traefik
-  wan_clients -->|"TCP 80 / 443"| router
-  stremio_clients -->|"HTTPS addon + player"| router
-  wg_clients -->|"UDP 51820"| router
+
+  subgraph apps["Apps — one Compose project, 27 containers"]
+    direction TB
+    admin["Admin and tools<br/>portainer · adguard · komga<br/>baobab · traefik dashboard"]
+    personal["Personal data<br/>fava · markets · immich · nextcloud<br/>homeassistant"]
+    media["Media<br/>gluetun · stremio-server · jackett<br/>flaresolverr · comet"]
+    lanonly["LAN only — no router<br/>homepage :3005 · doku :9090"]
+  end
+
+  subgraph state["State"]
+    direction TB
+    dbs["Postgres + Redis<br/>backend-* networks"]
+    disks["/mnt/disk1 · /mnt/disk2<br/>repo volumes"]
+    gpu["AMD GPU<br/>VA-API transcode"]
+  end
+
+  net["Internet<br/>indexers · trackers · peers"]
+
+  lan -->|"DNS :53"| dns
+  lan -->|"HTTPS :443"| traefik
+  lan -->|"HTTP :3005 / :9090"| lanonly
+  wg -->|"UDP 51820"| router
+  remote -->|"TCP 80 / 443"| router
+  stremio_clients -->|"HTTPS"| router
   router -->|"DNAT 80/443"| traefik
-  router -->|"DNAT 51820/udp"| wg_easy
-  letsencrypt -.->|"HTTP-01 validation on :80"| router
-  duckdns_svc -->|"HTTPS DDNS update"| duckdns_ext
-  duckdns_ext -.->|"public DNS: any subname → WAN IP"| wan_clients
+  router -->|"DNAT 51820"| wg_easy
+  wg_easy -->|"client DNS → host :53"| dns
+  wg_easy -->|"client HTTPS → host :443"| traefik
+  traefik -->|"is this IP banned?"| crowdsec
+  traefik -->|"routed hosts"| admin
+  traefik -->|"routed hosts"| personal
+  traefik -->|"routed hosts"| media
+  personal -->|"SQL · Redis"| dbs
+  personal -->|"data files"| disks
+  media -->|"torrents + scrapes (VPN)"| net
+  media -->|"transcode"| gpu
 
-  %% ======================= control plane =======================
-  traefik -->|"Docker provider tcp://socket-proxy:2375"| socket_proxy
-  socket_proxy -->|"/var/run/docker.sock (ro)"| docker_engine
-  traefik -->|"bouncer → LAPI :8080"| crowdsec
-  crowdsec -.->|"analyzes traefik/logs (ro)"| traefik
-  traefik -.->|"certificates ↔ ACME state"| acme
-  homepage -->|"container widgets"| socket_proxy
-  portainer -->|"/var/run/docker.sock (rw)"| docker_engine
-  doku -->|"socket + /var/lib/docker (ro)"| docker_engine
-
-  %% ======================= Traefik routers =======================
-  traefik -->|"fava.${FAVA_DOMAIN}"| fava
-  traefik -->|"markets.${STREAMING_DOMAIN}"| markets
-  traefik -->|"komga.${ADMIN_DOMAIN}"| komga
-  traefik -->|"${DOMAIN}/nextcloud (priority 100)"| nextcloud_app
-  traefik -->|"${IMMICH_DOMAIN}"| immich_server
-  traefik -->|"${HOMEASSISTANT_DOMAIN}"| homeassistant
-  traefik -->|"adguard.${ADMIN_DOMAIN}"| adguard
-  traefik -->|"portainer.${ADMIN_DOMAIN}"| portainer
-  traefik -->|"wg.${ADMIN_DOMAIN}"| wg_easy
-  traefik -->|"${BAOBAB_DOMAIN}"| baobab
-  traefik -->|"${STREAMING_DOMAIN} + ${STREMIO_DOMAIN} → gluetun:11470"| gluetun
-  traefik -->|"${STREMIO_JACKETT_DOMAIN}"| comet
-  lan_clients -->|"HTTP :3005 — no Traefik labels"| homepage
-  lan_clients -->|"HTTP :9090 — no Traefik labels"| doku
-
-  %% ======================= remote access =======================
-  wg_easy -->|"client DNS → 192.168.1.100:53<br/>(UFW INPUT allows 172.16/12)"| adguard
-  wg_easy -->|"NAT → host :443"| traefik
-  %% ======================= media / VPN =======================
-  gluetun -->|"OpenVPN"| windscribe
-  stremio_server -.->|"depends_on: gluetun healthy<br/>shares gluetun's netns"| gluetun
-  jackett -.->|"depends_on: gluetun started<br/>shares gluetun's netns"| gluetun
-  flaresolverr -.->|"depends_on: gluetun started<br/>shares gluetun's netns"| gluetun
-  comet -->|"Jackett API :9117 over comet-net"| gluetun
-  jackett -->|"Cloudflare challenges :8191"| flaresolverr
-  comet -.->|"addon URL installed in the client"| stremio_clients
-  fava -.->|"depends_on: started (restart on change)"| price_fetcher
-  price_fetcher -->|"HTTPS quotes"| yahoo
-
-  %% ======================= data plane =======================
-  immich_server -->|"SQL :5432 · service_healthy"| immich_pg
-  immich_server -->|"Redis :6379 · requirepass"| immich_redis
-  immich_server -->|"inference :3003"| immich_ml
-  nextcloud_app -->|"SQL :5432 · service_healthy"| nc_pg
-  nextcloud_app -->|"Redis :6379 · service_healthy"| nc_redis
-
-  %% ======================= storage =======================
-  immich_server -.->|"upload root (rw)<br/>external_libraries (ro)"| disk1
-  homeassistant -.->|"/config (rw) — root-owned dir"| disk1
-  baobab -->|"scan root /storage<br/>(rw anchor, same fs as /home)"| srv_baobab
-  baobab -.->|"ro: /storage/disk1"| disk1
-  baobab -.->|"ro: /storage/disk2"| disk2
-  nextcloud_app -.->|"/data (rw) — uid 33"| disk2
-  nextcloud_app -.->|"webroot"| nc_html
-  fava -.->|"/app/data (rw)"| bean_folder
-  price_fetcher -->|"writes prices.bean every 24 h"| bean_folder
-  wg_easy -.->|"wg0.conf · wg0.json"| wg_cfg
-  stremio_server -->|"VA-API transcode"| gpu
-
-  %% ======================= styling =======================
-  classDef ext fill:#eef2ff,stroke:#4f46e5,color:#1e1b4b
-  classDef ingress fill:#fef3c7,stroke:#b45309,color:#451a03
-  classDef app fill:#e0f2fe,stroke:#0369a1,color:#0c4a6e
-  classDef lanonly fill:#fee2e2,stroke:#b91c1c,color:#450a0a
-  classDef vpn fill:#dcfce7,stroke:#15803d,color:#052e16
-  classDef data fill:#fae8ff,stroke:#a21caf,color:#4a044e
-  classDef store fill:#f1f5f9,stroke:#475569,color:#0f172a
-
-  class lan_clients,wg_clients,wan_clients,stremio_clients,duckdns_ext,letsencrypt,windscribe,yahoo ext
-  class traefik,crowdsec,socket_proxy ingress
-  class adguard,portainer,baobab,fava,markets,komga,nextcloud_app,immich_server,immich_ml,homeassistant,comet app
-  class homepage,doku lanonly
-  class wg_easy,gluetun,stremio_server,jackett,flaresolverr vpn
-  class immich_pg,immich_redis,nc_pg,nc_redis data
-  class disk1,disk2,srv_baobab,bean_folder,nc_html,acme,wg_cfg,gpu store
+  classDef cl fill:#eef2ff,stroke:#4f46e5,color:#1e1b4b
+  classDef eg fill:#fef3c7,stroke:#b45309,color:#451a03
+  classDef ap fill:#e0f2fe,stroke:#0369a1,color:#0c4a6e
+  classDef st fill:#fae8ff,stroke:#a21caf,color:#4a044e
+  class lan,wg,remote,stremio_clients,net cl
+  class dns,router,traefik,crowdsec,wg_easy eg
+  class admin,personal,media,lanonly ap
+  class dbs,disks,gpu st
 ```
 
-Colours: amber = ingress/security, green = VPN path, red = LAN-only
-(no Traefik labels), purple = datastore, blue = routed app, indigo = external.
+Colours: indigo = clients and external endpoints, amber = edge and security,
+blue = the Compose app group, purple = state (databases, disks, hardware).
+
+Read left to right: a request is normally *client → AdGuard for the name
+→ Traefik for the route → a card of backends → a database or a disk*.
+The two paths that deliberately do not go through Traefik are drawn too:
+`homepage` and `doku` on their own host ports, and the media card reaching
+indexers and peers through the VPN.
+
+### 1.2 Zones — which container is on which network
+
+One box per Docker network with its exact members; only the links that cross a
+network boundary are drawn.
+
+```mermaid
+flowchart LR
+  clients["Clients<br/>LAN · WireGuard · WAN"]
+
+  pn["proxy_network — bridge, the edge<br/>traefik · crowdsec · gluetun · wg-easy · adguard<br/>portainer · komga · baobab · fava · markets · homepage<br/>doku · nextcloud-app · immich-server · immich-ml<br/>homeassistant"]
+
+  sk["docker-socket — internal<br/>socket-proxy · traefik · homepage"]
+  cn["comet-net — bridge<br/>traefik · gluetun · comet"]
+  bi["backend-immich — internal<br/>immich-postgres · immich-redis"]
+  bn["backend-nextcloud — internal<br/>nextcloud-postgres · nextcloud-redis"]
+  ns["gluetun netns — no own IP<br/>stremio · jackett · flaresolverr"]
+  df["default bridge — egress only<br/>duckdns · price-fetcher"]
+  net["Internet<br/>DuckDNS · Let's Encrypt · indexers"]
+
+  clients -->|"DNAT 80 / 443 / 51820"| pn
+  pn -->|"Docker API"| sk
+  pn <-->|"traefik + gluetun"| cn
+  pn -->|"immich-server, dual-homed"| bi
+  pn -->|"nextcloud-app, dual-homed"| bn
+  pn -->|"gluetun publishes :11470 / :9117"| ns
+  df -->|"DDNS updates + quotes"| net
+  ns -->|"VPN egress"| net
+
+  classDef zone fill:#e0f2fe,stroke:#0369a1,color:#0c4a6e
+  classDef iso fill:#fae8ff,stroke:#a21caf,color:#4a044e
+  classDef out fill:#eef2ff,stroke:#4f46e5,color:#1e1b4b
+  class pn,cn,df zone
+  class sk,bi,bn,ns iso
+  class clients,net out
+```
+
+Purple boxes are `internal: true` or a shared netns, which is why only
+`immich-server`/`nextcloud-app` can reach their databases and why nothing outside
+`comet-net` reaches Comet. Flags and purpose per network, ports, routers,
+`depends_on` and the paths behind the mount points are the tables in sections 2,
+3, 6 and 7.
 
 ## 2. Docker networks
 
