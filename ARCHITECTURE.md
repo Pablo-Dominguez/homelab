@@ -4,6 +4,12 @@
 
 _Last updated: 2026-08-02_
 
+> **Diagrams:** [`docs/INFRASTRUCTURE.md`](docs/INFRASTRUCTURE.md) holds the Mermaid
+> topology, network-membership, routing/middleware and data-flow diagrams, derived
+> from the nine split compose files. This file explains the reasoning and the
+> security boundaries behind them; where the two disagree, `AGENTS.md` and the
+> compose files win.
+
 ---
 
 ## Network Topology

@@ -7,6 +7,7 @@ authority:
 |------|--------|----------|
 | [`../README.md`](../README.md) | deployment manual (predates the split compose layout — context, not ground truth) | from-scratch host setup, service catalogue, troubleshooting |
 | [`../ARCHITECTURE.md`](../ARCHITECTURE.md) | current | networks, trust boundaries, traffic paths |
+| [`INFRASTRUCTURE.md`](INFRASTRUCTURE.md) | current (derived from the 9 compose files) | Mermaid topology, network membership, router/middleware table, request-lifecycle and media/VPN data-flow diagrams |
 | [`../SECURITY.md`](../SECURITY.md) | living | security posture, tracked findings (M/W/U items), scorecard |
 | [`../AGENTS.md`](../AGENTS.md) | current | operational ground truth: compose layout, service wiring quirks, workflow |
 | [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md) | point-in-time (2026-10-19) | service exposure, authentication, remediation plan |
