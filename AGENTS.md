@@ -2,13 +2,24 @@
 
 Self-hosted homelab orchestrated with Docker Compose: media streaming (Stremio), DNS/ad-block (AdGuard), reverse proxy (Traefik) + CrowdSec, VPN (Gluetun, WireGuard), home automation (Home Assistant) and personal finance (Beancount/Fava).
 
-## Secrets: git-crypt is NOT unlocked here
+## Secrets: git-crypt (unlocked on this host — check, never assume)
 
-Secrets are tracked in git but encrypted with git-crypt (see `.gitattributes`). On this machine `git-crypt` is not installed/unlocked, so **these files are ciphertext even in the working tree — never read, edit, or write them**:
+Secrets are tracked in git but encrypted with git-crypt (see `.gitattributes`): `.env`, `traefik/acme.json`, `wireguard/*`, `windscribe.ovpn`, `adguard/conf/*`, `crowdsec/config/*credentials.yaml`, `homepage/config/*`, `bean_folder/**/*.bean`, `*.ovpn`.
 
-`.env`, `traefik/acme.json`, `wireguard/*`, `windscribe.ovpn`, `adguard/conf/*`, `crowdsec/config/*credentials.yaml`, `homepage/config/*`, `bean_folder/**/*.bean`, `*.ovpn`
+State as verified on 2026-11-30: `git-crypt` **is** installed and the repo **is** unlocked here, so those files are plaintext in the working tree (`filter.git-crypt.clean = git-crypt clean`, `required = true`) and `git add` re-encrypts them. That is the only way `homepage/config/services.yaml` can be edited or `traefik/acme.json` synced — but do not infer it, check it:
 
-Doing so corrupts them or leaks secrets in plaintext. Any task needing values from `.env` (e.g. verifying compose interpolation) requires the user to unlock git-crypt first. Never commit plaintext secrets and never remove a `git-crypt` attribute from `.gitattributes`.
+```
+head -c 9 homepage/config/services.yaml | xxd            # '---'  → unlocked, editable
+git show HEAD:homepage/config/services.yaml | head -c 9 | xxd   # \0GITCRYPT → encrypted at rest
+```
+
+If the *worktree* bytes start with `\0GITCRYPT` the repo is **locked**: do not read, edit or write those files (that corrupts them, and with `required = true` the filter refuses anyway) — ask the user to `git-crypt unlock` first. Either way: never commit plaintext, never remove a `git-crypt` attribute from `.gitattributes`, and keep secret *values* out of docs, tests, logs and commit messages (paths, flags and these verification snippets are fine).
+
+Three traps that cost time on 2026-11-30:
+
+- **`git diff` lies about these files.** git-crypt's clean filter is not applied when git builds a diff, so each one shows as a binary hunk whose byte counts differ by exactly the 22-byte header (`Bin 3361 -> 3788` for a 3766-byte file, and a 0-byte file shows as `Bin 22 -> 0`). `git status` is the source of truth for *whether* something changed.
+- **Check encryption after committing**: the stored blob must start with `\0GITCRYPT` and be exactly plaintext + 22 bytes. Worth running whenever a protected file is committed.
+- **Backups stay outside the repo** (`${XDG_STATE_HOME:-$HOME/.local/state}/homelab/acme-backups`): e.g. `traefik/acme.json.bak` matches no attribute and would be committed in plaintext.
 
 ## Compose layout
 
@@ -28,7 +39,7 @@ docker-compose.homeassistant.yml # homeassistant
 
 - `docker-compose.full.yml` is **generated** by `./start-homelab.sh` (`docker compose config --no-interpolate`). Never edit it directly; edit the split files, then regenerate. There is deliberately **no** root `compose.yaml`/`compose.override.yaml`: a bare `docker compose …` in the repo root dies with `no configuration file provided: not found` (hit 2026‑11‑23 with `sudo docker compose build markets`), so always pass the 9 `-f` files or use `./start-homelab.sh`.
 - `./start-homelab.sh` brings the stack up; `./stop-homelab.sh` takes it down. Use these, not `docker compose up` on a single file. Both pass `--remove-orphans`, so a service deleted or renamed in the split files cannot keep running as a stale container. Both also `cd` to the repo root themselves and reject unknown arguments (`--help` prints usage) — a mistyped flag must not silently act on the stack.
-- Validate the merge without touching runtime or needing decrypted secrets (compose auto-loads `.env` and will hard-fail on the ciphertext, so an empty env file is required): `docker compose --env-file /dev/null -f docker-compose.base.yml -f docker-compose.proxy.yml -f docker-compose.vpn.yml -f docker-compose.media.yml -f docker-compose.home.yml -f docker-compose.services.yml -f docker-compose.immich.yml -f docker-compose.nextcloud.yml -f docker-compose.homeassistant.yml config --no-interpolate -q`. Without `--env-file /dev/null` this fails while `.env` is encrypted; `./start-homelab.sh` / `./stop-homelab.sh` also need `.env` decrypted.
+- Validate the merge without loading local secrets (compose auto-loads `.env`, so `--env-file /dev/null` keeps the check independent of what is in it — with the repo locked `.env` is ciphertext and compose hard-fails, which is why the flag is mandatory rather than a preference): `docker compose --env-file /dev/null -f docker-compose.base.yml -f docker-compose.proxy.yml -f docker-compose.vpn.yml -f docker-compose.media.yml -f docker-compose.home.yml -f docker-compose.services.yml -f docker-compose.immich.yml -f docker-compose.nextcloud.yml -f docker-compose.homeassistant.yml config --no-interpolate -q`. Verified 2026-11-30 against the committed `docker-compose.full.yml`: the output is byte-identical, so regenerating is a real check of the split files. `./start-homelab.sh` / `./stop-homelab.sh` need `.env` readable (unlocked).
 - Required vars use `${VAR:?msg}`; the value comes from `.env`. Interpolated vars (e.g. `HOMEPAGE_ALLOWED_HOSTS=192.168.1.100:3005`, `HOME_SERVER_IP`-style) reference the host at `192.168.1.100`.
 - Container data for Immich lives **outside the repo** on the data drive, and is not git-crypt encrypted: `${IMMICH_UPLOAD_LOCATION}` (default `/mnt/disk1/immich`, the upload root) and `/mnt/disk1/external_libraries` (mounted read-only via `/mnt/external`, pre-existing collections). `./start-homelab.sh` preflights these paths — it refuses to start unless `/mnt/disk1` is a real mount and each path resolves onto it, so a missing drive cannot make Docker write into the root filesystem instead.
 - Nextcloud splits state: the webroot (`config/config.php`, `apps/`) is the named volume `nextcloud-html`, while the user data is the bind mount `${NEXTCLOUD_DATA_DIR:-/mnt/disk2/nextcloud}` → `/var/www/html/data`. That directory must exist and be owned by `www-data` (uid 33) *before* starting — Nextcloud cannot create it, and Apache writing as www-data is what the install wizard needs. `./start-homelab.sh` preflights it too (exists, on a real mount, owned by uid 33), because the failure otherwise only surfaces as "Cannot create or write into the data directory /var/www/html/data" in the browser.
