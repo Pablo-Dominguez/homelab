@@ -123,11 +123,11 @@ if ! $CROWD_OK; then
 else
     alerts=$(docker_exec crowdsec cscli alerts list --limit 50 2>/dev/null)
     detection_count=0
-    echo "$alerts" | grep -qi 'sql\|sqli' && { log_pass "CrowdSec detected SQLi probe"; ((detection_count++)); }
-    echo "$alerts" | grep -qi 'path.traversal\|lfi' && { log_pass "CrowdSec detected path traversal"; ((detection_count++)); }
-    echo "$alerts" | grep -qi 'log4j\|CVE-2021-44228' && { log_pass "CrowdSec detected Log4j CVE"; ((detection_count++)); }
-    echo "$alerts" | grep -qi 'thinkphp\|CVE-2018-20062' && { log_pass "CrowdSec detected ThinkPHP CVE"; ((detection_count++)); }
-    echo "$alerts" | grep -qi 'nikto\|bad.user.agent\|scanner' && { log_pass "CrowdSec detected bad user-agent"; ((detection_count++)); }
+    echo "$alerts" | grep -qi 'sql\|sqli' && { log_pass "CrowdSec detected SQLi probe"; detection_count=$((detection_count + 1)); }
+    echo "$alerts" | grep -qi 'path.traversal\|lfi' && { log_pass "CrowdSec detected path traversal"; detection_count=$((detection_count + 1)); }
+    echo "$alerts" | grep -qi 'log4j\|CVE-2021-44228' && { log_pass "CrowdSec detected Log4j CVE"; detection_count=$((detection_count + 1)); }
+    echo "$alerts" | grep -qi 'thinkphp\|CVE-2018-20062' && { log_pass "CrowdSec detected ThinkPHP CVE"; detection_count=$((detection_count + 1)); }
+    echo "$alerts" | grep -qi 'nikto\|bad.user.agent\|scanner' && { log_pass "CrowdSec detected bad user-agent"; detection_count=$((detection_count + 1)); }
     if [ "$detection_count" -gt 0 ]; then
         log_info "CrowdSec detected $detection_count/5 attack probes"
         [ "$detection_count" -lt 3 ] && log_skip "Only $detection_count detections — some scenarios may not be enabled"

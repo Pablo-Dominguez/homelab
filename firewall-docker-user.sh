@@ -140,11 +140,9 @@ HOST_IP="${HOMELAB_HOST_IP:-$(detect_host_ip)}"
 INPUT_TCP=("${LAN_ONLY_TCP[@]}" 80 443)
 INPUT_UDP=("${LAN_ONLY_UDP[@]}")
 
-TCP_LIST="$(IFS=,; echo "${LAN_ONLY_TCP[*]}")"
-UDP_LIST="$(IFS=,; echo "${LAN_ONLY_UDP[*]}")"
-DNS_TCP_LIST="$(IFS=,; echo "${DNS_TCP[*]}")"
-DNS_UDP_LIST="$(IFS=,; echo "${DNS_UDP[*]}")"
 join_ports() { local IFS=,; echo "$*"; }
+TCP_LIST="$(join_ports "${LAN_ONLY_TCP[@]}")"
+UDP_LIST="$(join_ports "${LAN_ONLY_UDP[@]}")"
 INPUT_TCP_LIST="$(join_ports "${DNS_TCP[@]}" "${INPUT_TCP[@]}")"
 INPUT_UDP_LIST="$(join_ports "${DNS_UDP[@]}" "${INPUT_UDP[@]}")"
 

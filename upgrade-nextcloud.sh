@@ -45,19 +45,11 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$REPO_ROOT"
 
+# shellcheck source=lib/compose.sh
+source "$REPO_ROOT/lib/compose.sh"
+
 NC_COMPOSE="docker-compose.nextcloud.yml"
 FULL_COMPOSE="docker-compose.full.yml"
-COMPOSE_FILES=(
-  -f docker-compose.base.yml
-  -f docker-compose.proxy.yml
-  -f docker-compose.vpn.yml
-  -f docker-compose.media.yml
-  -f docker-compose.home.yml
-  -f docker-compose.services.yml
-  -f docker-compose.immich.yml
-  -f docker-compose.nextcloud.yml
-  -f docker-compose.homeassistant.yml
-)
 
 DEFAULT_TARGET_MAJOR=35
 HOP_TIMEOUT=1800
@@ -100,7 +92,14 @@ while [ $# -gt 0 ]; do
   case "$1" in
     -y|--yes)    ASSUME_YES=1 ;;
     --no-backup) DO_BACKUP=0 ;;
-    --timeout)   shift; HOP_TIMEOUT="${1:-}" ;;
+    --timeout)
+      HOP_TIMEOUT="${2:-}"
+      if [ -z "$HOP_TIMEOUT" ]; then
+        echo "ERROR: --timeout needs a value in seconds." >&2
+        exit 2
+      fi
+      shift
+      ;;
     -h|--help)   usage; exit 0 ;;
     -*)          echo "ERROR: unknown option: $1" >&2; usage >&2; exit 2 ;;
     *)
@@ -340,7 +339,7 @@ backup_db() {
   fi
 
   # Make sure the database container is up before dumping.
-  "${DOCKER[@]}" compose "${COMPOSE_FILES[@]}" up -d nextcloud-postgres nextcloud-redis >/dev/null
+  "${DOCKER[@]}" compose "${HOMELAB_COMPOSE_ARGS[@]}" up -d nextcloud-postgres nextcloud-redis >/dev/null
   echo "  -> $out"
   if ! "${DOCKER[@]}" exec nextcloud-postgres pg_dump -U nextcloud -d nextcloud > "$out"; then
     echo "ERROR: pg_dump failed." >&2
@@ -360,8 +359,8 @@ backup_db() {
 # 6. Bring the current major to its latest patch release first
 # ---------------------------------------------------------------------------
 echo "== Step 0: ensure Nextcloud ${CURRENT_MAJOR} is on its latest patch release =="
-"${DOCKER[@]}" compose "${COMPOSE_FILES[@]}" pull nextcloud-app
-"${DOCKER[@]}" compose "${COMPOSE_FILES[@]}" up -d nextcloud-app
+"${DOCKER[@]}" compose "${HOMELAB_COMPOSE_ARGS[@]}" pull nextcloud-app
+"${DOCKER[@]}" compose "${HOMELAB_COMPOSE_ARGS[@]}" up -d nextcloud-app
 
 # Fail fast with the real error instead of waiting out HOP_TIMEOUT for a probe
 # that can never succeed (e.g. a bad exec flag or a missing occ path).
@@ -391,9 +390,9 @@ for v in $(seq $((CURRENT_MAJOR + 1)) "$TARGET_MAJOR"); do
   echo "== Upgrading Nextcloud $((v - 1)) -> $v =="
   set_tag "$v"
   echo "  pulling nextcloud:${v}-apache ..."
-  "${DOCKER[@]}" compose "${COMPOSE_FILES[@]}" pull nextcloud-app
+  "${DOCKER[@]}" compose "${HOMELAB_COMPOSE_ARGS[@]}" pull nextcloud-app
   echo "  recreating nextcloud-app (the entrypoint runs the migration)..."
-  "${DOCKER[@]}" compose "${COMPOSE_FILES[@]}" up -d nextcloud-app
+  "${DOCKER[@]}" compose "${HOMELAB_COMPOSE_ARGS[@]}" up -d nextcloud-app
   wait_for_hop "$v"
   echo
 done
@@ -407,7 +406,7 @@ echo "== Regenerating $FULL_COMPOSE =="
 # existing file is root-owned (it was created by an earlier sudo run), which
 # would abort the script *after* a successful upgrade.
 TMP_FULL="$FULL_COMPOSE.tmp.$$"
-docker compose "${COMPOSE_FILES[@]}" config --no-interpolate > "$TMP_FULL"
+docker compose "${HOMELAB_COMPOSE_ARGS[@]}" config --no-interpolate > "$TMP_FULL"
 if [ -e "$FULL_COMPOSE" ] && [ ! -w "$FULL_COMPOSE" ]; then
   echo "  $FULL_COMPOSE is not writable (owned by $(stat -c %U "$FULL_COMPOSE")) — replacing with sudo..."
   sudo mv -f "$TMP_FULL" "$FULL_COMPOSE"

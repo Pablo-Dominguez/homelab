@@ -64,7 +64,7 @@ for spoofed_ip in "${SPOOFED_IPS[@]}"; do
         echo "         ⚠️  This only matters if the request originated from outside trustedips."
       elif [[ "$code" == "403" ]]; then
         green "$code — blocked (spoof rejected) ✅"
-        ((PASS++))
+        PASS=$((PASS + 1))
       else
         yellow "$code"
       fi
@@ -73,10 +73,10 @@ for spoofed_ip in "${SPOOFED_IPS[@]}"; do
       # External IPs — should always be blocked
       if [[ "$code" == "403" ]]; then
         green "$code — blocked ✅"
-        ((PASS++))
+        PASS=$((PASS + 1))
       elif [[ "$code" == "200" || "$code" == "401" ]]; then
         red "$code ⚠️ — external IP allowed via spoof! Fava IP allowlist BYPASSED!"
-        ((FAIL++))
+        FAIL=$((FAIL + 1))
       else
         yellow "$code"
       fi

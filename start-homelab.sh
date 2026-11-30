@@ -5,6 +5,9 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$REPO_ROOT"
 
+# shellcheck source=lib/compose.sh
+source "$REPO_ROOT/lib/compose.sh"
+
 # 0. Options
 PULL_IMAGES=1   # fetch newer images from registries before starting
 PRUNE_IMAGES=1  # remove dangling images left behind afterwards
@@ -38,18 +41,11 @@ EOF
   esac
 done
 
-# 1. Define the list of compose files in order
-COMPOSE_FILES=(
-  -f docker-compose.base.yml
-  -f docker-compose.proxy.yml
-  -f docker-compose.vpn.yml
-  -f docker-compose.media.yml
-  -f docker-compose.home.yml
-  -f docker-compose.services.yml
-  -f docker-compose.immich.yml
-  -f docker-compose.nextcloud.yml
-  -f docker-compose.homeassistant.yml
-)
+# 1. The compose file list lives in lib/compose.sh (shared with stop-homelab.sh,
+#    upgrade-nextcloud.sh and audit/lib-images.sh). Warn if a compose file was
+#    added to the checkout but not to that list, so it cannot be silently
+#    ignored by the merge below.
+homelab_check_compose_files
 
 # 2. Preflight: check required tools and Docker access before making changes.
 for tool in docker find findmnt python3 stat sed tail; do
@@ -61,28 +57,16 @@ done
 if ! docker info >/dev/null 2>&1; then
   echo "ERROR: cannot access the Docker daemon." >&2
   echo "       Start Docker and ensure this user can run 'docker'." >&2
+  echo "       On hosts where only root can use the socket, run:" >&2
+  echo "         sudo ./start-homelab.sh" >&2
   exit 1
 fi
 
 # Read a single known, non-secret path value from .env without printing any
-# other environment values. Compose uses its default when a value is unset or
-# empty; this mirrors that behavior for the host-side mount preflight.
+# other environment values (homelab_env_value in lib/compose.sh handles the
+# `export KEY=` prefix, inline comments and quotes).
 env_value() {
-  local key="$1" value
-  if [[ -v "$key" ]]; then
-    value="${!key}"
-  else
-    value="$(sed -n "s/^${key}=//p" "$REPO_ROOT/.env" 2>/dev/null | tail -n 1)"
-  fi
-  value="${value%$'\r'}"
-  value="${value#"${value%%[![:space:]]*}"}"
-  value="${value%"${value##*[![:space:]]}"}"
-  if [[ "$value" == \"*\" && "$value" == *\" ]]; then
-    value="${value:1:${#value}-2}"
-  elif [[ "$value" == \'*\' && "$value" == *\' ]]; then
-    value="${value:1:${#value}-2}"
-  fi
-  printf '%s' "$value"
+  homelab_env_value "$1"
 }
 
 # These files are host-side secrets/state, not values to print or repair
@@ -525,7 +509,7 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
-docker compose "${COMPOSE_FILES[@]}" config --no-interpolate > "$FULL_COMPOSE_TMP"
+docker compose "${HOMELAB_COMPOSE_ARGS[@]}" config --no-interpolate > "$FULL_COMPOSE_TMP"
 if [ -e docker-compose.full.yml ]; then
   chmod --reference=docker-compose.full.yml "$FULL_COMPOSE_TMP"
 else
@@ -542,7 +526,7 @@ FULL_COMPOSE_TMP=""
 #    whole start; the failure is still printed by compose.
 if [ "$PULL_IMAGES" -eq 1 ]; then
   echo "Pulling images (skipping locally built ones)..."
-  if ! docker compose "${COMPOSE_FILES[@]}" pull --ignore-buildable --ignore-pull-failures; then
+  if ! docker compose "${HOMELAB_COMPOSE_ARGS[@]}" pull --ignore-buildable --ignore-pull-failures; then
     echo "WARNING: image pull failed; continuing with images already on disk." >&2
   fi
 else
@@ -555,7 +539,7 @@ fi
 #    deleted from the split compose files; without it they keep running
 #    (and keep their Traefik labels) until someone prunes them by hand.
 echo "Starting homelab..."
-docker compose "${COMPOSE_FILES[@]}" up -d --pull never --remove-orphans
+docker compose "${HOMELAB_COMPOSE_ARGS[@]}" up -d --pull never --remove-orphans
 
 # 10. Prune dangling images. Re-pulling a moving tag (e.g. :latest) or rebuilding
 #    `stremio` untags the previous image, and those accumulate over time.

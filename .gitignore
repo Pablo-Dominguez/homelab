@@ -27,3 +27,6 @@ vulnerabilities-report*.stderr.log
 markets/cache/
 # byte-code from running markets/tests/test_server.py (and any other Python run)
 __pycache__/
+# start-homelab.sh renders docker-compose.full.yml through a mktemp file in the
+# repo root and moves it into place; an interrupted run leaves one behind.
+docker-compose.full.yml.tmp.*

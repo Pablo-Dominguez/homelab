@@ -18,23 +18,59 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+usage() {
+  cat <<'EOF'
+Usage: ./audit/run-all.sh [options]
+
+Runs the security audit tracks. Each track is one script in this directory:
+
+  A. CVE scanning ............ cve-scan.sh        (needs Docker + scanner)
+  B. Config hardening ........ harden-config.sh   (dry run unless --apply)
+  C. VPN privacy ............. vpn-privacy-audit.sh
+  D. Runtime security ........ runtime-security-test.sh
+  E. Network exposure ........ network-exposure-audit.sh
+
+Options:
+  --apply          Pass --apply to Track B (writes the config fixes)
+  --quick          Skip Track A (CVE scan) and run Track C in quick mode
+  --track X        Run only track X (a, b, c, d or e; case-insensitive)
+  -h, --help       Show this help
+
+Exit status: 0 = every executed track passed, 1 = at least one failed,
+2 = bad usage.
+EOF
+}
+
 APPLY_FLAG=""
 QUICK_FLAG=""
 SELECTED_TRACK=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --apply)  APPLY_FLAG="--apply" ;;
-    --quick)  QUICK_FLAG="--quick" ;;
-    --track)  SELECTED_TRACK="$2"; shift ;;
-    *) echo "Unknown option: $1"; exit 1 ;;
+    --apply) APPLY_FLAG="--apply" ;;
+    --quick) QUICK_FLAG="--quick" ;;
+    --track)
+      SELECTED_TRACK="${2:-}"
+      if [[ -z "$SELECTED_TRACK" ]]; then
+        echo "ERROR: --track needs a track letter (a-e)." >&2
+        exit 2
+      fi
+      SELECTED_TRACK="${SELECTED_TRACK,,}"
+      case "$SELECTED_TRACK" in
+        a|b|c|d|e) ;;
+        *) echo "ERROR: unknown track '$SELECTED_TRACK' (expected a-e)." >&2; exit 2 ;;
+      esac
+      shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "ERROR: unknown option: $1 (try --help)" >&2; exit 2 ;;
   esac
   shift
 done
 
-red()   { echo -e "\033[31m$*\033[0m"; }
-green() { echo -e "\033[32m$*\033[0m"; }
-bold()  { echo -e "\033[1m$*\033[0m"; }
+red()    { echo -e "\033[31m$*\033[0m"; }
+green()  { echo -e "\033[32m$*\033[0m"; }
+yellow() { echo -e "\033[33m$*\033[0m"; }
+bold()   { echo -e "\033[1m$*\033[0m"; }
 
 echo "============================================================"
 echo "  HOMELAB SECURITY AUDIT"
@@ -79,7 +115,12 @@ SKIP=0
 run_track() {
   local name="$1"
   local script="$2"
-  local extra_args="${3:-}"
+  local -a extra_args=()
+  shift 2
+  # Drop empty flags so a caller can pass "$APPLY_FLAG" unconditionally.
+  for arg in "$@"; do
+    [ -n "$arg" ] && extra_args+=("$arg")
+  done
 
   echo ""
   bold "============================================================"
@@ -88,15 +129,17 @@ run_track() {
   echo ""
 
   if [ -x "$SCRIPT_DIR/$script" ]; then
-    if bash "$SCRIPT_DIR/$script" $extra_args; then
-      ((PASS++))
+    # Arithmetic assignments, not ((PASS++)): a post-increment of 0 returns
+    # status 1, which aborts this script under `set -e`.
+    if bash "$SCRIPT_DIR/$script" "${extra_args[@]}"; then
+      PASS=$((PASS + 1))
       green "✅ Track complete: $name"
     else
-      ((FAIL++))
+      FAIL=$((FAIL + 1))
       red "❌ Track failed: $name"
     fi
   else
-    ((SKIP++))
+    SKIP=$((SKIP + 1))
     echo "⏭️  $script not found — SKIPPED"
   fi
 }
@@ -105,7 +148,7 @@ run_track() {
 if [[ -z "$SELECTED_TRACK" || "$SELECTED_TRACK" == "a" ]]; then
   if [[ -n "$QUICK_FLAG" ]]; then
     echo "⏭️  Skipping Track A (--quick mode)"
-    ((SKIP++))
+    SKIP=$((SKIP + 1))
   else
     run_track "A: CVE Scanning" "cve-scan.sh"
   fi
@@ -140,13 +183,13 @@ echo "  Tracks failed:  $FAIL"
 echo "  Tracks skipped: $SKIP"
 echo ""
 
-if [ $FAIL -gt 0 ]; then
+if (( FAIL > 0 )); then
   red "⚠️  $FAIL track(s) failed — review output above"
   echo ""
   echo "For detailed findings, see:"
   echo "  ../SECURITY.md          — Overall security posture"
-  echo "  ../SECURITY_AUDIT.md    — Detailed exposure analysis"
-  echo "  ../SECURITY_CVE_TRACKER.md — CVE tracking"
+  echo "  ../docs/SECURITY_AUDIT.md — Detailed exposure analysis"
+  echo "  ../docs/SECURITY_CVE_TRACKER.md — CVE tracking"
   echo "  ../vulnerabilities-report.txt — Latest CVE scan"
   exit 1
 else

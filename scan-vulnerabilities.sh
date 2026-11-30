@@ -14,7 +14,7 @@
 #   ./scan-vulnerabilities.sh --image my/custom:tag  # Scan an extra image
 #
 # Requires: docker, and the scanner image (trivy or grype) — pulled on demand.
-# Writes:   vulnerabilities-report.txt (or .json), SECURITY_CVE_TRACKER.md
+# Writes:   vulnerabilities-report.txt (or .json), docs/SECURITY_CVE_TRACKER.md
 
 set -euo pipefail
 
@@ -25,7 +25,7 @@ cd "$REPO_ROOT"
 source "$REPO_ROOT/audit/lib-images.sh"
 
 REPORT="vulnerabilities-report.txt"
-TRACKER="SECURITY_CVE_TRACKER.md"
+TRACKER="docs/SECURITY_CVE_TRACKER.md"
 DATE_TAG="$(date +%Y-%m-%d)"
 
 SCANNER="${SCANNER:-trivy}"
@@ -38,12 +38,22 @@ IGNORE_UNFIXED=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --update) UPDATE_DB=true ;;
-    -s|--scanner) SCANNER="$2"; shift ;;
+    -s|--scanner)
+      # `${2:-}` + an explicit check: a bare `-s` as the last word would
+      # otherwise die inside `set -u` with "unbound variable" and no hint.
+      [[ -n "${2:-}" ]] || { echo "ERROR: $1 requires a value (try --help)." >&2; exit 2; }
+      SCANNER="$2"; shift ;;
     --json) OUTPUT_FORMAT="json" ;;
-    --severity) SEVERITY="$2"; shift ;;
-    --image) EXTRA_IMAGES+=("$2"); shift ;;
+    --severity)
+      [[ -n "${2:-}" ]] || { echo "ERROR: $1 requires a value (try --help)." >&2; exit 2; }
+      SEVERITY="$2"; shift ;;
+    --image)
+      [[ -n "${2:-}" ]] || { echo "ERROR: $1 requires a value (try --help)." >&2; exit 2; }
+      EXTRA_IMAGES+=("$2"); shift ;;
     --ignore-unfixed) IGNORE_UNFIXED=true ;;
-    -o|--output) REPORT="$2"; shift ;;
+    -o|--output)
+      [[ -n "${2:-}" ]] || { echo "ERROR: $1 requires a value (try --help)." >&2; exit 2; }
+      REPORT="$2"; shift ;;
     -h|--help)
       cat <<'EOF'
 Usage: ./scan-vulnerabilities.sh [options]

@@ -56,25 +56,34 @@ else
 fi
 
 # --- Auto-detect if Docker needs sudo ---
+# SUDO_DOCKER=1 forces `sudo docker`; SUDO_DOCKER=0 disables it and never
+# prompts (the warning below tells the user to set it, so it has to actually
+# work: before, 0 fell through to this detection and still ended in `sudo`).
 if [ "${SUDO_DOCKER:-}" = "1" ] || [ "${SUDO_DOCKER:-}" = "true" ]; then
     # User explicitly requested sudo
     _USE_SUDO=true
+elif [ "${SUDO_DOCKER:-}" = "0" ] || [ "${SUDO_DOCKER:-}" = "false" ]; then
+    # Explicitly disabled: docker checks fail instead of blocking on a password
+    _USE_SUDO=false
 elif ! docker ps --format '{{.Names}}' > /dev/null 2>&1; then
     # Plain docker failed. Try sudo non-interactively first.
     if sudo -n docker ps --format '{{.Names}}' > /dev/null 2>&1; then
         _USE_SUDO=true
     else
         # sudo -n also failed — fall back to sudo anyway (may prompt for password)
-        # User can silence by setting SUDO_DOCKER=1 or configuring NOPASSWD
+        # User can silence by setting SUDO_DOCKER=0 or configuring NOPASSWD
         echo -e "${YELLOW}[WARN]${NC} Docker needs sudo but 'sudo -n' failed (no cached credentials)."
         echo -e "${YELLOW}[WARN]${NC}   Using 'sudo docker' — may prompt for password. Set SUDO_DOCKER=0 to skip."
         _USE_SUDO=true
     fi
 fi
 
-# Default DOMAIN fallback — use HOMELAB_HOST if available
-if [ -n "$HOMELAB_HOST" ] && [ "${DOMAIN}" = "localhost" ] || [ -z "${DOMAIN:-}" ]; then
-    DOMAIN="${DOMAIN:-$HOMELAB_HOST}"
+# Default DOMAIN fallback — use HOMELAB_HOST when DOMAIN is unset, empty or
+# still left at the template default "localhost". Written as one condition on
+# purpose: an `A && B || C` chain also fires C when A or B is false for an
+# unrelated reason, and reads as if it were optional.
+if [ -z "${DOMAIN:-}" ] || { [ -n "${HOMELAB_HOST:-}" ] && [ "$DOMAIN" = "localhost" ]; }; then
+    DOMAIN="${HOMELAB_HOST:-localhost}"
 fi
 DOMAIN="${DOMAIN:-localhost}"
 LOCAL_DNS_IP="${LOCAL_DNS_IP:-192.168.1.100}"
@@ -115,9 +124,9 @@ docker_cmd() {
 # Logging
 # ============================================================
 log_info()  { echo -e "${BLUE}[INFO]${NC}  $*"; }
-log_pass()  { echo -e "${GREEN}[PASS]${NC}  $*"; ((PASS_COUNT++)); }
-log_fail()  { echo -e "${RED}[FAIL]${NC}  $*"; ((FAIL_COUNT++)); }
-log_skip()  { echo -e "${YELLOW}[SKIP]${NC} $*"; ((SKIP_COUNT++)); }
+log_pass()  { echo -e "${GREEN}[PASS]${NC}  $*"; PASS_COUNT=$((PASS_COUNT + 1)); }
+log_fail()  { echo -e "${RED}[FAIL]${NC}  $*"; FAIL_COUNT=$((FAIL_COUNT + 1)); }
+log_skip()  { echo -e "${YELLOW}[SKIP]${NC} $*"; SKIP_COUNT=$((SKIP_COUNT + 1)); }
 log_header() {
     echo ""
     echo -e "${BLUE}============================================================${NC}"

@@ -42,9 +42,9 @@ for i in $(seq 1 $TEST_COUNT); do
     -k "$TARGET" 2>/dev/null || echo "000")
 
   case "$HTTP_CODE" in
-    200|301|302|401|403) ((COUNT_200++)) ;;  # Normal responses (401= auth required, that's expected)
-    429) ((COUNT_429++)) ;;
-    *) ((COUNT_OTHER++)) ;;
+    200|301|302|401|403) COUNT_200=$((COUNT_200 + 1)) ;;  # Normal responses (401= auth required, that's expected)
+    429) COUNT_429=$((COUNT_429 + 1)) ;;
+    *) COUNT_OTHER=$((COUNT_OTHER + 1)) ;;
   esac
 
   # Progress indicator every 10 requests

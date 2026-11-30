@@ -99,7 +99,7 @@ _Last reviewed: 2026-11-28_
 
 ### 2026-10-19 — Security Configuration Review
 
-A configuration review was performed against the split Compose files. Results live in [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md).
+A configuration review was performed against the split Compose files. Results live in [`docs/SECURITY_AUDIT.md`](docs/SECURITY_AUDIT.md).
 
 **What was fixed during this audit:**
 
@@ -290,8 +290,8 @@ deliberately.
 A periodic CVE scanner is available:
 
 - **`scan-vulnerabilities.sh`** — scans registry images derived from the split Compose files with Trivy (default) or Grype. JSON reports are supported by the parser; failed image scans now fail the run rather than silently producing an incomplete report. Generated reports and stderr logs are ignored by Git.
-- **`SECURITY_CVE_TRACKER.md`** — persistent record of CVEs (ID, severity, affected image/service, detection date, remediation status) + full remediation workflow.
-- Recommended cron: weekly — see `SECURITY_CVE_TRACKER.md §4.4`.
+- **`docs/SECURITY_CVE_TRACKER.md`** — persistent record of CVEs (ID, severity, affected image/service, detection date, remediation status) + full remediation workflow.
+- Recommended cron: weekly — see `docs/SECURITY_CVE_TRACKER.md §4.4`.
 
 ---
 
