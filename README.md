@@ -657,6 +657,19 @@ the window selected in the header (`1W … MAX`). The browser refreshes every
 - No state on disk: upstream responses are cached in a tmpfs
   (`MARKETS_CACHE_DIR=/tmp/markets-cache`) because the root filesystem is
   read-only. A restart costs one upstream fetch, nothing else.
+- Backing off is deliberate, for the same reason Onvista throttles per IP: an
+  HTTP 429 pauses **only** the throttled endpoint for at least 15 min (doubling
+  on repeats, `Retry-After` honoured as a floor, ~10 % jitter so nothing probes
+  in lockstep), an HTTP 403 pauses **everything** for an hour (that status means
+  the client is refused, not that one endpoint is busy), request starts stay 4×
+  wider apart for 10 min after a cooldown expires, and a response's
+  `Cache-Control: max-age` raises that scope's TTL (up to 30 min) so bytes
+  Onvista already calls fresh are not re-fetched. Nothing is retried into a
+  named wait: a 5xx that carries `Retry-After` stops the endpoint just like a
+  429. Knobs: `MARKETS_RATE_LIMIT_*`, `MARKETS_FORBIDDEN_*`,
+  `MARKETS_UPSTREAM_MAX_AGE_CAP`, `MARKETS_UPSTREAM_MIN_INTERVAL`,
+  `MARKETS_UPSTREAM_WORKERS` and `MARKETS_TRANSIENT_BACKOFF`, all listed by
+  `python markets/server.py --help`.
 - Listed on the Homepage dashboard next to Fava (`homepage/config/services.yaml`
   — git-crypt protected, so edit only with the repo unlocked, then
   `docker restart homepage`: link edits are not picked up otherwise). It is a
