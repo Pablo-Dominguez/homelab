@@ -9,11 +9,14 @@ It is excluded from the image build (markets/.dockerignore) and is not wired
 into start-homelab.sh; tests/status/test_markets.sh covers the deployed
 container instead.
 """
+import email.message
+import email.utils
 import json
 import socket
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
@@ -237,6 +240,245 @@ with tempfile.TemporaryDirectory() as tmp:
         httpd.shutdown()
         httpd.server_close()
         data.close()
+
+# ---------------------------------------------------------------------------
+# Rate-limit handling
+# ---------------------------------------------------------------------------
+# Onvista answers HTTP 429 per client IP.  Ten instruments per range, retried
+# 0.6 s later and again on every 5 min dashboard poll, is what keeps the block
+# alive -- so a 429 now closes a per-endpoint gate instead of being retried.
+
+server._UPSTREAM_GATES.reset()
+gate = server.RateLimitGate(60.0, 240.0)
+gate.check()
+check("gate open", gate.remaining() == 0 and gate.state()["rate_limited"] is False)
+applied = gate.block()
+check("gate block applies cooldown", applied == 60.0, applied)
+check("gate remaining", 55.0 <= gate.remaining() <= 60.0, gate.remaining())
+try:
+    gate.check()
+    check("gate check raises while cooling down", False)
+except server.UpstreamError as exc:
+    check(
+        "gate check raises while cooling down",
+        exc.status == 429 and "429" in str(exc) and "60s" in str(exc),
+        (exc.status, str(exc)),
+    )
+check("gate re-block does not escalate", gate.block() == 0.0)
+gate._until = 0.0  # pretend the window expired
+check("gate escalates on the next 429", gate.block() == 120.0)
+gate._until = 0.0
+check("gate escalation is capped", gate.block() == 240.0)
+gate.note_success()
+gate._until = 0.0
+check("gate resets after a success", gate.block() == 60.0)
+
+floor_gate = server.RateLimitGate(60.0, 3600.0)
+check("Retry-After is a floor", floor_gate.block(300.0) == 300.0)
+
+check(
+    "Retry-After seconds parsed",
+    server._retry_after_seconds({"Retry-After": "120"}) == 120.0,
+)
+_http_date = email.utils.formatdate(time.time() + 90, usegmt=True)
+_parsed_date = server._retry_after_seconds({"Retry-After": _http_date})
+check(
+    "Retry-After HTTP date parsed",
+    _parsed_date is not None and 80.0 <= _parsed_date <= 95.0,
+    _parsed_date,
+)
+check("Retry-After absent", server._retry_after_seconds(None) is None)
+check(
+    "Retry-After garbage",
+    server._retry_after_seconds({"Retry-After": "soon"}) is None,
+)
+
+
+# A rate-limited deployment must serve the cached series, say so once (not per
+# instrument) and must not re-run the fan-out until the cooldown is over.
+server._UPSTREAM_GATES.reset()
+limited_calls = []
+
+
+def limited_fetch_history(instrument, upstream_range):
+    limited_calls.append(instrument.id)
+    # Mirror fetch_json(): the 429 closes the series gate before it surfaces.
+    server._UPSTREAM_GATES.block("series")
+    remaining = server._UPSTREAM_GATES.remaining("series")
+    raise server.UpstreamError(server.RateLimitGate.message(remaining), 429)
+
+
+server.fetch_history = limited_fetch_history
+try:
+    with tempfile.TemporaryDirectory() as tmp:
+        limited = server.MarketData(config, server.DiskCache(Path(tmp)))
+        try:
+            payload, status = limited.dashboard("3m")
+            check("rate-limited dashboard still answers", status == 200, status)
+            check(
+                "rate-limited payload flag",
+                payload["rate_limited"] is True
+                and payload["upstream_retry_in_seconds"] > 800,
+                (payload["rate_limited"], payload["upstream_retry_in_seconds"]),
+            )
+            check(
+                "rate-limited errors are series errors",
+                payload["degraded"] is True
+                and {error["scope"] for error in payload["errors"]} == {"series"}
+                and len(payload["errors"]) == len(config.instruments),
+                (payload["degraded"], len(payload["errors"])),
+            )
+            check(
+                "rate-limited cards stay priced",
+                payload["counts"]["available"] == len(config.instruments),
+                payload["counts"],
+            )
+            health = limited.health()
+            check(
+                "healthz reports the cooldown",
+                health["upstream"]["rate_limited"] is True
+                and health["upstream"]["retry_in_seconds"] > 800,
+                health["upstream"],
+            )
+            check(
+                "only the throttled scope is paused",
+                health["upstream"]["scopes"]["series"]["rate_limited"] is True
+                and health["upstream"]["scopes"]["quotes"]["rate_limited"] is False,
+                health["upstream"]["scopes"],
+            )
+            check(
+                "first load hit the upstream once per instrument",
+                len(limited_calls) == len(config.instruments),
+                len(limited_calls),
+            )
+            limited.dashboard("3m")
+            check(
+                "cooldown load does not hammer the upstream",
+                len(limited_calls) == len(config.instruments),
+                len(limited_calls),
+            )
+        finally:
+            limited.close()
+finally:
+    server.fetch_history = fake_fetch_history
+    server._UPSTREAM_GATES.reset()
+
+
+class FakeUpstream:
+    """Minimal urlopen stand-in that always answers HTTP 429."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def __call__(self, request, timeout=None):
+        self.calls += 1
+        headers = email.message.Message()
+        headers["Retry-After"] = "120"
+        raise urllib.error.HTTPError(
+            getattr(request, "full_url", "https://example.invalid"),
+            429,
+            "Too Many Requests",
+            headers,
+            None,
+        )
+
+
+original_urlopen = server.urllib.request.urlopen
+fake_upstream = FakeUpstream()
+try:
+    server._UPSTREAM_GATES.reset()
+    server.urllib.request.urlopen = fake_upstream
+    try:
+        server.fetch_json("https://example.invalid/history", "series")
+        check("fetch_json raises on 429", False)
+    except server.UpstreamError as exc:
+        check(
+            "fetch_json raises on 429",
+            exc.status == 429 and "429" in str(exc),
+            (exc.status, str(exc)),
+        )
+    check(
+        "fetch_json 429 opens the gate",
+        server._UPSTREAM_GATES.remaining("series") > 60,
+    )
+    check(
+        "fetch_json 429 leaves the other scope alone",
+        server._UPSTREAM_GATES.remaining("quotes") == 0,
+    )
+    check(
+        "fetch_json 429 is not retried", fake_upstream.calls == 1, fake_upstream.calls
+    )
+    try:
+        server.fetch_json("https://example.invalid/history", "series")
+        check("fetch_json fails fast while cooling down", False)
+    except server.UpstreamError as exc:
+        check(
+            "fetch_json fails fast while cooling down",
+            exc.status == 429 and fake_upstream.calls == 1,
+            (exc.status, fake_upstream.calls),
+        )
+finally:
+    server.urllib.request.urlopen = original_urlopen
+
+server._UPSTREAM_GATES.reset()
+server._UPSTREAM_GATES.block("series", 600.0)
+delay_429 = server._retry_delay(
+    [{"id": "world", "message": "HTTP 429", "status": 429}],
+    partial=False,
+    scope="series",
+)
+check("429 snapshot retry follows the cooldown", delay_429 > 800.0, delay_429)
+check(
+    "other failures keep the short retry",
+    server._retry_delay(
+        [{"id": "world", "message": "HTTP 500", "status": 500}],
+        partial=False,
+        scope="series",
+    )
+    == float(server.CACHE_RETRY_AFTER_FAILURE),
+)
+check(
+    "partial failures keep the partial retry",
+    server._retry_delay(
+        [{"id": "world", "message": "timeout"}], partial=True, scope="series"
+    )
+    == float(server.CACHE_RETRY_AFTER_PARTIAL),
+)
+
+
+# A cooldown expiry must cost one probe, not one fan-out.  While worker #1 is
+# inside the rate limiter the others have already passed the first gate check,
+# so fetch_json re-checks after wait(); without that, all ten workers hit an
+# endpoint that is known to be throttled.  This forces the interleaving instead
+# of racing threads: the limiter closes the gate between the two checks.
+server._UPSTREAM_GATES.reset()
+interleave_upstream = FakeUpstream()
+original_limiter = server._RATE_LIMITER
+
+
+class ClosingLimiter(server.RateLimiter):
+    """Closes the series gate from inside wait(), between the two checks."""
+
+    def wait(self) -> None:
+        server._UPSTREAM_GATES.block("series", 600.0)
+
+
+server._RATE_LIMITER = ClosingLimiter(0.0)
+server.urllib.request.urlopen = interleave_upstream
+try:
+    server.fetch_json("https://example.invalid/history", "series")
+    check("gate closed mid-flight is re-checked", False)
+except server.UpstreamError as exc:
+    check(
+        "gate closed mid-flight is re-checked",
+        exc.status == 429 and interleave_upstream.calls == 0,
+        (exc.status, interleave_upstream.calls),
+    )
+finally:
+    server.urllib.request.urlopen = original_urlopen
+    server._RATE_LIMITER = original_limiter
+    server._UPSTREAM_GATES.reset()
+
 
 print()
 if failures:

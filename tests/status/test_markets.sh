@@ -89,6 +89,10 @@ assert data['status'] in ('ok', 'degraded'), data.get('status')
 assert data['instruments'] > 0, data.get('instruments')
 assert set(data['ranges']) == {'1m', '1w', '3m', '6m', '1y', '5y', 'max'}, sorted(data['ranges'])
 assert data['cache']['writable'] is True, data.get('cache')
+# The rate-limit gate: one per endpoint, so a throttled chart endpoint does not
+# freeze the quotes (and the flag explains why requests stop reaching Onvista).
+assert set(data['upstream']['scopes']) == {'quotes', 'series'}, data.get('upstream')
+assert isinstance(data['upstream']['rate_limited'], bool), data.get('upstream')
 print(data['status'], data['instruments'], data['cache']['directory'])
 " 2>/dev/null)"
     case "$probe_health" in
