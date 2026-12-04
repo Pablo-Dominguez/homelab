@@ -403,6 +403,28 @@
           "is unreachable and there is no cached data yet.",
         "error"
       );
+    } else if (payload.rate_limited) {
+      // HTTP 429: the upstream throttles this host per IP. The service backs off
+      // on its own (RateLimitGate in server.py) and keeps serving cached values,
+      // so say that rather than repeating "N requests failed" every 5 minutes.
+      const scopes = Array.isArray(payload.rate_limited_scopes)
+        ? payload.rate_limited_scopes
+        : [];
+      const labels = { series: "chart history", quotes: "price quotes" };
+      const what =
+        scopes.length === 1 && labels[scopes[0]] ? labels[scopes[0]] : "requests";
+      const wait = Math.max(
+        1,
+        Math.round((Number(payload.upstream_retry_in_seconds) || 0) / 60)
+      );
+      setNotice(
+        "The upstream source is rate-limiting " +
+          what +
+          " (HTTP 429) \u2014 cached values are shown. Next attempt in about " +
+          wait +
+          " min.",
+        "warn"
+      );
     } else if (payload.degraded) {
       const failed = Array.isArray(payload.errors) ? payload.errors.length : 0;
       setNotice(
