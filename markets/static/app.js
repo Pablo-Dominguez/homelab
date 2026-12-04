@@ -404,23 +404,26 @@
         "error"
       );
     } else if (payload.rate_limited) {
-      // HTTP 429: the upstream throttles this host per IP. The service backs off
-      // on its own (RateLimitGate in server.py) and keeps serving cached values,
-      // so say that rather than repeating "N requests failed" every 5 minutes.
+      // 429 = a throttled endpoint, 403 = the upstream refuses this client. Both
+      // make the service back off on its own (RateLimitGate in server.py) while
+      // it keeps serving cached values, so say that rather than repeating
+      // "N requests failed" every 5 minutes.
       const scopes = Array.isArray(payload.rate_limited_scopes)
         ? payload.rate_limited_scopes
         : [];
       const labels = { series: "chart history", quotes: "price quotes" };
       const what =
         scopes.length === 1 && labels[scopes[0]] ? labels[scopes[0]] : "requests";
+      const forbidden = Number(payload.rate_limited_status) === 403;
       const wait = Math.max(
         1,
         Math.round((Number(payload.upstream_retry_in_seconds) || 0) / 60)
       );
       setNotice(
-        "The upstream source is rate-limiting " +
-          what +
-          " (HTTP 429) \u2014 cached values are shown. Next attempt in about " +
+        (forbidden
+          ? "The upstream source is refusing this client (HTTP 403)"
+          : "The upstream source is rate-limiting " + what + " (HTTP 429)") +
+          " \u2014 cached values are shown. Next attempt in about " +
           wait +
           " min.",
         "warn"

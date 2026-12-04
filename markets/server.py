@@ -13,6 +13,7 @@ import json
 import logging
 import math
 import os
+import random
 import re
 import signal
 import socket
@@ -97,7 +98,15 @@ CACHE_RETRY_AFTER_PARTIAL = 60
 # throttled chart endpoint does not freeze the prices): a load during the
 # cooldown serves the cached values immediately instead of spending the request
 # deadline on requests that cannot succeed.
-RATE_LIMIT_COOLDOWN = _env_float("MARKETS_RATE_LIMIT_COOLDOWN", 900.0, 30.0)
+#
+# The floor is fixed, not tunable: a pause shorter than 15 min lands inside the
+# window the 429 was about to reopen, and a client that keeps retrying is what
+# escalates a 429 into a longer 403, so `MARKETS_RATE_LIMIT_COOLDOWN` can only
+# make the *first* pause longer than the default.
+MIN_RATE_LIMIT_COOLDOWN = 900.0
+RATE_LIMIT_COOLDOWN = max(
+    MIN_RATE_LIMIT_COOLDOWN, _env_float("MARKETS_RATE_LIMIT_COOLDOWN", 900.0, 30.0)
+)
 # Consecutive cooldowns double (a quota still closed after the first window
 # needs a longer pause), capped here so a stuck upstream never parks the
 # dashboard for a whole day.
@@ -105,6 +114,32 @@ RATE_LIMIT_MAX_COOLDOWN = max(
     RATE_LIMIT_COOLDOWN,
     _env_float("MARKETS_RATE_LIMIT_MAX_COOLDOWN", 4 * 3600.0, 60.0),
 )
+# Up to this fraction extra on every cooldown, so two clients (a phone that came
+# back on the LAN, a restarted container) do not probe a cleared quota in
+# lockstep.  It is only ever added: a random *shortening* would undercut the
+# floor above.
+RATE_LIMIT_JITTER = _env_float("MARKETS_RATE_LIMIT_JITTER", 0.1, 0.0)
+# An HTTP 403 is not "this endpoint is busy" (that is the 429) but "this client
+# is refused", so it stops every endpoint for an hour instead of one for 15 min.
+FORBIDDEN_COOLDOWN = max(
+    MIN_RATE_LIMIT_COOLDOWN, _env_float("MARKETS_FORBIDDEN_COOLDOWN", 3600.0, 60.0)
+)
+FORBIDDEN_MAX_COOLDOWN = max(
+    FORBIDDEN_COOLDOWN,
+    _env_float("MARKETS_FORBIDDEN_MAX_COOLDOWN", 8 * 3600.0, 60.0),
+)
+# A reopened quota is not an invitation to resume the full fan-out: for
+# RATE_LIMIT_RECOVERY seconds after a block, request starts are spaced
+# RATE_LIMIT_SLOWDOWN times wider than steady state.
+RATE_LIMIT_SLOWDOWN = _env_float("MARKETS_RATE_LIMIT_SLOWDOWN", 4.0, 1.0)
+RATE_LIMIT_RECOVERY = _env_float("MARKETS_RATE_LIMIT_RECOVERY", 600.0, 0.0)
+# `Cache-Control: max-age` on a successful response is the upstream saying "this
+# body stays valid for N seconds", so it raises our own TTL for that scope (never
+# lowers it) up to this cap.  `0` disables honouring it.
+UPSTREAM_MAX_AGE_CAP = _env_float("MARKETS_UPSTREAM_MAX_AGE_CAP", 1800.0, 0.0)
+# One retry for a network blip or a 5xx, spaced exponentially from here (with
+# jitter) instead of a fixed 0.6 s.
+TRANSIENT_BACKOFF = _env_float("MARKETS_TRANSIENT_BACKOFF", 1.0, 0.0)
 DEFAULT_RANGE = "1m"
 
 # Onvista's own range codes.  The public keys are what the UI sends; keeping the
@@ -495,13 +530,21 @@ class RateLimiter:
         self._lock = threading.Lock()
         self._next_start = 0.0
 
-    def wait(self) -> None:
+    def wait(self, factor: float = 1.0) -> None:
+        """Claim the next start slot, ``factor`` times the steady-state spacing.
+
+        The multiplier is how the recovery slowdown reaches the wire (see
+        ``UpstreamGates.pace_factor``); it can only widen the gap, never close
+        it, so a caller cannot accidentally speed the client up.
+        """
+
         if self.interval <= 0:
             return
+        spacing = self.interval * max(1.0, factor)
         with self._lock:
             now = time.monotonic()
             delay = max(0.0, self._next_start - now)
-            self._next_start = max(now, self._next_start) + self.interval
+            self._next_start = max(now, self._next_start) + spacing
         if delay:
             time.sleep(delay)
 
@@ -520,6 +563,18 @@ def _format_duration(seconds: float) -> str:
     return f"{seconds / 3600.0:.1f}h"
 
 
+def cooldown_message(remaining: float, status: int = 429) -> str:
+    """The error text for a closed gate (kept in one place, for the UI)."""
+
+    if status == HTTPStatus.FORBIDDEN:
+        reason = "upstream refused this client"
+    elif status == HTTPStatus.TOO_MANY_REQUESTS:
+        reason = "upstream rate limit"
+    else:
+        reason = "upstream asked us to wait"
+    return f"HTTP {int(status)} ({reason}; retrying in {_format_duration(remaining)})"
+
+
 class RateLimitGate:
     """Circuit breaker for an upstream endpoint that answers HTTP 429.
 
@@ -531,15 +586,29 @@ class RateLimitGate:
     hammered from inside this process.
 
     Consecutive blocks escalate -- a quota still closed when the window expires
-    needs a longer pause -- while any successful response resets the streak.
+    needs a longer pause -- while any successful response resets the streak.  The
+    gate also remembers when the first success after a block arrived, so the
+    caller can keep spacing requests wider for a while (``recovered_within``)
+    instead of resuming the full fan-out the instant the window opens.
     """
 
-    def __init__(self, cooldown: float, max_cooldown: float) -> None:
+    def __init__(
+        self,
+        cooldown: float,
+        max_cooldown: float,
+        jitter: float = 0.0,
+        rng: Callable[[], float] | None = None,
+        status: int = int(HTTPStatus.TOO_MANY_REQUESTS),
+    ) -> None:
         self.cooldown = max(0.0, cooldown)
         self.max_cooldown = max(self.cooldown, max_cooldown)
+        self.jitter = min(1.0, max(0.0, jitter))
+        self.status = int(status)
+        self._rng = rng or random.random
         self._lock = threading.Lock()
         self._until = 0.0
         self._streak = 0
+        self._recovered_at = 0.0
 
     def remaining(self) -> float:
         """Seconds left in the current cooldown (0 when the gate is open)."""
@@ -554,6 +623,7 @@ class RateLimitGate:
         with self._lock:
             streak = self._streak
         return {
+            "status": self.status,
             "rate_limited": remaining > 0,
             "retry_in_seconds": round(remaining, 1),
             "cooldown_seconds": self.cooldown,
@@ -562,12 +632,9 @@ class RateLimitGate:
 
     @staticmethod
     def message(remaining: float) -> str:
-        """The error text for a closed gate (kept in one place, for the UI)."""
+        """The error text for a closed 429 gate (kept in one place, for the UI)."""
 
-        return (
-            "HTTP 429 (upstream rate limit; retrying in "
-            f"{_format_duration(remaining)})"
-        )
+        return cooldown_message(remaining, int(HTTPStatus.TOO_MANY_REQUESTS))
 
     def check(self) -> None:
         """Fail fast while cooling down; costs no upstream request."""
@@ -575,7 +642,7 @@ class RateLimitGate:
         remaining = self.remaining()
         if remaining > 0:
             raise UpstreamError(
-                self.message(remaining), int(HTTPStatus.TOO_MANY_REQUESTS)
+                cooldown_message(remaining, self.status), self.status
             )
 
     def block(self, retry_after: float | None = None) -> float:
@@ -593,19 +660,45 @@ class RateLimitGate:
                 return 0.0
             base = max(self.cooldown, max(0.0, float(retry_after or 0.0)))
             self._streak += 1
-            delay = min(base * (2 ** (self._streak - 1)), self.max_cooldown)
+            delay = base * (2 ** (self._streak - 1))
+            if self.jitter:
+                delay *= 1.0 + self.jitter * self._rng()
+            delay = min(delay, self.max_cooldown)
             self._until = now + delay
         LOG.warning(
-            "upstream rate limited (429); pausing upstream requests for %s",
+            "upstream %s; pausing upstream requests for %s",
+            self.label,
             _format_duration(delay),
         )
         return delay
+
+    @property
+    def label(self) -> str:
+        """How the pause reads in a log line (429 is the usual case)."""
+
+        if self.status == HTTPStatus.TOO_MANY_REQUESTS:
+            return "rate limited (429)"
+        return f"refused the request ({self.status})"
 
     def note_success(self) -> None:
         """A real response came back, so the quota is open again."""
 
         with self._lock:
+            if self._streak:
+                # The first success after a block marks the recovery window: the
+                # caller spaces the next requests wider instead of immediately
+                # refilling the fan-out.
+                self._recovered_at = time.monotonic()
             self._streak = 0
+
+    def recovered_within(self, seconds: float) -> bool:
+        """True while the first success after a block is less than ``seconds`` old."""
+
+        if seconds <= 0:
+            return False
+        with self._lock:
+            recovered_at = self._recovered_at
+        return recovered_at > 0 and time.monotonic() - recovered_at < seconds
 
     def reset(self) -> None:
         """Drop the cooldown (tests, and operators via a restart)."""
@@ -613,21 +706,49 @@ class RateLimitGate:
         with self._lock:
             self._until = 0.0
             self._streak = 0
+            self._recovered_at = 0.0
 
 
 class UpstreamGates:
-    """The per-scope rate-limit gates.
+    """The per-scope rate-limit gates, plus the host-wide refusal gate.
 
     Scoped on purpose: Onvista throttles the chart-history endpoint while the
     quote endpoint keeps answering (that was the 2026-12 incident), and freezing
     the prices for 15 min because the *charts* are throttled would be a
     regression.  Each scope only pauses the requests that actually got the 429.
+
+    An HTTP 403 is a different signal -- "this client is refused", not "this
+    endpoint is busy" -- so it closes a host gate that stops every scope for an
+    hour: that is the shape the 2026 incident was warned about, where retrying
+    through a 429 escalates into a much longer block.
     """
 
     def __init__(
-        self, scopes: Iterable[str], cooldown: float, max_cooldown: float
+        self,
+        scopes: Iterable[str],
+        cooldown: float,
+        max_cooldown: float,
+        *,
+        jitter: float = 0.0,
+        rng: Callable[[], float] | None = None,
+        forbidden_cooldown: float | None = None,
+        forbidden_max_cooldown: float | None = None,
+        slowdown: float = 1.0,
+        recovery: float = 0.0,
     ) -> None:
-        self._gates = {scope: RateLimitGate(cooldown, max_cooldown) for scope in scopes}
+        self._gates = {
+            scope: RateLimitGate(cooldown, max_cooldown, jitter, rng)
+            for scope in scopes
+        }
+        self._host = RateLimitGate(
+            cooldown if forbidden_cooldown is None else forbidden_cooldown,
+            max_cooldown if forbidden_max_cooldown is None else forbidden_max_cooldown,
+            jitter,
+            rng,
+            status=int(HTTPStatus.FORBIDDEN),
+        )
+        self.slowdown = max(1.0, slowdown)
+        self.recovery = max(0.0, recovery)
 
     def gate(self, scope: str) -> RateLimitGate:
         try:
@@ -636,22 +757,69 @@ class UpstreamGates:
             raise ValueError(f"unknown upstream scope {scope!r}") from None
 
     def check(self, scope: str) -> None:
+        """Fail fast when either the host or this scope is paused."""
+
+        self._host.check()
         self.gate(scope).check()
 
     def block(self, scope: str, retry_after: float | None = None) -> float:
         return self.gate(scope).block(retry_after)
 
+    def block_host(self, retry_after: float | None = None) -> float:
+        """Close the host gate: a 403 pauses every scope, not just one."""
+
+        return self._host.block(retry_after)
+
     def note_success(self, scope: str) -> None:
+        # A response proves the client is neither throttled nor refused, so the
+        # host gate's streak resets with the scope's.
         self.gate(scope).note_success()
+        self._host.note_success()
 
     def remaining(self, scope: str) -> float:
         return self.gate(scope).remaining()
 
+    def pause_remaining(self, scope: str) -> float:
+        """The cooldown that actually applies to ``scope`` (host or its own)."""
+
+        return max(self.gate(scope).remaining(), self._host.remaining())
+
     def max_remaining(self) -> float:
-        return max((gate.remaining() for gate in self._gates.values()), default=0.0)
+        return max(
+            [gate.remaining() for gate in self._gates.values()]
+            + [self._host.remaining()]
+        )
 
     def closed_scopes(self) -> list[str]:
+        if self._host.remaining() > 0:
+            # Everything is paused, so report every scope rather than an empty
+            # list: the UI banner keys off this to explain the blank charts.
+            return list(self._gates)
         return [scope for scope, gate in self._gates.items() if gate.remaining() > 0]
+
+    def pause_status(self) -> int | None:
+        """The HTTP status behind the current pause (403 = host, 429 = scope)."""
+
+        if self._host.remaining() > 0:
+            return int(HTTPStatus.FORBIDDEN)
+        if any(gate.remaining() > 0 for gate in self._gates.values()):
+            return int(HTTPStatus.TOO_MANY_REQUESTS)
+        return None
+
+    def pace_factor(self) -> float:
+        """Request-spacing multiplier: >1 for a while after a cooldown.
+
+        Resuming the full fan-out the instant a window expires is what re-arms
+        it, so the first requests after a block go out ``slowdown`` times wider
+        apart for ``recovery`` seconds (one successful probe opens the throttle).
+        """
+
+        if self.slowdown <= 1.0:
+            return 1.0
+        recovering = self._host.recovered_within(self.recovery) or any(
+            gate.recovered_within(self.recovery) for gate in self._gates.values()
+        )
+        return self.slowdown if recovering else 1.0
 
     def state(self) -> dict[str, Any]:
         remaining = self.max_remaining()
@@ -661,15 +829,25 @@ class UpstreamGates:
             "scopes": {
                 scope: gate.state() for scope, gate in self._gates.items()
             },
+            # The 403 gate: separate from the scopes because it pauses all of them.
+            "host": self._host.state(),
         }
 
     def reset(self) -> None:
         for gate in self._gates.values():
             gate.reset()
+        self._host.reset()
 
 
 _UPSTREAM_GATES = UpstreamGates(
-    ("quotes", "series"), RATE_LIMIT_COOLDOWN, RATE_LIMIT_MAX_COOLDOWN
+    ("quotes", "series"),
+    RATE_LIMIT_COOLDOWN,
+    RATE_LIMIT_MAX_COOLDOWN,
+    jitter=RATE_LIMIT_JITTER,
+    forbidden_cooldown=FORBIDDEN_COOLDOWN,
+    forbidden_max_cooldown=FORBIDDEN_MAX_COOLDOWN,
+    slowdown=RATE_LIMIT_SLOWDOWN,
+    recovery=RATE_LIMIT_RECOVERY,
 )
 
 
@@ -695,19 +873,95 @@ def _retry_after_seconds(headers: Any) -> float | None:
     return max(0.0, (deadline - datetime.now(timezone.utc)).total_seconds())
 
 
+def _cache_max_age(headers: Any) -> float | None:
+    """``Cache-Control: max-age`` in seconds, or None when there is none.
+
+    ``no-store``/``no-cache`` win: those responses must not extend anything (the
+    429 Onvista sends carries ``no-store``, for instance).  The value is capped
+    by ``MARKETS_UPSTREAM_MAX_AGE_CAP`` so a generous upstream header cannot park
+    the dashboard on one fetch.
+    """
+
+    try:
+        raw = (headers.get("Cache-Control") or "").strip() if headers else ""
+    except AttributeError:
+        return None
+    if not raw:
+        return None
+    directives = [part.strip().lower() for part in raw.split(",") if part.strip()]
+    if any(part in ("no-store", "no-cache") for part in directives):
+        return None
+    for part in directives:
+        name, _, value = part.partition("=")
+        if name.strip() != "max-age":
+            continue
+        try:
+            seconds = float(value.strip().strip('"'))
+        except ValueError:
+            return None
+        if seconds <= 0:
+            return None
+        return min(seconds, UPSTREAM_MAX_AGE_CAP) if UPSTREAM_MAX_AGE_CAP > 0 else None
+    return None
+
+
+class CacheHints:
+    """Upstream ``Cache-Control: max-age`` per scope, used as a TTL floor.
+
+    Re-fetching bytes the upstream itself declares valid for another half hour is
+    pure quota burn, so a successful response may *lengthen* our own snapshot TTL
+    for that scope -- never shorten it, and only up to the configured cap.  A
+    response without the header clears the hint, so the TTLs go back to their
+    configured values as soon as the upstream stops promising freshness.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._values: dict[str, float] = {}
+
+    def record(self, scope: str, max_age: float | None) -> None:
+        with self._lock:
+            if max_age is None:
+                self._values.pop(scope, None)
+            else:
+                self._values[scope] = max_age
+
+    def floor(self, scope: str) -> float:
+        """The TTL floor the upstream asked for (0 when it asked for nothing)."""
+
+        with self._lock:
+            return self._values.get(scope, 0.0)
+
+    def state(self) -> dict[str, float]:
+        with self._lock:
+            return dict(self._values)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._values.clear()
+
+
+_UPSTREAM_CACHE = CacheHints()
+
+
 def fetch_json(url: str, scope: str) -> Any:
     """GET a JSON document from Onvista with one retry for transient failures.
 
     ``scope`` names the rate-limit gate ("quotes" or "series") so a throttled
     endpoint only pauses itself.  An HTTP 429 is not retried here: it is a
     quota, not a blip, so it closes that gate instead (and any later attempt in
-    the same scope fails fast before the request is made).
+    the same scope fails fast before the request is made).  A 403, a 5xx that
+    carries ``Retry-After`` and the cooldown window itself all take the same
+    shape: stop, honour the named wait, and never retry into it.
     """
 
     last_error: UpstreamError | None = None
     for attempt in range(2):
         _UPSTREAM_GATES.check(scope)
-        _RATE_LIMITER.wait()
+        # Starts go out wider apart for a while after a cooldown (see
+        # UpstreamGates.pace_factor): refilling the fan-out the instant a window
+        # expires is what re-arms it.
+        _RATE_LIMITER.wait(_UPSTREAM_GATES.pace_factor())
         # Re-check once the limiter slot is ours: the fan-out runs ten workers at
         # a time, so worker #1's 429 closes the gate while the others are still
         # sitting in the limiter.  Without this second check every cooldown
@@ -738,16 +992,40 @@ def fetch_json(url: str, scope: str) -> Any:
                 except (json.JSONDecodeError, UnicodeDecodeError) as exc:
                     raise UpstreamError(f"invalid JSON: {exc}") from exc
                 _UPSTREAM_GATES.note_success(scope)
+                _UPSTREAM_CACHE.record(scope, _cache_max_age(response.headers))
                 return document
         except urllib.error.HTTPError as exc:
+            retry_after = _retry_after_seconds(exc.headers)
             if exc.code == HTTPStatus.TOO_MANY_REQUESTS:
-                _UPSTREAM_GATES.block(scope, _retry_after_seconds(exc.headers))
-                remaining = _UPSTREAM_GATES.remaining(scope)
+                _UPSTREAM_GATES.block(scope, retry_after)
                 raise UpstreamError(
-                    RateLimitGate.message(remaining), int(exc.code)
+                    cooldown_message(
+                        _UPSTREAM_GATES.pause_remaining(scope), int(exc.code)
+                    ),
+                    int(exc.code),
+                ) from exc
+            if exc.code == HTTPStatus.FORBIDDEN:
+                # Not a quota on one endpoint: the client itself is refused, so
+                # pause every scope instead of probing the next endpoint.
+                _UPSTREAM_GATES.block_host(retry_after)
+                raise UpstreamError(
+                    cooldown_message(
+                        _UPSTREAM_GATES.pause_remaining(scope), int(exc.code)
+                    ),
+                    int(exc.code),
+                ) from exc
+            if retry_after and exc.code in (502, 503, 504):
+                # The upstream named a wait: treat it like a quota instead of
+                # retrying into the window it just asked us to leave.
+                _UPSTREAM_GATES.block(scope, retry_after)
+                raise UpstreamError(
+                    cooldown_message(
+                        _UPSTREAM_GATES.pause_remaining(scope), int(exc.code)
+                    ),
+                    int(exc.code),
                 ) from exc
             error = UpstreamError(f"HTTP {exc.code}", int(exc.code))
-            if exc.code in (400, 401, 403, 404):
+            if exc.code in (400, 401, 404):
                 raise error from exc
             last_error = error
         except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as exc:
@@ -756,7 +1034,11 @@ def fetch_json(url: str, scope: str) -> Any:
         except UpstreamError:
             raise
         if attempt == 0:
-            time.sleep(0.6)
+            # Exponential from TRANSIENT_BACKOFF, with jitter so a fan-out that
+            # failed together does not retry together.
+            time.sleep(
+                TRANSIENT_BACKOFF * (2**attempt) * (1.0 + 0.25 * random.random())
+            )
     raise last_error or UpstreamError("request failed")
 
 
@@ -881,14 +1163,17 @@ def _retry_delay(
 
     A rate-limited failure must not be retried on the short failure timer: the
     gate already knows how long the upstream wants to be left alone, and
-    undercutting it is exactly what turns one 429 into a sustained block.
+    undercutting it is exactly what turns one 429 into a sustained block.  A 403
+    counts the same way, and it pauses the whole host, so ask for the cooldown
+    that actually applies rather than just this scope's.
     """
 
     delay = float(CACHE_RETRY_AFTER_PARTIAL if partial else CACHE_RETRY_AFTER_FAILURE)
     if any(
-        error.get("status") == int(HTTPStatus.TOO_MANY_REQUESTS) for error in errors
+        error.get("status") in (HTTPStatus.TOO_MANY_REQUESTS, HTTPStatus.FORBIDDEN)
+        for error in errors
     ):
-        delay = max(delay, _UPSTREAM_GATES.remaining(scope))
+        delay = max(delay, _UPSTREAM_GATES.pause_remaining(scope))
     return delay
 
 
@@ -1053,7 +1338,12 @@ class MarketData:
             snapshot.stale = not all_ok
             snapshot.fetched_at = time.time()
             if all_ok:
-                snapshot.expires_at = now + QUOTE_TTL
+                # The upstream's own Cache-Control: max-age is a floor: if it says
+                # the body stays valid for 30 min, re-fetching sooner is quota
+                # spent on identical bytes.
+                snapshot.expires_at = now + max(
+                    float(QUOTE_TTL), _UPSTREAM_CACHE.floor("quotes")
+                )
             else:
                 snapshot.expires_at = now + _retry_delay(
                     errors, partial=bool(results), scope="quotes"
@@ -1133,7 +1423,11 @@ class MarketData:
             snapshot.stale = not all_ok
             snapshot.fetched_at = time.time()
             if all_ok:
-                snapshot.expires_at = now + float(RANGES[range_key]["ttl"])
+                # Same rule as the quotes: the configured TTL is a floor, and the
+                # upstream's Cache-Control may raise it (never lower it).
+                snapshot.expires_at = now + max(
+                    float(RANGES[range_key]["ttl"]), _UPSTREAM_CACHE.floor("series")
+                )
             else:
                 snapshot.expires_at = now + _retry_delay(
                     errors, partial=bool(results), scope="series"
@@ -1326,6 +1620,9 @@ class MarketData:
             "degraded": bool(all_errors),
             "rate_limited": upstream_retry_in is not None,
             "rate_limited_scopes": rate_limited_scopes,
+            # 403 means the whole client is refused (all scopes are paused), 429
+            # means the named scopes are throttled; the UI words them differently.
+            "rate_limited_status": _UPSTREAM_GATES.pause_status(),
             "upstream_retry_in_seconds": upstream_retry_in,
             "stale": stale_count > 0,
             "errors": all_errors,
@@ -1395,7 +1692,11 @@ class MarketData:
             "ranges": ranges,
             # A closed gate is why requests stop reaching the upstream at all:
             # without it, "no errors for 15 minutes" looks like a healthy feed.
-            "upstream": _UPSTREAM_GATES.state(),
+            # ``cache_max_age`` is the TTL floor the upstream asked for last time.
+            "upstream": {
+                **_UPSTREAM_GATES.state(),
+                "cache_max_age": _UPSTREAM_CACHE.state(),
+            },
             "cache": {
                 "writable": self.cache.writable,
                 "directory": str(self.cache.directory),
@@ -1707,8 +2008,21 @@ Environment:
   MARKETS_UPSTREAM_TIMEOUT    per-request timeout in seconds (default: 8)
   MARKETS_UPSTREAM_WORKERS    concurrent upstream requests (default: 8)
   MARKETS_UPSTREAM_MIN_INTERVAL  minimum spacing between request starts (default: 0.1)
-  MARKETS_RATE_LIMIT_COOLDOWN    pause after an HTTP 429, in seconds (default: 900)
+  MARKETS_RATE_LIMIT_COOLDOWN    first pause after an HTTP 429, in seconds
+                              (default: 900, raised to the 900 s minimum)
   MARKETS_RATE_LIMIT_MAX_COOLDOWN  cap for repeated 429s, in seconds (default: 14400)
+  MARKETS_RATE_LIMIT_JITTER   extra random fraction on each cooldown (default: 0.1)
+  MARKETS_FORBIDDEN_COOLDOWN  pause for every endpoint after an HTTP 403
+                              (default: 3600)
+  MARKETS_FORBIDDEN_MAX_COOLDOWN  cap for repeated 403s, in seconds (default: 28800)
+  MARKETS_RATE_LIMIT_SLOWDOWN request spacing multiplier while recovering from
+                              a cooldown (default: 4)
+  MARKETS_RATE_LIMIT_RECOVERY seconds the slowed spacing lasts (default: 600)
+  MARKETS_UPSTREAM_MAX_AGE_CAP  cap for honouring Cache-Control: max-age as a
+                              TTL floor, 0 disables it (default: 1800)
+  MARKETS_TRANSIENT_BACKOFF   first retry delay for 5xx/network errors, in
+                              seconds, doubled + jittered on later attempts
+                              (default: 1)
   MARKETS_REQUEST_DEADLINE    max seconds a dashboard build waits for upstream (default: 20)
   MARKETS_QUOTE_TTL           quote cache lifetime in seconds (default: 300)
   MARKETS_LOG_LEVEL           DEBUG, INFO (default), WARNING, ...
