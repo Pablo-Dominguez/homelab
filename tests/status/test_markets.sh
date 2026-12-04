@@ -93,6 +93,11 @@ assert data['cache']['writable'] is True, data.get('cache')
 # freeze the quotes (and the flag explains why requests stop reaching Onvista).
 assert set(data['upstream']['scopes']) == {'quotes', 'series'}, data.get('upstream')
 assert isinstance(data['upstream']['rate_limited'], bool), data.get('upstream')
+assert data['upstream']['scopes']['series']['status'] == 429, data.get('upstream')
+# A 403 closes a host-wide gate (the client is refused, not one endpoint), and
+# cache_max_age carries the TTL floor the upstream's Cache-Control asked for.
+assert data['upstream']['host']['status'] == 403, data.get('upstream')
+assert isinstance(data['upstream']['cache_max_age'], dict), data.get('upstream')
 print(data['status'], data['instruments'], data['cache']['directory'])
 " 2>/dev/null)"
     case "$probe_health" in

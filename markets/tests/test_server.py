@@ -322,6 +322,11 @@ try:
                 (payload["rate_limited"], payload["upstream_retry_in_seconds"]),
             )
             check(
+                "a throttled endpoint is reported as a 429",
+                payload["rate_limited_status"] == 429,
+                payload["rate_limited_status"],
+            )
+            check(
                 "rate-limited errors are series errors",
                 payload["degraded"] is True
                 and {error["scope"] for error in payload["errors"]} == {"series"}
@@ -459,7 +464,7 @@ original_limiter = server._RATE_LIMITER
 class ClosingLimiter(server.RateLimiter):
     """Closes the series gate from inside wait(), between the two checks."""
 
-    def wait(self) -> None:
+    def wait(self, factor: float = 1.0) -> None:
         server._UPSTREAM_GATES.block("series", 600.0)
 
 
@@ -477,6 +482,308 @@ except server.UpstreamError as exc:
 finally:
     server.urllib.request.urlopen = original_urlopen
     server._RATE_LIMITER = original_limiter
+    server._UPSTREAM_GATES.reset()
+
+
+# ---------------------------------------------------------------------------
+# Backing off by the numbers
+# ---------------------------------------------------------------------------
+# The published guidance for a 429: never pause less than 15 min, honour
+# Retry-After, add jitter, escalate harder on a 403, slow the steady state back
+# up while recovering, and cache whatever the upstream calls fresh.  Each rule
+# below is pinned to the code that implements it.
+
+check(
+    "429 cooldown has a 15 min floor",
+    server.MIN_RATE_LIMIT_COOLDOWN == 900.0 and server.RATE_LIMIT_COOLDOWN >= 900.0,
+    (server.MIN_RATE_LIMIT_COOLDOWN, server.RATE_LIMIT_COOLDOWN),
+)
+check(
+    "a 403 pause is longer than a 429 pause",
+    server.FORBIDDEN_COOLDOWN > server.RATE_LIMIT_COOLDOWN
+    and server.FORBIDDEN_MAX_COOLDOWN >= server.FORBIDDEN_COOLDOWN,
+    (server.FORBIDDEN_COOLDOWN, server.FORBIDDEN_MAX_COOLDOWN),
+)
+
+jittered = server.RateLimitGate(60.0, 300.0, jitter=0.5, rng=lambda: 1.0)
+check("jitter only lengthens the pause", jittered.block() == 90.0, jittered.remaining())
+capped_jitter = server.RateLimitGate(200.0, 240.0, jitter=1.0, rng=lambda: 1.0)
+check("jitter never exceeds the cap", capped_jitter.block() == 240.0)
+plain_gate = server.RateLimitGate(60.0, 240.0, rng=lambda: 1.0)
+check("no jitter keeps the exact pause", plain_gate.block() == 60.0)
+
+# The recovery slowdown: a reopened quota is not an invitation to refill the
+# fan-out, so the first requests after a block are spaced wider apart.
+paced = server.UpstreamGates(
+    ("quotes", "series"), 60.0, 600.0, slowdown=4.0, recovery=600.0
+)
+check("pace is steady state before any block", paced.pace_factor() == 1.0)
+paced.block("series")
+check("a closed gate alone does not change the pace", paced.pace_factor() == 1.0)
+paced.note_success("series")
+check(
+    "first success after a block slows the pace",
+    paced.pace_factor() == 4.0,
+    paced.pace_factor(),
+)
+paced.reset()
+check("reset drops the recovery window", paced.pace_factor() == 1.0)
+
+widened = server.RateLimiter(10.0)
+widened_start = time.monotonic()
+widened.wait(4.0)
+check(
+    "rate limiter applies the slowdown factor",
+    38.0 <= widened._next_start - widened_start <= 42.0,
+    widened._next_start - widened_start,
+)
+not_faster = server.RateLimiter(10.0)
+not_faster_start = time.monotonic()
+not_faster.wait(0.1)
+check(
+    "rate limiter cannot be sped up",
+    not_faster._next_start - not_faster_start >= 9.0,
+    not_faster._next_start - not_faster_start,
+)
+
+# Cache-Control: max-age is a TTL floor, and no-store/no-cache must never be
+# turned into one (Onvista's own 429 carries no-store).
+check(
+    "max-age parsed",
+    server._cache_max_age({"Cache-Control": "private, max-age=600"}) == 600.0,
+)
+check(
+    "max-age is capped",
+    server._cache_max_age({"Cache-Control": "max-age=99999"})
+    == server.UPSTREAM_MAX_AGE_CAP,
+)
+check(
+    "max-age is case-insensitive",
+    server._cache_max_age({"Cache-Control": "public, Max-Age=120"}) == 120.0,
+)
+check(
+    "no-store is never a hint",
+    server._cache_max_age({"Cache-Control": "no-store, max-age=600"}) is None,
+)
+check(
+    "no-cache is never a hint",
+    server._cache_max_age({"Cache-Control": "no-cache, max-age=600"}) is None,
+)
+check(
+    "max-age=0 is not a hint",
+    server._cache_max_age({"Cache-Control": "max-age=0"}) is None,
+)
+check("garbage max-age", server._cache_max_age({"Cache-Control": "max-age=abc"}) is None)
+check("missing Cache-Control", server._cache_max_age(None) is None)
+
+server._UPSTREAM_CACHE.reset()
+server._UPSTREAM_CACHE.record("quotes", 1800.0)
+check("cache hint recorded", server._UPSTREAM_CACHE.floor("quotes") == 1800.0)
+check(
+    "cache hint is per scope",
+    server._UPSTREAM_CACHE.floor("series") == 0.0
+    and server._UPSTREAM_CACHE.state() == {"quotes": 1800.0},
+)
+server._UPSTREAM_CACHE.record("quotes", None)
+check(
+    "a header-less response clears the hint",
+    server._UPSTREAM_CACHE.floor("quotes") == 0.0,
+)
+
+# A hinted TTL lengthens the snapshot; it never shortens the configured one.
+server._UPSTREAM_CACHE.record("quotes", 1800.0)
+try:
+    with tempfile.TemporaryDirectory() as tmp:
+        hinted = server.MarketData(config, server.DiskCache(Path(tmp)))
+        try:
+            hinted.get_quotes(False)
+            hinted_ttl = hinted._quotes.expires_at - time.monotonic()
+            check(
+                "upstream max-age raises the quote TTL",
+                hinted_ttl > float(server.QUOTE_TTL) + 100.0,
+                hinted_ttl,
+            )
+        finally:
+            hinted.close()
+finally:
+    server._UPSTREAM_CACHE.reset()
+
+
+# A 403 is not a quota on one endpoint: the client itself is refused, so every
+# scope stops (that is the escalation the 429 guidance warns about).
+class FakeStatus:
+    """urlopen stand-in that answers with one HTTP status and headers."""
+
+    def __init__(self, status: int, headers: dict[str, str] | None = None) -> None:
+        self.status = status
+        self.headers = headers or {}
+        self.calls = 0
+
+    def __call__(self, request, timeout=None):
+        self.calls += 1
+        headers = email.message.Message()
+        for key, value in self.headers.items():
+            headers[key] = value
+        raise urllib.error.HTTPError(
+            getattr(request, "full_url", "https://example.invalid"),
+            self.status,
+            f"HTTP {self.status}",
+            headers,
+            None,
+        )
+
+
+server._UPSTREAM_GATES.reset()
+forbidden_upstream = FakeStatus(403)
+server.urllib.request.urlopen = forbidden_upstream
+try:
+    try:
+        server.fetch_json("https://example.invalid/quote", "quotes")
+        check("fetch_json raises on 403", False)
+    except server.UpstreamError as exc:
+        check(
+            "fetch_json raises on 403",
+            exc.status == 403 and "403" in str(exc),
+            (exc.status, str(exc)),
+        )
+    check("403 is not retried", forbidden_upstream.calls == 1, forbidden_upstream.calls)
+    check(
+        "403 pauses every scope",
+        server._UPSTREAM_GATES.closed_scopes() == ["quotes", "series"],
+        server._UPSTREAM_GATES.closed_scopes(),
+    )
+    check(
+        "403 pause is about an hour",
+        server._UPSTREAM_GATES.pause_remaining("series") > 3500.0,
+        server._UPSTREAM_GATES.pause_remaining("series"),
+    )
+    check(
+        "the pause reports itself as a 403",
+        server._UPSTREAM_GATES.pause_status() == 403,
+    )
+    check(
+        "healthz exposes the host gate",
+        server._UPSTREAM_GATES.state()["host"]["rate_limited"] is True
+        and server._UPSTREAM_GATES.state()["host"]["status"] == 403,
+        server._UPSTREAM_GATES.state()["host"],
+    )
+    for forbidden_scope in ("quotes", "series"):
+        try:
+            server.fetch_json("https://example.invalid/history", forbidden_scope)
+            check(f"{forbidden_scope} fails fast behind the 403 gate", False)
+        except server.UpstreamError as exc:
+            check(
+                f"{forbidden_scope} fails fast behind the 403 gate",
+                exc.status == 403 and forbidden_upstream.calls == 1,
+                (exc.status, forbidden_upstream.calls),
+            )
+    delay_403 = server._retry_delay(
+        [{"id": "world", "message": "HTTP 403", "status": 403}],
+        partial=False,
+        scope="quotes",
+    )
+    check("403 snapshot retry follows the host cooldown", delay_403 > 3500.0, delay_403)
+
+    # The dashboard behind a closed host gate: every scope reports it, and the
+    # payload says 403 (not 429) so the UI can word it as a refusal.
+    def blocked_fetch_quote(instrument):
+        server._UPSTREAM_GATES.check("quotes")
+        return fake_fetch_quote(instrument)
+
+    def blocked_fetch_history(instrument, upstream_range):
+        server._UPSTREAM_GATES.check("series")
+        return fake_fetch_history(instrument, upstream_range)
+
+    server.fetch_quote = blocked_fetch_quote
+    server.fetch_history = blocked_fetch_history
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            blocked = server.MarketData(config, server.DiskCache(Path(tmp)))
+            try:
+                blocked_payload, blocked_status = blocked.dashboard("1m")
+                check(
+                    "a 403 pauses every scope in the payload",
+                    blocked_payload["rate_limited"] is True
+                    and blocked_payload["rate_limited_status"] == 403
+                    and blocked_payload["rate_limited_scopes"] == ["quotes", "series"],
+                    (
+                        blocked_payload["rate_limited_status"],
+                        blocked_payload["rate_limited_scopes"],
+                    ),
+                )
+                check(
+                    "a 403 is reported per instrument as 403",
+                    bool(blocked_payload["errors"])
+                    and all(
+                        "403" in error["message"]
+                        for error in blocked_payload["errors"]
+                    ),
+                    blocked_payload["errors"][:1],
+                )
+                check(
+                    "an empty cache behind a 403 answers 503",
+                    blocked_status == 503
+                    and blocked_payload["counts"]["available"] == 0,
+                    (blocked_status, blocked_payload["counts"]),
+                )
+            finally:
+                blocked.close()
+    finally:
+        server.fetch_quote = fake_fetch_quote
+        server.fetch_history = fake_fetch_history
+finally:
+    server.urllib.request.urlopen = original_urlopen
+    server._UPSTREAM_GATES.reset()
+
+# A 5xx that names a wait is a quota-shaped answer, not something to retry into.
+server._UPSTREAM_GATES.reset()
+patient_upstream = FakeStatus(503, {"Retry-After": "1200"})
+server.urllib.request.urlopen = patient_upstream
+try:
+    try:
+        server.fetch_json("https://example.invalid/history", "series")
+        check("503 with Retry-After stops the scope", False)
+    except server.UpstreamError as exc:
+        check(
+            "503 with Retry-After stops the scope",
+            exc.status == 503 and patient_upstream.calls == 1,
+            (exc.status, patient_upstream.calls),
+        )
+    check(
+        "503 Retry-After becomes the cooldown",
+        server._UPSTREAM_GATES.remaining("series") > 1100.0,
+        server._UPSTREAM_GATES.remaining("series"),
+    )
+    check(
+        "a 503 pause stays inside its scope",
+        server._UPSTREAM_GATES.remaining("quotes") == 0.0,
+    )
+finally:
+    server.urllib.request.urlopen = original_urlopen
+    server._UPSTREAM_GATES.reset()
+
+# Without Retry-After a 5xx keeps the old behaviour: one retry, then give up.
+saved_backoff = server.TRANSIENT_BACKOFF
+server.TRANSIENT_BACKOFF = 0.0
+plain_5xx = FakeStatus(500)
+server.urllib.request.urlopen = plain_5xx
+try:
+    try:
+        server.fetch_json("https://example.invalid/history", "series")
+        check("a bare 5xx is retried once", False)
+    except server.UpstreamError as exc:
+        check(
+            "a bare 5xx is retried once",
+            exc.status == 500 and plain_5xx.calls == 2,
+            (exc.status, plain_5xx.calls),
+        )
+    check(
+        "a bare 5xx does not close the gate",
+        server._UPSTREAM_GATES.remaining("series") == 0.0,
+    )
+finally:
+    server.urllib.request.urlopen = original_urlopen
+    server.TRANSIENT_BACKOFF = saved_backoff
     server._UPSTREAM_GATES.reset()
 
 
