@@ -670,6 +670,29 @@ the window selected in the header (`1W … MAX`). The browser refreshes every
   `MARKETS_UPSTREAM_MAX_AGE_CAP`, `MARKETS_UPSTREAM_MIN_INTERVAL`,
   `MARKETS_UPSTREAM_WORKERS` and `MARKETS_TRANSIENT_BACKOFF`, all listed by
   `python markets/server.py --help`.
+- Not every 429 is a quota, and the two shapes need different answers (checked
+  2026-12-06). A **refused request** comes from Onvista's edge: `quote` answered
+  `429` for a `Python-urllib`/curl `User-Agent` and `200` for a browser one from
+  the same IP in the same second, so the fix is the request shape (the client
+  sends a Chrome UA + `Referer`, and `Referer` turns out not to matter). A
+  **closed endpoint** answers every caller with the app-shaped
+  `429 {"errorMessage":"Too many requests","statusCode":429,"errorCode":1500}`
+  body: on 2026-12-04 `simple_chart_history` — and `chart_history`/
+  `eod_history` — went that way for anonymous clients, and on 2026-12-06 it was
+  still closed for every range, with and without `Referer`/`X-ov-token`/
+  cookies, over HTTP/2 and HTTP/1.1, from three independent networks (this host,
+  the editor's fetch tool, `r.jina.ai`), while `quote`/`quotes`/
+  `performance_values`/`times_and_sales` answered `200` and every price card kept
+  updating. Nothing local clears that: not waiting, not a restart (it only drops
+  the tmpfs chart cache) and not a different egress IP — routing the fetches
+  through Gluetun would collect the same 429 from another address, because it is
+  the endpoint that is closed, not a per-IP bucket. The charts stay empty until
+  Onvista reopens it or the series source changes. What the back-off buys is
+  cheapness: 900 s doubling to 4 h is a few probes a day instead of a fan-out
+  every 5 minutes, and `rate_limited_blocks` in `/api/dashboard` lets the banner
+  say "rate-limiting … next attempt in about N min" for a single 429 but
+  "closed rather than busy — cannot be cleared from this dashboard" from three
+  on, so a dead upstream stops looking like a local fault.
 - Listed on the Homepage dashboard next to Fava (`homepage/config/services.yaml`
   — git-crypt protected, so edit only with the repo unlocked, then
   `docker restart homepage`: link edits are not picked up otherwise). It is a
@@ -693,7 +716,11 @@ the window selected in the header (`1W … MAX`). The browser refreshes every
   reports `ok`/`degraded`, the age of the quote cache, and the state of each
   range's series cache. `degraded` means Onvista answered badly within the last
   15 minutes; the UI keeps showing the cached values ("stale") instead of
-  failing.
+  failing. `upstream.scopes.{quotes,series}` carries each endpoint's status,
+  cooldown and `consecutive_blocks`, `upstream.host` the 403 gate and
+  `upstream.cache_max_age` the TTL floor in force: `series` paused with a high
+  block count while `quotes` shows `errors: 0` is the signature of an endpoint
+  Onvista shut to anonymous callers, not of anything this stack can fix.
 - Offline checks: `python3 markets/tests/test_server.py` exercises the parsers,
   the downsample/cache logic and the HTTP handler (404/405/400, security
   headers) against fake fetch functions — no network and no Docker needed. It is
