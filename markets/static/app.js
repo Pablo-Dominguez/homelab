@@ -168,6 +168,36 @@
     return Math.round(hours / 24) + " d ago";
   }
 
+  /* The chart history this service records itself (HistoryStore in server.py).
+   * Onvista answers 429 to anonymous callers on its chart endpoint, so a card's
+   * line is built from the price samples written on every quote poll. Payload
+   * block: {enabled, writable, directory, instruments, samples, stored_since,
+   * compacted_at, used}. */
+  function historyInfo() {
+    const payload = state.payload || {};
+    return payload.history || {};
+  }
+
+  function historySince() {
+    const stamp = historyInfo().stored_since;
+    const ms = stamp ? Date.parse(stamp) : NaN;
+    return Number.isFinite(ms) ? formatDateTime(ms, false) : "";
+  }
+
+  /* What the withdrawn-endpoint banner adds once there is recorded history: the
+   * charts are not empty, they just use the samples written here. */
+  function recordedNote() {
+    const history = historyInfo();
+    if (!history.instruments) return "";
+    const since = historySince();
+    return (
+      " The charts are drawn from the price samples this dashboard recorded " +
+      "itself" +
+      (since ? " since " + since : "") +
+      "."
+    );
+  }
+
   function setNotice(message, kind) {
     if (!message) {
       els.notice.hidden = true;
@@ -346,20 +376,24 @@
    * the series is much shorter than its label promises (the iShares S-class
    * funds only launched on 2025-08-21, so their 5Y and MAX charts are about 15
    * months of history); the title always carries the exact dates. A month of
-   * slack absorbs weekends, holidays and the funds' one-day NAV lag. */
-  function windowCoverage(windowStats) {
+   * slack absorbs weekends, holidays and the funds' one-day NAV lag. A line
+   * drawn from the samples recorded here (points_source "local") starts at the
+   * first sample by definition, so it is always called out. */
+  function windowCoverage(item) {
+    const windowStats = item.window || {};
     const first = windowStats.first_ts;
     const last = windowStats.last_ts;
     if (typeof first !== "number" || typeof last !== "number") {
       return { suffix: "", title: "Change over the selected window" };
     }
+    const local = item.points_source === "local";
     const days = (last - first) / 86400000;
     const rangeKey =
       state.payload && state.payload.range
         ? state.payload.range.key
         : state.range;
     const nominal = RANGE_NOMINAL_DAYS[rangeKey];
-    const truncated = typeof nominal === "number" && days < nominal - 30;
+    const truncated = local || (typeof nominal === "number" && days < nominal - 30);
     return {
       suffix:
         rangeKey === "max" || truncated
@@ -372,7 +406,12 @@
         formatDateTime(last, false) +
         " (" +
         Math.round(days) +
-        " days covered)",
+        " days covered)" +
+        (local
+          ? "\nThe upstream chart endpoint is closed to anonymous clients, so " +
+            "this line is drawn from the price samples this dashboard recorded " +
+            "itself."
+          : ""),
     };
   }
 
@@ -448,6 +487,7 @@
           wait +
           " min.";
       }
+      if (withdrawn) message += recordedNote();
       setNotice(message, "warn");
     } else if (payload.degraded) {
       const failed = Array.isArray(payload.errors) ? payload.errors.length : 0;
@@ -520,6 +560,18 @@
       chip.title = "Served from the local cache";
       chips.append(chip);
     }
+    if (item.points_source === "local") {
+      // Not a warning: the upstream chart endpoint answers 429 to anonymous
+      // callers, so the line is built from the samples recorded on each poll.
+      const since = historySince();
+      const chip = el("span", "chip chip-local", "local history");
+      chip.title =
+        "The upstream chart endpoint is closed to anonymous clients, so this " +
+        "line is drawn from the price samples this dashboard recorded itself" +
+        (since ? " since " + since : "") +
+        ".";
+      chips.append(chip);
+    }
     if (Array.isArray(item.errors) && item.errors.length) {
       const count = item.errors.length;
       const chip = el(
@@ -555,7 +607,22 @@
     const wrap = el("div", "chart-wrap");
     const points = Array.isArray(item.points) ? item.points : [];
     if (points.length < 2) {
-      wrap.append(el("p", "chart-empty", "No chart data"));
+      const history = historyInfo();
+      let text = "No chart data";
+      let hint = "The upstream source returned no series for this window.";
+      if (history.enabled === false) {
+        hint = "Chart history recording is disabled (MARKETS_HISTORY_ENABLED=0).";
+      } else if (history.writable) {
+        // The line is built from the samples this service records, so a fresh
+        // deployment legitimately has nothing to draw yet.
+        text = "Recording history \u2014 no line yet";
+        hint = history.samples
+          ? "The recorded series is still shorter than this window; it grows with every quote poll."
+          : "The first sample is written by the next successful price poll (one every few minutes).";
+      }
+      const empty = el("p", "chart-empty", text);
+      empty.title = hint;
+      wrap.append(empty);
     } else {
       const canvas = document.createElement("canvas");
       canvas.dataset.chartId = item.id;
@@ -575,7 +642,7 @@
     if (item.window && typeof item.window.change_pct === "number") {
       const pct = item.window.change_pct;
       const cls = pct > 0 ? "up" : pct < 0 ? "down" : "flat";
-      const coverage = windowCoverage(item.window);
+      const coverage = windowCoverage(item);
       const text =
         rangeLabel() +
         " " +

@@ -647,6 +647,7 @@ services:
     environment:
       - MARKETS_PORT=8080
       - MARKETS_CACHE_DIR=/tmp/markets-cache
+      - MARKETS_STATE_DIR=/state
     labels:
       - traefik.enable=true
       - traefik.http.routers.markets.rule=Host(`${MARKETS_DOMAIN:-markets.${STREAMING_DOMAIN:?Streaming domain not set}}`)
@@ -665,6 +666,11 @@ services:
     tmpfs:
       - /tmp/markets-cache:rw,nosuid,nodev,size=16m,mode=0700,uid=10001,gid=10001
     user: 10001:10001
+    volumes:
+      - source: ${MARKETS_STATE_DIR:-/mnt/disk1/markets}
+        target: /state
+        type: volume
+        volume: {}
   nextcloud-app:
     container_name: nextcloud-app
     depends_on:

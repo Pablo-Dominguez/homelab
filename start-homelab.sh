@@ -30,9 +30,11 @@ Assistant's HTTP store trusts Traefik's X-Forwarded-For (it writes the stable
 slot if not, stopping the container first), the Nextcloud data root exists and
 is writable/searchable by www-data (uid 33), the AdGuard conf/work trees are
 owned by uid 1000 (its container runs as user, so AdGuard's own config
-rewrites stay readable by git), and the baobab scan anchor (/srv/baobab) exists
-on the home filesystem holding only the bind-mount targets Docker creates. The
-script reports permission fixes; it does not chmod files.
+rewrites stay readable by git), the baobab scan anchor (/srv/baobab) exists
+on the home filesystem holding only the bind-mount targets Docker creates, and
+the markets state directory is writable by uid 10001 (warns only: the dashboard
+records its own chart history there because Onvista closed its chart endpoint).
+The script reports permission fixes; it does not chmod files.
 EOF
       exit 0 ;;
     *)
@@ -380,7 +382,30 @@ if ! (( (8#$NC_MODE & 0700) == 0700 )); then
   exit 1
 fi
 
-# 5. AdGuard Home writes adguard/conf/AdGuardHome.yaml and everything under
+# 5. Markets state directory. docker-compose.services.yml bind-mounts it at
+#    /state so the chart history the service records itself survives a restart
+#    (Onvista closed its chart endpoint to anonymous clients, so that history is
+#    the only line source left). The container runs as uid 10001 with cap_drop
+#    ALL -- no CAP_DAC_OVERRIDE -- so Docker creating the directory as root would
+#    leave recording permanently off (history.writable=false in /api/healthz and
+#    a "local history" chip that never appears). Warn instead of refusing: the
+#    dashboard still works without it, it just forgets its line. Value must match
+#    the default in the compose file; MARKETS_STATE_DIR in .env is the host path.
+MARKETS_STATE_DIR="$(env_value MARKETS_STATE_DIR)"
+MARKETS_STATE_DIR="${MARKETS_STATE_DIR:-/mnt/disk1/markets}"
+if [ ! -d "$MARKETS_STATE_DIR" ]; then
+  echo "WARNING: Markets state dir '$MARKETS_STATE_DIR' does not exist." >&2
+  echo "         Docker would create it as root, which the markets user (10001)" >&2
+  echo "         cannot write, so chart recording stays off and the charts stay" >&2
+  echo "         empty while Onvista keeps its chart endpoint closed. Create it:" >&2
+  echo "           sudo install -d -o 10001 -g 10001 -m 750 $MARKETS_STATE_DIR" >&2
+elif [ "$(stat -c %u -- "$MARKETS_STATE_DIR")" != "10001" ]; then
+  echo "WARNING: $MARKETS_STATE_DIR is owned by uid $(stat -c %u -- "$MARKETS_STATE_DIR")," >&2
+  echo "         not the markets user (10001). Chart history recording will be off." >&2
+  echo "         Fix it with: sudo chown -R 10001:10001 $MARKETS_STATE_DIR" >&2
+fi
+
+# 6. AdGuard Home writes adguard/conf/AdGuardHome.yaml and everything under
 #    adguard/work as the container user. docker-compose.home.yml runs it as uid
 #    1000 (user) because AdGuard saves through renameio — temp file in the same
 #    directory, chmod 0600, rename — so as root every save produced a brand-new
@@ -433,7 +458,7 @@ if [ -e "$ADGUARD_CONF_FILE" ]; then
   fi
 fi
 
-# 6. baobab scan anchor. docker-compose.home.yml bind-mounts a host directory
+# 7. baobab scan anchor. docker-compose.home.yml bind-mounts a host directory
 #    at /storage, with the 12 curated home trees and the data/log paths below it.
 #    baobab's scanner drops children whose st_dev differs from the *scan root's*
 #    device unless the scan was started with --all-file-systems
@@ -499,7 +524,7 @@ check_anchor_children "$BAOBAB_ANCHOR_DIR/home" \
   Videos Documents Downloads Pictures Music Public Desktop "Calibre Library" \
   snap .cache .vscode .vscode-server
 
-# 7. Merge all files into a single backup file. Write atomically so an
+# 8. Merge all files into a single backup file. Write atomically so an
 #    interrupted/failed config render cannot truncate the existing generated file.
 echo "Merging compose files into docker-compose.full.yml..."
 FULL_COMPOSE_TMP="$(mktemp "$REPO_ROOT/docker-compose.full.yml.tmp.XXXXXX")"
@@ -518,7 +543,7 @@ fi
 mv -f -- "$FULL_COMPOSE_TMP" docker-compose.full.yml
 FULL_COMPOSE_TMP=""
 
-# 8. Pull images for registry-backed services.
+# 9. Pull images for registry-backed services.
 #    --ignore-buildable skips `stremio` (image: my-stremio-amd:latest, built
 #    locally from ./Dockerfile), so we never try to fetch an image that only
 #    exists on this host; `up` below (re)builds it when it is missing.
@@ -533,7 +558,7 @@ else
   echo "Skipping image pull (--no-pull)."
 fi
 
-# 9. Start the homelab. Pulling was handled explicitly above; never retry
+# 10. Start the homelab. Pulling was handled explicitly above; never retry
 #    registry requests during `up` (especially after a partial pull failure).
 #    --remove-orphans also stops containers whose service was renamed or
 #    deleted from the split compose files; without it they keep running
@@ -541,7 +566,7 @@ fi
 echo "Starting homelab..."
 docker compose "${HOMELAB_COMPOSE_ARGS[@]}" up -d --pull never --remove-orphans
 
-# 10. Prune dangling images. Re-pulling a moving tag (e.g. :latest) or rebuilding
+# 11. Prune dangling images. Re-pulling a moving tag (e.g. :latest) or rebuilding
 #    `stremio` untags the previous image, and those accumulate over time.
 #    Only dangling images are removed: images still referenced by a container
 #    (including the ones just (re)created) and unused-but-tagged images are

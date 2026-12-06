@@ -75,6 +75,12 @@ def _env_float(name: str, default: float, minimum: float = 0.0) -> float:
 
 CONFIG_PATH = Path(_env_str("MARKETS_CONFIG", str(BASE_DIR / "instruments.json")))
 CACHE_DIR = Path(_env_str("MARKETS_CACHE_DIR", str(BASE_DIR / "cache")))
+# Where the chart history this service records itself is kept (see HistoryStore).
+# The container's tmpfs cache is the fallback, so a bare `python server.py` and a
+# deployment without a bind mount both work -- they just forget the line on a
+# restart.  docker-compose.services.yml points it at /state, a bind mount on the
+# data drive, which is what makes the series outlive a container.
+STATE_DIR_ENV = _env_str("MARKETS_STATE_DIR", "")
 BIND_ADDRESS = _env_str("MARKETS_BIND", "0.0.0.0")
 LISTEN_PORT = _env_int("MARKETS_PORT", 8080, 1)
 PREFER_IPV4 = _env_str("MARKETS_PREFER_IPV4", "1").strip().lower() not in {
@@ -88,6 +94,24 @@ UPSTREAM_WORKERS = _env_int("MARKETS_UPSTREAM_WORKERS", 8, 1)
 UPSTREAM_MIN_INTERVAL = _env_float("MARKETS_UPSTREAM_MIN_INTERVAL", 0.10, 0.0)
 REQUEST_DEADLINE = _env_float("MARKETS_REQUEST_DEADLINE", 20.0, 1.0)
 QUOTE_TTL = _env_int("MARKETS_QUOTE_TTL", 300, 30)
+# Onvista closed simple_chart_history to anonymous callers on 2026-12-04, so the
+# history this dashboard can still rely on is the history it records itself:
+# every successful quote poll appends one sample per instrument (HistoryStore).
+# The interval decides how densely that line is sampled -- it is deliberately not
+# shorter than QUOTE_TTL, because a new sample needs a new quote to exist.
+HISTORY_ENABLED = _env_str("MARKETS_HISTORY_ENABLED", "1").strip().lower() not in {
+    "0",
+    "false",
+    "no",
+    "off",
+}
+HISTORY_MIN_INTERVAL = _env_float("MARKETS_HISTORY_MIN_INTERVAL", 240.0, 30.0)
+# Compaction keeps 7 days at full resolution, four months hourly and everything
+# older daily: about 5k samples per instrument per year instead of 130k, so a
+# file that is appended to forever still stays in the tens of kilobytes.
+HISTORY_FULL_RESOLUTION = 7 * 86400
+HISTORY_HOURLY_UNTIL = 120 * 86400
+HISTORY_COMPACT_INTERVAL = 86400.0
 MAX_UPSTREAM_BYTES = _env_int("MARKETS_MAX_UPSTREAM_BYTES", 8 * 1024 * 1024, 1024)
 CACHE_RETRY_AFTER_FAILURE = 30
 CACHE_RETRY_AFTER_PARTIAL = 60
@@ -151,13 +175,15 @@ DEFAULT_RANGE = "1m"
 # that is 15 min old at its right edge is fine, ten extra requests every five
 # minutes per open dashboard is what closed the quota in the first place.
 RANGES: dict[str, dict[str, Any]] = {
-    "1w": {"label": "1W", "upstream": "W1", "ttl": 900},
-    "1m": {"label": "1M", "upstream": "M1", "ttl": 900},
-    "3m": {"label": "3M", "upstream": "M3", "ttl": 1800},
-    "6m": {"label": "6M", "upstream": "M6", "ttl": 1800},
-    "1y": {"label": "1Y", "upstream": "Y1", "ttl": 1800},
-    "5y": {"label": "5Y", "upstream": "Y5", "ttl": 3600},
-    "max": {"label": "MAX", "upstream": "MAX", "ttl": 3600},
+    "1w": {"label": "1W", "upstream": "W1", "ttl": 900, "seconds": 7 * 86400},
+    "1m": {"label": "1M", "upstream": "M1", "ttl": 900, "seconds": 28 * 86400},
+    "3m": {"label": "3M", "upstream": "M3", "ttl": 1800, "seconds": 91 * 86400},
+    "6m": {"label": "6M", "upstream": "M6", "ttl": 1800, "seconds": 182 * 86400},
+    "1y": {"label": "1Y", "upstream": "Y1", "ttl": 1800, "seconds": 365 * 86400},
+    "5y": {"label": "5Y", "upstream": "Y5", "ttl": 3600, "seconds": 1826 * 86400},
+    # `seconds` is the window used to pick the samples recorded here (see
+    # HistoryStore); MAX has none, so it means "every sample we have".
+    "max": {"label": "MAX", "upstream": "MAX", "ttl": 3600, "seconds": None},
 }
 
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -446,6 +472,25 @@ def merge_quote(
     elif timestamp == merged[-1][0]:
         merged[-1][1] = last
     return merged
+
+
+def merge_samples(
+    points: Iterable[Iterable[float]], samples: Iterable[Iterable[float]]
+) -> list[list[float]]:
+    """Union of an upstream series and the samples recorded here.
+
+    The samples win on a shared timestamp: they are the value this service
+    actually observed, which is also what the card shows as "last".  Upstream
+    points keep the older part of the line that was recorded before this
+    deployment existed.
+    """
+
+    merged: dict[int, float] = {}
+    for point in points:
+        merged[int(point[0])] = float(point[1])
+    for point in samples:
+        merged[int(point[0])] = float(point[1])
+    return [[stamp, merged[stamp]] for stamp in sorted(merged)]
 
 
 def quote_from_payload(payload: Any, instrument: Instrument) -> dict[str, Any]:
@@ -1166,6 +1211,295 @@ class DiskCache:
             except OSError as exc:
                 LOG.warning("could not write cache %s: %s", key, exc)
 
+class HistoryStore:
+    """Append-only price samples that this service records from its own quotes.
+
+    Onvista closed ``simple_chart_history`` to anonymous callers on 2026-12-04 --
+    every range, three independent networks, with and without ``Referer``/
+    ``X-ov-token``/cookies -- while ``quote`` kept answering.  That leaves exactly
+    one source for a chart line: the history recorded here.  Each successful
+    quote poll appends one ``[epoch_ms, last]`` sample per instrument, and the
+    dashboard draws its line from those samples whenever the upstream series is
+    missing or stale.
+
+    One JSON object per line, one file per instrument (``<id>.jsonl``)::
+
+        {"t":1794500479000,"v":25.5}
+
+    A missing or read-only directory is not fatal: recording turns itself off and
+    the dashboard falls back to whatever the upstream still answers.
+    """
+
+    def __init__(self, directory: Path, enabled: bool | None = None) -> None:
+        self.directory = Path(directory) / "history"
+        self.enabled = HISTORY_ENABLED if enabled is None else bool(enabled)
+        self.writable = False
+        self._lock = threading.Lock()
+        # Newest sample timestamp per instrument, so a closed market (the quote
+        # timestamp stops moving) cannot append the same instant twice.
+        self._last_stamp: dict[str, int] = {}
+        # Parsed file per instrument, keyed by (mtime_ns, size): a dashboard
+        # build must not re-parse ten files nobody has appended to.
+        self._loaded: dict[str, tuple[int, int, list[list[float]]]] = {}
+        self._stats: dict[str, Any] = {}
+        self._stats_at = 0.0
+        self._compacted_at = 0.0
+        if not self.enabled:
+            LOG.info("chart history recording disabled (MARKETS_HISTORY_ENABLED=0)")
+            return
+        try:
+            self.directory.mkdir(parents=True, exist_ok=True)
+            probe = self.directory / ".write-probe"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink()
+            self.writable = True
+            LOG.info("recording chart history in %s", self.directory)
+        except OSError as exc:
+            LOG.warning(
+                "history directory %s is not writable (%s); charts keep using the "
+                "upstream series only",
+                self.directory,
+                exc,
+            )
+
+    # -- files ------------------------------------------------------------
+
+    def path(self, item_id: str) -> Path | None:
+        if not ID_RE.match(item_id):
+            return None
+        return self.directory / f"{item_id}.jsonl"
+
+    @staticmethod
+    def _parse_line(line: str) -> list[float] | None:
+        try:
+            record = json.loads(line)
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+            return None
+        if not isinstance(record, dict):
+            return None
+        stamp = parse_time(record.get("t"))
+        value = _as_float(record.get("v"))
+        if stamp is None or value is None:
+            return None
+        return [stamp, value]
+
+    def _read(self, path: Path) -> list[list[float]]:
+        deduped: dict[int, float] = {}
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as handle:
+                for line in handle:
+                    point = self._parse_line(line)
+                    if point is not None:
+                        deduped[int(point[0])] = point[1]
+        except OSError as exc:
+            LOG.warning("could not read %s: %s", path, exc)
+            return []
+        return [[stamp, deduped[stamp]] for stamp in sorted(deduped)]
+
+    def _last_line_stamp(self, path: Path) -> int | None:
+        """Newest timestamp on disk, read from the tail of the file only."""
+
+        try:
+            with path.open("rb") as handle:
+                handle.seek(0, os.SEEK_END)
+                size = handle.tell()
+                handle.seek(max(0, size - 256))
+                tail = handle.read().decode("utf-8", "replace")
+        except OSError:
+            return None
+        for line in reversed(tail.splitlines()):
+            point = self._parse_line(line)
+            if point is not None:
+                return int(point[0])
+        return None
+
+    # -- recording --------------------------------------------------------
+
+    def append(self, samples: Mapping[str, tuple[int, float]]) -> int:
+        """Append one sample per instrument; returns the number of lines written."""
+
+        if not self.writable or not samples:
+            return 0
+        written = 0
+        with self._lock:
+            for item_id, sample in samples.items():
+                path = self.path(item_id)
+                if path is None:
+                    continue
+                stamp = parse_time(sample[0])
+                value = _as_float(sample[1])
+                if stamp is None or value is None:
+                    continue
+                if item_id not in self._last_stamp:
+                    self._last_stamp[item_id] = self._last_line_stamp(path) or 0
+                if stamp <= self._last_stamp[item_id]:
+                    # The market is closed and the quote timestamp has not moved:
+                    # a second sample at the same instant would only add a
+                    # duplicate point to the line.
+                    continue
+                line = json.dumps({"t": stamp, "v": value}, separators=(",", ":"))
+                try:
+                    with path.open("a", encoding="utf-8") as handle:
+                        handle.write(line + "\n")
+                except OSError as exc:
+                    LOG.warning("could not append to %s: %s", path, exc)
+                    break
+                self._last_stamp[item_id] = stamp
+                self._loaded.pop(item_id, None)
+                self._stats_at = 0.0
+                written += 1
+        return written
+
+    def load(self, item_id: str, since_ms: int | None = None) -> list[list[float]]:
+        """Recorded samples for one instrument, oldest first."""
+
+        if not self.enabled:
+            return []
+        path = self.path(item_id)
+        if path is None:
+            return []
+        try:
+            info = path.stat()
+        except OSError:
+            return []
+        key = (info.st_mtime_ns, info.st_size)
+        with self._lock:
+            cached = self._loaded.get(item_id)
+        if cached is None or cached[0] != key[0] or cached[1] != key[1]:
+            points = self._read(path)
+            with self._lock:
+                cached = self._loaded[item_id] = (key[0], key[1], points)
+        points = cached[2]
+        if since_ms is None:
+            return [list(point) for point in points]
+        return [list(point) for point in points if point[0] >= since_ms]
+
+    # -- housekeeping -----------------------------------------------------
+
+    @staticmethod
+    def _bucket(stamp_ms: int, now: float) -> int:
+        age = now - stamp_ms / 1000.0
+        if age <= HISTORY_FULL_RESOLUTION:
+            return stamp_ms
+        if age <= HISTORY_HOURLY_UNTIL:
+            return stamp_ms // 3600000
+        return stamp_ms // 86400000
+
+    @classmethod
+    def _downsample(cls, points: list[list[float]], now: float) -> list[list[float]]:
+        """Keep the newest sample of every bucket in the older part of a line."""
+
+        kept: list[list[float]] = []
+        previous: int | None = None
+        for point in reversed(points):
+            bucket = cls._bucket(int(point[0]), now)
+            if previous is None or bucket != previous:
+                kept.append(point)
+                previous = bucket
+        kept.reverse()
+        return kept
+
+    def compact(self, now: float | None = None) -> bool:
+        """Downsample the old part of every file; True when one was rewritten."""
+
+        if not self.writable:
+            return False
+        current = time.time() if now is None else now
+        rewritten = False
+        with self._lock:
+            for path in sorted(self.directory.glob("*.jsonl")):
+                points = self._read(path)
+                if len(points) < 3:
+                    continue
+                kept = self._downsample(points, current)
+                if len(kept) == len(points):
+                    continue
+                temp_name = ""
+                try:
+                    handle_fd, temp_name = tempfile.mkstemp(
+                        prefix=f".{path.stem}.", suffix=".tmp", dir=self.directory
+                    )
+                    with os.fdopen(handle_fd, "w", encoding="utf-8") as handle:
+                        for stamp, value in kept:
+                            line = json.dumps(
+                                {"t": int(stamp), "v": value}, separators=(",", ":")
+                            )
+                            handle.write(line + "\n")
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    os.replace(temp_name, path)
+                except OSError as exc:
+                    LOG.warning("could not compact %s: %s", path, exc)
+                    if temp_name:
+                        try:
+                            os.unlink(temp_name)
+                        except OSError:
+                            pass
+                    continue
+                self._loaded.pop(path.stem, None)
+                self._last_stamp.pop(path.stem, None)
+                rewritten = True
+            self._compacted_at = current
+            self._stats_at = 0.0
+        if rewritten:
+            LOG.info("compacted the recorded history in %s", self.directory)
+        return rewritten
+
+    def maybe_compact(self, now: float | None = None) -> None:
+        current = time.time() if now is None else now
+        if current - self._compacted_at < HISTORY_COMPACT_INTERVAL:
+            return
+        try:
+            self.compact(current)
+        except OSError as exc:  # housekeeping must never break a poll
+            LOG.warning("could not compact the recorded history: %s", exc)
+
+    # -- reporting --------------------------------------------------------
+
+    def _count(self) -> dict[str, Any]:
+        instruments = 0
+        samples = 0
+        first: int | None = None
+        for path in sorted(self.directory.glob("*.jsonl")):
+            points = self._read(path)
+            if not points:
+                continue
+            instruments += 1
+            samples += len(points)
+            if first is None or points[0][0] < first:
+                first = int(points[0][0])
+        return {
+            "enabled": True,
+            "writable": self.writable,
+            "directory": str(self.directory),
+            "instruments": instruments,
+            "samples": samples,
+            "stored_since": iso_utc(first),
+            "compacted_at": (
+                iso_utc(int(self._compacted_at * 1000)) if self._compacted_at else None
+            ),
+        }
+
+    def stats(self) -> dict[str, Any]:
+        """What /api/dashboard and /api/healthz report about the recording."""
+
+        if not self.enabled:
+            return {
+                "enabled": False,
+                "writable": False,
+                "directory": str(self.directory),
+                "instruments": 0,
+                "samples": 0,
+                "stored_since": None,
+                "compacted_at": None,
+            }
+        now = time.monotonic()
+        with self._lock:
+            if not self._stats or now - self._stats_at > 60.0:
+                self._stats = self._count()
+                self._stats_at = now
+            return dict(self._stats)
+
 @dataclass
 class Snapshot:
     value: dict[str, Any] = field(default_factory=dict)
@@ -1231,9 +1565,21 @@ def downsample(points: list[list[float]], limit: int) -> list[list[float]]:
 class MarketData:
     """Caches quotes and one chart series per range, with stale-while-error."""
 
-    def __init__(self, config: DashboardConfig, cache: DiskCache) -> None:
+    def __init__(
+        self,
+        config: DashboardConfig,
+        cache: DiskCache,
+        history: "HistoryStore | None" = None,
+    ) -> None:
         self.config = config
         self.cache = cache
+        # Default state directory: MARKETS_STATE_DIR when set (the container's
+        # /state bind mount), else the cache directory, so a bare run and the
+        # tests stay inside their own temporary directory.
+        self.history = history if history is not None else HistoryStore(
+            Path(STATE_DIR_ENV) if STATE_DIR_ENV else cache.directory
+        )
+        self._last_sample = 0.0
         self.executor = ThreadPoolExecutor(
             max_workers=UPSTREAM_WORKERS, thread_name_prefix="onvista"
         )
@@ -1325,6 +1671,32 @@ class MarketData:
 
     # -- quotes -----------------------------------------------------------
 
+    def _record_samples(self, quotes: Mapping[str, Any]) -> None:
+        """Keep the chart history this service can call its own.
+
+        Called from the quote poll: those are the only values that still flow
+        while Onvista keeps its history endpoint shut.  The sample timestamp is
+        the quote's own (``datetimeLast``), not the fetch time, so a line built
+        from it matches the "as of" the card shows.
+        """
+
+        if not quotes:
+            return
+        now = time.monotonic()
+        if now - self._last_sample < HISTORY_MIN_INTERVAL:
+            return
+        samples: dict[str, tuple[int, float]] = {}
+        fallback = now_ms()
+        for item_id, record in quotes.items():
+            value = _as_float(record.get("last"))
+            if value is None:
+                continue
+            stamp = parse_time(record.get("ts")) or fallback
+            samples[item_id] = (stamp, value)
+        if self.history.append(samples):
+            self._last_sample = now
+            self.history.maybe_compact()
+
     def get_quotes(
         self, force: bool = False
     ) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
@@ -1378,6 +1750,7 @@ class MarketData:
                 },
             )
             self._record_errors("quote", errors)
+            self._record_samples(results)
             return snapshot.value, list(errors), snapshot.stale
 
     @staticmethod
@@ -1396,6 +1769,16 @@ class MarketData:
         return [[timestamp, deduped[timestamp]] for timestamp in sorted(deduped)]
 
     # -- chart series -----------------------------------------------------
+
+    @staticmethod
+    def _range_start_ms(range_key: str) -> int | None:
+        """First moment a range covers, or None for MAX ("everything stored")."""
+
+        seconds = RANGES[range_key].get("seconds")
+        return now_ms() - int(float(seconds) * 1000) if seconds else None
+
+    def _local_points(self, item_id: str, range_key: str) -> list[list[float]]:
+        return self.history.load(item_id, self._range_start_ms(range_key))
 
     def get_series(
         self, range_key: str, force: bool = False
@@ -1512,11 +1895,24 @@ class MarketData:
         ) = self._collect(range_key, force)
 
         instruments: dict[str, Any] = {}
+        local_used = False
         for item_id, instrument in self.config.instruments.items():
             quote = quotes.get(item_id) or {}
             history = series.get(item_id) or {}
-            points = self._normalise_points(history.get("points"))
+            upstream_points = self._normalise_points(history.get("points"))
+            samples = self._local_points(item_id, range_key)
+            # Upstream series first, then the samples recorded here: Onvista shut
+            # its chart endpoint to anonymous callers, so this line is what keeps
+            # a chart moving once the upstream part stops arriving.
+            points = merge_samples(upstream_points, samples)
             points = merge_quote(points, quote)
+            if len(upstream_points) >= 2 and not history.get("stale"):
+                points_source = "upstream"
+            elif len(samples) >= 2:
+                points_source = "local"
+                local_used = True
+            else:
+                points_source = "none"
             window = window_stats(points)
             chart_points = downsample(
                 points, RANGE_POINT_LIMITS.get(range_key, 600)
@@ -1582,6 +1978,10 @@ class MarketData:
                 "last": last_value,
                 "as_of": as_of,
                 "points": chart_points,
+                # "upstream" = the line is Onvista's series; "local" = it is drawn
+                # from the samples this service recorded itself (the chart
+                # endpoint is closed); "none" = nothing to draw yet.
+                "points_source": points_source,
                 "window": window,
                 "quote": quote_block,
                 "stale": series_stale
@@ -1656,6 +2056,10 @@ class MarketData:
                 "stale": stale_count,
                 "errors": len(all_errors),
             },
+            # What the chart lines are drawn from.  Onvista closed its history
+            # endpoint to anonymous callers, so "local" is the normal state now:
+            # the line comes from the samples this service recorded itself.
+            "history": {**self.history.stats(), "used": local_used},
             "cache": {
                 "writable": self.cache.writable,
                 "quotes_fetched_at": iso_utc(
@@ -1725,6 +2129,9 @@ class MarketData:
                 "writable": self.cache.writable,
                 "directory": str(self.cache.directory),
             },
+            # The recorded history is a data source now, not an extra: if this
+            # says writable=false the charts have no source of their own left.
+            "history": self.history.stats(),
             "last_errors": [
                 {key: value for key, value in error.items() if not key.startswith("_")}
                 for error in recent[-5:]
@@ -1733,6 +2140,9 @@ class MarketData:
 
     def prefetch(self) -> None:
         try:
+            # Compaction happens here as well as after a poll, so a container
+            # that is restarted often still trims its files once a day.
+            self.history.maybe_compact()
             self.get_quotes(False)
             self.get_series(DEFAULT_RANGE, False)
             LOG.info("initial data ready")
@@ -2049,6 +2459,11 @@ Environment:
                               (default: 1)
   MARKETS_REQUEST_DEADLINE    max seconds a dashboard build waits for upstream (default: 20)
   MARKETS_QUOTE_TTL           quote cache lifetime in seconds (default: 300)
+  MARKETS_STATE_DIR           directory for the chart history this service
+                              records itself (default: MARKETS_CACHE_DIR, i.e.
+                              the tmpfs; the compose file mounts /state here)
+  MARKETS_HISTORY_ENABLED     1 (default) or 0 to stop recording that history
+  MARKETS_HISTORY_MIN_INTERVAL  seconds between two recorded samples (default: 240)
   MARKETS_LOG_LEVEL           DEBUG, INFO (default), WARNING, ...
 """
 
@@ -2132,13 +2547,14 @@ def main(argv: list[str] | None = None) -> int:
     ).start()
 
     LOG.info(
-        "%s %s listening on http://%s:%s (config=%s cache=%s)",
+        "%s %s listening on http://%s:%s (config=%s cache=%s state=%s)",
         SERVICE_NAME,
         VERSION,
         BIND_ADDRESS,
         LISTEN_PORT,
         CONFIG_PATH,
         CACHE_DIR,
+        data.history.directory,
     )
     try:
         server.serve_forever(poll_interval=0.5)
