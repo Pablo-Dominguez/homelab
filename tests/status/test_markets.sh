@@ -107,6 +107,27 @@ print(data['status'], data['instruments'], data['cache']['directory'])
             log_fail "/api/healthz probe failed (got '${probe_health:-no output}')" ;;
     esac
 
+    # The dashboard payload must say *how many* 429s in a row back a pause: one
+    # is a busy endpoint, several mean the endpoint is closed to this client
+    # (Onvista shut its history API to anonymous callers on 2026-12-04) and the
+    # banner has to word it that way instead of promising a next attempt.
+    probe_dashboard="$(docker_exec "markets" python -c "
+import json
+import urllib.request
+
+data = json.load(urllib.request.urlopen('http://127.0.0.1:8080/api/dashboard?range=1m', timeout=8))
+blocks = data.get('rate_limited_blocks')
+assert isinstance(blocks, int), blocks
+assert blocks == 0 or data.get('rate_limited') is True, (blocks, data.get('rate_limited'))
+print('blocks', blocks)
+" 2>/dev/null)"
+    case "$probe_dashboard" in
+        "blocks "*)
+            log_pass "/api/dashboard reports the 429 streak ($probe_dashboard)" ;;
+        *)
+            log_fail "/api/dashboard streak probe failed (got '${probe_dashboard:-no output}')" ;;
+    esac
+
     # A bad range must be a 400 listing the valid windows — never a silent
     # fallback to DEFAULT_RANGE (that would show the wrong chart with no hint).
     probe_range="$(docker_exec "markets" python -c "

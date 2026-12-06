@@ -419,15 +419,36 @@
         1,
         Math.round((Number(payload.upstream_retry_in_seconds) || 0) / 60)
       );
-      setNotice(
-        (forbidden
-          ? "The upstream source is refusing this client (HTTP 403)"
-          : "The upstream source is rate-limiting " + what + " (HTTP 429)") +
+      // A 429 that survives cooldown after cooldown is not a busy endpoint. An
+      // endpoint closed to anonymous clients (Onvista's history API did that on
+      // 2026-12-04) keeps answering 429 until the vendor reopens it, so "next
+      // attempt in N min" would promise a recovery that never comes. Only the
+      // series scope can sit in that state while the price cards keep working.
+      const blocks = Number(payload.rate_limited_blocks) || 0;
+      const withdrawn =
+        !forbidden && blocks >= 3 && scopes.length === 1 && scopes[0] === "series";
+      let message;
+      if (withdrawn) {
+        message =
+          "The upstream source has answered HTTP 429 for " +
+          what +
+          " " +
+          blocks +
+          " times in a row, so it is closed rather than busy \u2014 this " +
+          "cannot be cleared from this dashboard. Price cards keep " +
+          "updating; the next probe is in about " +
+          wait +
+          " min.";
+      } else {
+        message =
+          (forbidden
+            ? "The upstream source is refusing this client (HTTP 403)"
+            : "The upstream source is rate-limiting " + what + " (HTTP 429)") +
           " \u2014 cached values are shown. Next attempt in about " +
           wait +
-          " min.",
-        "warn"
-      );
+          " min.";
+      }
+      setNotice(message, "warn");
     } else if (payload.degraded) {
       const failed = Array.isArray(payload.errors) ? payload.errors.length : 0;
       setNotice(

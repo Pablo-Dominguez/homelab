@@ -806,6 +806,27 @@ class UpstreamGates:
             return int(HTTPStatus.TOO_MANY_REQUESTS)
         return None
 
+    def pause_blocks(self) -> int:
+        """How many consecutive blocks back the current pause (0 = open).
+
+        One 429 is a busy endpoint and the cooldown is the answer.  A 429 that
+        comes back after every cooldown is something else: an endpoint that
+        answers *every* client with 429 -- Onvista closed ``simple_chart_history``
+        and ``eod_history`` to anonymous clients that way on 2026-12-04 -- stays
+        closed until the vendor reopens it, and no amount of local pacing
+        changes that.  The count is what lets the UI stop promising a "next
+        attempt" that cannot succeed.
+        """
+
+        if self._host.remaining() > 0:
+            return int(self._host.state()["consecutive_blocks"])
+        streaks = [
+            int(gate.state()["consecutive_blocks"])
+            for gate in self._gates.values()
+            if gate.remaining() > 0
+        ]
+        return max(streaks) if streaks else 0
+
     def pace_factor(self) -> float:
         """Request-spacing multiplier: >1 for a while after a cooldown.
 
@@ -1623,6 +1644,9 @@ class MarketData:
             # 403 means the whole client is refused (all scopes are paused), 429
             # means the named scopes are throttled; the UI words them differently.
             "rate_limited_status": _UPSTREAM_GATES.pause_status(),
+            # 1 block = a busy endpoint; several in a row = an endpoint that is
+            # closed to this client, which the UI words differently.
+            "rate_limited_blocks": _UPSTREAM_GATES.pause_blocks(),
             "upstream_retry_in_seconds": upstream_retry_in,
             "stale": stale_count > 0,
             "errors": all_errors,

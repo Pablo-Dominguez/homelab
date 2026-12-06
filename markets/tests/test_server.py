@@ -273,6 +273,39 @@ gate.note_success()
 gate._until = 0.0
 check("gate resets after a success", gate.block() == 60.0)
 
+# A 429 that comes back after every cooldown is not a busy endpoint but one
+# that is closed to this client (Onvista's history API answered every anonymous
+# caller with 429 from 2026-12-04 on), so the count travels to the UI: one block
+# is "rate-limiting", several are "closed rather than busy".
+streak_gates = server.UpstreamGates(("quotes", "series"), 60.0, 240.0)
+check("an open gate reports no blocks", streak_gates.pause_blocks() == 0)
+streak_gates.block("series")
+check(
+    "one block is reported as one",
+    streak_gates.pause_blocks() == 1,
+    streak_gates.pause_blocks(),
+)
+for expected in (2, 3):
+    streak_gates.gate("series")._until = 0.0  # pretend the window expired
+    streak_gates.block("series")
+    check(
+        f"{expected} blocks in a row are counted",
+        streak_gates.pause_blocks() == expected,
+        streak_gates.pause_blocks(),
+    )
+streak_gates.note_success("series")
+check(
+    "a success clears the block count",
+    streak_gates.pause_blocks() == 0,
+    streak_gates.pause_blocks(),
+)
+streak_gates.block_host()
+check(
+    "a host-wide 403 counts as one block",
+    streak_gates.pause_blocks() == 1,
+    streak_gates.pause_blocks(),
+)
+
 floor_gate = server.RateLimitGate(60.0, 3600.0)
 check("Retry-After is a floor", floor_gate.block(300.0) == 300.0)
 
@@ -325,6 +358,11 @@ try:
                 "a throttled endpoint is reported as a 429",
                 payload["rate_limited_status"] == 429,
                 payload["rate_limited_status"],
+            )
+            check(
+                "a single 429 is not reported as a closed endpoint",
+                payload["rate_limited_blocks"] == 1,
+                payload["rate_limited_blocks"],
             )
             check(
                 "rate-limited errors are series errors",
@@ -662,6 +700,11 @@ try:
         server._UPSTREAM_GATES.pause_status() == 403,
     )
     check(
+        "a 403 pause reports one block",
+        server._UPSTREAM_GATES.pause_blocks() == 1,
+        server._UPSTREAM_GATES.pause_blocks(),
+    )
+    check(
         "healthz exposes the host gate",
         server._UPSTREAM_GATES.state()["host"]["rate_limited"] is True
         and server._UPSTREAM_GATES.state()["host"]["status"] == 403,
@@ -719,6 +762,11 @@ try:
                         for error in blocked_payload["errors"]
                     ),
                     blocked_payload["errors"][:1],
+                )
+                check(
+                    "a 403 payload carries the block count",
+                    blocked_payload["rate_limited_blocks"] == 1,
+                    blocked_payload["rate_limited_blocks"],
                 )
                 check(
                     "an empty cache behind a 403 answers 503",
