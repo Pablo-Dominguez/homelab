@@ -166,6 +166,12 @@ if [[ -z "$STEP" || "$STEP" == "price-fetcher" ]]; then
   echo "  [x] pip installs with --user into HOME=/tmp/price-fetcher (the image's"
   echo "      /root is unreadable for uid 1000), so the script is called by its"
   echo "      absolute path: /tmp/price-fetcher/.local/bin/pricehist"
+  echo "  [x] The loop lives in price-fetcher/fetch-prices.sh (bind-mounted"
+  echo "      read-only at /opt/price-fetcher), not in an inline sh -c: a bare"
+  echo "      'pricehist ... > prices.bean' truncated the ledger before the fetch,"
+  echo "      so one upstream 429 left an empty (gitignored) prices.bean. The"
+  echo "      script fetches into a temp file and renames it over prices.bean"
+  echo "      only when every symbol came back."
   echo "  [x] The chown 1000:1000 step is gone — the process already runs as user"
   echo ""
 fi

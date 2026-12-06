@@ -119,6 +119,18 @@ check_private_file "$REPO_ROOT/wireguard/wg0.json" 600 "WireGuard server/client 
 check_private_file "$REPO_ROOT/crowdsec/config/local_api_credentials.yaml" 600 "CrowdSec LAPI credentials"
 check_private_dir "$REPO_ROOT/traefik/logs" 700 "Traefik access-log"
 
+# price-fetcher bind-mounts ./price-fetcher read-only and runs fetch-prices.sh
+# from it. A missing script would let Docker create an empty bind source and the
+# container would crash-loop on `sh: can't open`; the script is also what keeps a
+# failed Yahoo fetch (HTTP 429 in bursts from this host) from emptying
+# bean_folder/prices.bean, which is gitignored and therefore unrecoverable.
+if [ ! -s "$REPO_ROOT/price-fetcher/fetch-prices.sh" ]; then
+  echo "ERROR: price-fetcher/fetch-prices.sh is missing or empty." >&2
+  echo "       docker-compose.services.yml mounts ./price-fetcher into the" >&2
+  echo "       price-fetcher container and runs that script." >&2
+  exit 1
+fi
+
 # Immich starts its Redis with --requirepass. Refuse to start without a
 # password so it cannot silently come up unauthenticated.
 if [ -z "$(env_value REDIS_PASSWORD)" ]; then

@@ -102,20 +102,16 @@ services:
       - HOME=/tmp/price-fetcher
     volumes:
       - ./bean_folder:/app/data
+      # The fetch loop itself (read-only: the container never edits it).
+      - ./price-fetcher:/opt/price-fetcher:ro
     restart: unless-stopped
     # No explicit networks block means it defaults to the standard 'default' network for outbound internet access
-    command: >
-      sh -c "
-      set -e;
-      mkdir -p /tmp/price-fetcher;
-      pip install --no-cache-dir --user pricehist &&
-      while true; do
-        echo 'Fetching latest investment prices from Yahoo Finance...';
-        /tmp/price-fetcher/.local/bin/pricehist fetch yahoo 0P0001XF40.F -s 2026-03-01 -o beancount --fmt-base MSCIG > /app/data/prices.bean;
-        /tmp/price-fetcher/.local/bin/pricehist fetch yahoo 0P0000XR9M.F -s 2026-03-01 -o beancount --fmt-base VSC >> /app/data/prices.bean;
-        /tmp/price-fetcher/.local/bin/pricehist fetch yahoo 0P00000RN9.F -s 2026-03-01 -o beancount --fmt-base VEU >> /app/data/prices.bean;
-
-        echo 'Fetch cycle finished. Sleeping for 24 hours...';
-        sleep 86400;
-      done
-      "
+    # The loop is a script, not a shell one-liner, because the old
+    # `pricehist ... > /app/data/prices.bean` truncated the ledger *before*
+    # asking Yahoo: one HTTP 429 (this host gets them in bursts) left an empty
+    # prices.bean -- which is gitignored, so unrecoverable -- and `set -e` sent
+    # the container into a restart loop that did it again.  fetch-prices.sh
+    # writes a temp file and renames it over prices.bean only when every symbol
+    # came back, keeps the old file otherwise, and retries instead of exiting;
+    # price-fetcher/tests/test_fetch_prices.sh pins exactly that.
+    command: ["sh", "/opt/price-fetcher/fetch-prices.sh"]

@@ -803,16 +803,9 @@ services:
         target: /data
         type: bind
   price-fetcher:
-    command: |-
-      sh -c " set -e; mkdir -p /tmp/price-fetcher; pip install --no-cache-dir --user pricehist && while true; do
-        echo 'Fetching latest investment prices from Yahoo Finance...';
-        /tmp/price-fetcher/.local/bin/pricehist fetch yahoo 0P0001XF40.F -s 2026-03-01 -o beancount --fmt-base MSCIG > /app/data/prices.bean;
-        /tmp/price-fetcher/.local/bin/pricehist fetch yahoo 0P0000XR9M.F -s 2026-03-01 -o beancount --fmt-base VSC >> /app/data/prices.bean;
-        /tmp/price-fetcher/.local/bin/pricehist fetch yahoo 0P00000RN9.F -s 2026-03-01 -o beancount --fmt-base VEU >> /app/data/prices.bean;
-
-        echo 'Fetch cycle finished. Sleeping for 24 hours...';
-        sleep 86400;
-      done "
+    command:
+      - sh
+      - /opt/price-fetcher/fetch-prices.sh
     container_name: price-fetcher
     environment:
       - HOME=/tmp/price-fetcher
@@ -826,6 +819,12 @@ services:
           create_host_path: true
         source: /home/user/Documents/homelab/bean_folder
         target: /app/data
+        type: bind
+      - bind:
+          create_host_path: true
+        read_only: true
+        source: /home/user/Documents/homelab/price-fetcher
+        target: /opt/price-fetcher
         type: bind
   socket-proxy:
     container_name: docker-socket-proxy
