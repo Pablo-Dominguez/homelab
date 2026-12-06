@@ -147,6 +147,11 @@ with tempfile.TemporaryDirectory() as tmp:
     check("dashboard last", world["last"] == 100.0, world["last"])
     check("dashboard quote", world["quote"]["change_pct"] is not None, world["quote"])
     check("dashboard points", len(world["points"]) >= 3, len(world["points"]))
+    check(
+        "an open chart endpoint is served as upstream history",
+        world["points_source"] == "upstream",
+        world["points_source"],
+    )
     check("dashboard not stale", world["stale"] is False and payload["stale"] is False)
     health = data.health()
     check("health ok", health["status"] == "ok" and health["ranges"]["1m"]["cached"])
@@ -833,6 +838,157 @@ finally:
     server.urllib.request.urlopen = original_urlopen
     server.TRANSIENT_BACKOFF = saved_backoff
     server._UPSTREAM_GATES.reset()
+
+
+# ---------------------------------------------------------------------------
+# Recorded chart history.  Onvista answers 429 to anonymous callers on its chart
+# endpoint, so HistoryStore (the samples written on every quote poll) is the
+# only line source left -- these checks cover the store itself and the fallback
+# path the dashboard takes when the upstream series never arrives.
+# ---------------------------------------------------------------------------
+check(
+    "every range declares a sample window",
+    all("seconds" in window for window in server.RANGES.values()),
+    sorted(server.RANGES),
+)
+check(
+    "merge_samples unions and prefers the recorded sample",
+    server.merge_samples([[1, 10.0], [2, 20.0]], [[2, 22.0], [3, 30.0]])
+    == [[1, 10.0], [2, 22.0], [3, 30.0]],
+)
+check("merge_samples keeps an upstream-only line", server.merge_samples([[1, 5.0]], []) == [[1, 5.0]])
+
+with tempfile.TemporaryDirectory() as tmp:
+    store = server.HistoryStore(Path(tmp))
+    check("history store is writable", store.writable is True, store.directory)
+    check("history rejects a path-traversal id", store.path("../etc/passwd") is None)
+    start = server.now_ms() - 600_000
+    check("history append writes a sample", store.append({"world": (start, 100.0)}) == 1)
+    check(
+        "history append skips a repeated instant",
+        store.append({"world": (start, 100.0)}) == 0,
+    )
+    store.append({"world": (start + 300_000, 101.0)})
+    store.append({"world": (start + 600_000, 102.0)})
+    expected = [[start, 100.0], [start + 300_000, 101.0], [start + 600_000, 102.0]]
+    loaded = store.load("world")
+    check("history load returns the samples in order", loaded == expected, loaded)
+    check(
+        "history load honours the window start",
+        store.load("world", start + 300_000) == expected[1:],
+        store.load("world", start + 300_000),
+    )
+    # A container killed mid-write leaves a partial line; that must be skipped
+    # rather than taking every chart down with a JSONDecodeError.
+    (store.directory / "bad.jsonl").write_text(
+        "not json\n{\"t\":%d,\"v\":7}\n" % start, encoding="utf-8"
+    )
+    check("history skips a malformed line", store.load("bad") == [[start, 7.0]], store.load("bad"))
+    stats = store.stats()
+    check(
+        "history stats count files and samples",
+        stats["instruments"] == 2 and stats["samples"] == 4,
+        stats,
+    )
+    check("history stats carry the first sample", isinstance(stats["stored_since"], str), stats)
+
+# Compaction: a week at full resolution, hourly for four months, daily beyond.
+with tempfile.TemporaryDirectory() as tmp:
+    store = server.HistoryStore(Path(tmp))
+    now_s = server.now_ms() / 1000.0
+    stamps = [int((now_s - age) * 1000) for age in range(30 * 86400, 0, -900)]
+    (store.directory / "world.jsonl").write_text(
+        "".join(json.dumps({"t": stamp, "v": 1.0}) + "\n" for stamp in stamps),
+        encoding="utf-8",
+    )
+    before = len(store.load("world"))
+    store.compact(now_s)
+    after = store.load("world")
+    week_ago = (now_s - server.HISTORY_FULL_RESOLUTION) * 1000
+    check("compaction thins the old part", len(after) < before, (before, len(after)))
+    check("compaction keeps the newest sample", after[-1][0] == stamps[-1], after[-1])
+    check(
+        "compaction keeps a week at full resolution",
+        [point[0] for point in after if point[0] >= week_ago]
+        == [stamp for stamp in stamps if stamp >= week_ago],
+        len(after),
+    )
+    older = [point for point in after if point[0] < week_ago]
+    check(
+        "compaction keeps one sample per hour in the older part",
+        len(older) == len({stamp // 3600000 for stamp in stamps if stamp < week_ago}),
+        len(older),
+    )
+
+with tempfile.TemporaryDirectory() as tmp:
+    off = server.HistoryStore(Path(tmp), enabled=False)
+    check("a disabled store writes nothing", off.append({"world": (server.now_ms(), 1.0)}) == 0)
+    check("a disabled store loads nothing", off.load("world") == [])
+    check("a disabled store reports itself", off.stats()["enabled"] is False, off.stats())
+
+# The dashboard has to draw a line from those samples when the chart endpoint is
+# closed: same 429 as 2026-12-04, quotes still answering.
+def closed_history(instrument, upstream_range):
+    raise server.UpstreamError("HTTP 429 (Too many requests)", status=429)
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    server._UPSTREAM_GATES.reset()
+    store = server.HistoryStore(Path(tmp) / "state")
+    recorded = server.now_ms()
+    for age in (900_000, 600_000, 300_000, 0):
+        store.append(
+            {
+                item_id: (recorded - age, 100.0 + age / 100000.0)
+                for item_id in config.instruments
+            }
+        )
+    data = server.MarketData(
+        config, server.DiskCache(Path(tmp) / "cache"), history=store
+    )
+    server.fetch_history = closed_history
+    # fetch_json opens the gate on the first 429; this fake bypasses it, so open
+    # the same gate by hand to reproduce the deployed state.
+    server._UPSTREAM_GATES.block("series", 600.0)
+    try:
+        payload, status = data.dashboard("1w")
+    finally:
+        server.fetch_history = fake_fetch_history
+        server._UPSTREAM_GATES.reset()
+    world = payload["instruments"]["world"]
+    check("a closed chart endpoint still answers 200", status == 200, status)
+    check(
+        "a closed chart endpoint is drawn from the recorded samples",
+        world["points_source"] == "local",
+        world["points_source"],
+    )
+    check(
+        "the recorded line has the samples plus the quote",
+        len(world["points"]) >= 4,
+        len(world["points"]),
+    )
+    check(
+        "the window change is measured on the recorded line",
+        isinstance(world["window"]["change_pct"], (int, float)),
+        world["window"],
+    )
+    check(
+        "the payload reports the recording",
+        payload["history"]["used"] is True
+        and payload["history"]["writable"] is True
+        and payload["history"]["instruments"] == len(config.instruments),
+        payload["history"],
+    )
+    check(
+        "the closed endpoint is still reported as rate-limited",
+        payload["rate_limited"] is True and payload["rate_limited_scopes"] == ["series"],
+        (payload["rate_limited"], payload["rate_limited_scopes"]),
+    )
+    check(
+        "healthz reports the recording too",
+        data.health()["history"]["samples"] >= 4,
+        data.health()["history"],
+    )
 
 
 print()

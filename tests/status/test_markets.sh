@@ -81,9 +81,17 @@ if [ "$SKIP_CONTAINER_CHECKS" = "1" ]; then
 else
     probe_health="$(docker_exec "markets" python -c "
 import json
+import time
 import urllib.request
 
-data = json.load(urllib.request.urlopen('http://127.0.0.1:8080/api/healthz', timeout=8))
+# The first samples are written by the startup quote poll, which runs in the
+# background, so give the recording a moment to appear instead of racing it.
+deadline = time.time() + 20
+while True:
+    data = json.load(urllib.request.urlopen('http://127.0.0.1:8080/api/healthz', timeout=8))
+    if data['history']['instruments'] or time.time() > deadline:
+        break
+    time.sleep(1)
 assert data['service'] == 'markets', data.get('service')
 assert data['status'] in ('ok', 'degraded'), data.get('status')
 assert data['instruments'] > 0, data.get('instruments')
@@ -93,12 +101,28 @@ assert data['cache']['writable'] is True, data.get('cache')
 # freeze the quotes (and the flag explains why requests stop reaching Onvista).
 assert set(data['upstream']['scopes']) == {'quotes', 'series'}, data.get('upstream')
 assert isinstance(data['upstream']['rate_limited'], bool), data.get('upstream')
-assert data['upstream']['scopes']['series']['status'] == 429, data.get('upstream')
+# A scope's status is the last HTTP code it saw: 429 while Onvista keeps its
+# chart endpoint closed, None once it answers again -- so this must not pin 429.
+scope = data['upstream']['scopes']['series']
+assert scope['status'] in (None, 403, 429, 500, 502, 503, 504), scope
+assert isinstance(scope['consecutive_blocks'], int), scope
+# retry_in_seconds is rounded to 0.1 s, so a gate in its last 50 ms reports
+# rate_limited=True with 0.0: assert the direction that carries meaning, not
+# an exact round-trip.
+assert scope['retry_in_seconds'] >= 0, scope
+assert scope['rate_limited'] is True or scope['retry_in_seconds'] == 0, scope
+# The chart history recorded by the service itself is the only line source left
+# while that endpoint answers 429, so a deployment without a writable state
+# directory has no charts at all -- that is a failure, not a warning.
+assert data['history']['enabled'] is True, data.get('history')
+assert data['history']['writable'] is True, data.get('history')
+assert data['history']['instruments'] > 0, data.get('history')
+assert data['history']['samples'] > 0, data.get('history')
 # A 403 closes a host-wide gate (the client is refused, not one endpoint), and
 # cache_max_age carries the TTL floor the upstream's Cache-Control asked for.
-assert data['upstream']['host']['status'] == 403, data.get('upstream')
+assert data['upstream']['host']['status'] in (None, 403), data.get('upstream')
 assert isinstance(data['upstream']['cache_max_age'], dict), data.get('upstream')
-print(data['status'], data['instruments'], data['cache']['directory'])
+print(data['status'], data['instruments'], data['cache']['directory'], data['history']['samples'])
 " 2>/dev/null)"
     case "$probe_health" in
         "ok "*|"degraded "*)
@@ -119,11 +143,19 @@ data = json.load(urllib.request.urlopen('http://127.0.0.1:8080/api/dashboard?ran
 blocks = data.get('rate_limited_blocks')
 assert isinstance(blocks, int), blocks
 assert blocks == 0 or data.get('rate_limited') is True, (blocks, data.get('rate_limited'))
-print('blocks', blocks)
+# Every chart names its source: Onvista's series, the samples recorded here, or
+# nothing yet.  A local line must be backed by the history block saying so.
+history = data['history']
+assert history['enabled'] is True, history
+assert isinstance(history['used'], bool), history
+sources = {item.get('points_source') for item in data['instruments'].values()}
+assert sources <= {'upstream', 'local', 'none'}, sources
+assert 'local' not in sources or history['used'] is True, (sources, history)
+print('blocks', blocks, 'sources', ','.join(sorted(sources)))
 " 2>/dev/null)"
     case "$probe_dashboard" in
-        "blocks "*)
-            log_pass "/api/dashboard reports the 429 streak ($probe_dashboard)" ;;
+        "blocks "*"sources "*)
+            log_pass "/api/dashboard reports the 429 streak and chart sources ($probe_dashboard)" ;;
         *)
             log_fail "/api/dashboard streak probe failed (got '${probe_dashboard:-no output}')" ;;
     esac
