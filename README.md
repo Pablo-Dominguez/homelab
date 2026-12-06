@@ -649,14 +649,35 @@ the window selected in the header (`1W … MAX`). The browser refreshes every
   *after* the anniversary and drops that gap's move (e.g. `nasdaq` `1Y +5.32 %`
   on the card vs `performance1YearPct` +9.11 %).
 
+- When Onvista's chart endpoint is **closed** (see the two 429 shapes below), a
+  card is drawn from the history this service records itself: every successful
+  quote poll appends one `[time, price]` sample per instrument to
+  `/state/history/<id>.jsonl`, and the line is built from those samples as soon
+  as two of them fall inside the selected window. The card then carries a
+  `local history` chip and the banner says since when it has been recording, so
+  a self-recorded line is never mistaken for Onvista's series (`points_source` in
+  `/api/dashboard`: `upstream` / `local` / `none`). Samples are keyed by the
+  quote's own timestamp, so a closed market cannot append the same instant
+  twice; the files are compacted once a day (7 days at full resolution, hourly
+  up to 120 days, daily beyond — ~5k samples per instrument per year). Recording
+  is best-effort by design: an unwritable directory turns it off
+  (`history.writable=false`) instead of failing the service, and the charts then
+  fall back to whatever the upstream still answers.
 - Nothing to configure: `MARKETS_DOMAIN` is optional with the nested default
   `markets.${STREAMING_DOMAIN}`, so the hostname is labels-only — no `.env`
   entry, no DuckDNS record and no published port. AdGuard's
   `*.<STREAMING_DOMAIN>` rewrite and the existing `letsencrypt` resolver are
-  enough.
-- No state on disk: upstream responses are cached in a tmpfs
-  (`MARKETS_CACHE_DIR=/tmp/markets-cache`) because the root filesystem is
-  read-only. A restart costs one upstream fetch, nothing else.
+  enough. `MARKETS_STATE_DIR` is optional the same way (default
+  `/mnt/disk1/markets`).
+- One directory on disk, and it is not the repo: the recorded history lives in
+  `${MARKETS_STATE_DIR:-/mnt/disk1/markets}` (bind-mounted at `/state`, on the
+  data drive next to Immich's uploads) because it has to survive a restart —
+  the upstream *responses* stay in the tmpfs
+  (`MARKETS_CACHE_DIR=/tmp/markets-cache`) since the root filesystem is
+  read-only. Create it once, as the uid the container runs as:
+  `sudo install -d -o 10001 -g 10001 -m 750 /mnt/disk1/markets`
+  (`./start-homelab.sh` warns if it is missing or owned by someone else, and
+  `docker compose … up` would otherwise leave a root-owned directory behind).
 - Backing off is deliberate, for the same reason Onvista throttles per IP: an
   HTTP 429 pauses **only** the throttled endpoint for at least 15 min (doubling
   on repeats, `Retry-After` honoured as a floor, ~10 % jitter so nothing probes
@@ -686,8 +707,11 @@ the window selected in the header (`1W … MAX`). The browser refreshes every
   updating. Nothing local clears that: not waiting, not a restart (it only drops
   the tmpfs chart cache) and not a different egress IP — routing the fetches
   through Gluetun would collect the same 429 from another address, because it is
-  the endpoint that is closed, not a per-IP bucket. The charts stay empty until
-  Onvista reopens it or the series source changes. What the back-off buys is
+  the endpoint that is closed, not a per-IP bucket. The charts therefore stop
+  being empty because of this service: they are drawn from the samples it records
+  itself (see the recording bullet above), and only the *backfill* — anything
+  older than the first recorded sample — is missing until Onvista reopens the
+  endpoint or the series source changes. What the back-off buys is
   cheapness: 900 s doubling to 4 h is a few probes a day instead of a fan-out
   every 5 minutes, and `rate_limited_blocks` in `/api/dashboard` lets the banner
   say "rate-limiting … next attempt in about N min" for a single 429 but
@@ -720,7 +744,12 @@ the window selected in the header (`1W … MAX`). The browser refreshes every
   cooldown and `consecutive_blocks`, `upstream.host` the 403 gate and
   `upstream.cache_max_age` the TTL floor in force: `series` paused with a high
   block count while `quotes` shows `errors: 0` is the signature of an endpoint
-  Onvista shut to anonymous callers, not of anything this stack can fix.
+  Onvista shut to anonymous callers, not of anything this stack can fix. The
+  `history` block is the recording's own state: `writable: false` means
+  `${MARKETS_STATE_DIR}` is missing or not owned by uid 10001 (fix the directory,
+  then restart the container), `samples`/`instruments` how much is on disk and
+  `stored_since` the oldest sample — a `1y`/`max` chart cannot show more than
+  from that date.
 - Offline checks: `python3 markets/tests/test_server.py` exercises the parsers,
   the downsample/cache logic and the HTTP handler (404/405/400, security
   headers) against fake fetch functions — no network and no Docker needed. It is
