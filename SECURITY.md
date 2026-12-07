@@ -1,6 +1,6 @@
 # Homelab Security Report
 
-_Last reviewed: 2026-11-28_
+_Last reviewed: 2026-12-07_
 
 ---
 
@@ -57,6 +57,8 @@ _Last reviewed: 2026-11-28_
 | N11 | **Immich / Nextcloud DB + Redis were reachable from any edge container** | High | ✅ Fixed | `immich-postgres`/`immich-redis` → `backend-immich`; `nextcloud-postgres`/`nextcloud-redis` → `backend-nextcloud` (both `internal: true`, no gateway). Only `immich-server`/`nextcloud-app` are also attached, over a second interface that keeps Traefik routing and outbound internet |
 | N12 | **`comet`** — the only internet-facing service without a Traefik IP allowlist — sat on the flat edge network | High | ✅ Fixed | Moved to its own `comet-net`, shared only with `traefik` (routing) and `gluetun` (Jackett at `:9117`). It can no longer reach fava/baobab/immich/nextcloud, the admin UIs or either backend |
 | N13 | **`immich-redis`** was unauthenticated | Medium | ✅ Fixed | Now runs `redis-server --requirepass ${REDIS_PASSWORD}`; `immich-server` receives `REDIS_PASSWORD` and the healthcheck authenticates. `nextcloud-redis` stays password-less on purpose: Nextcloud persists the password in `config.php` and the image only applies `REDIS_HOST_PASSWORD` on a first install, so enabling auth on the existing instance requires `occ config:system:set redis password`. Its isolation is the internal `backend-nextcloud` network |
+
+| N14 | **`personal-site`** is the stack's first **public, unauthenticated** surface (`user.<STREAMING_DOMAIN>`, no `auth`, no IP allowlist) | Medium | 🔵 Accepted | A portfolio exists to be reachable from the internet, so the LAN-only chain every other router uses cannot apply. Compensating controls: Traefik `crowdsec` + `ratelimit` on the router, the contact API's own `5 requests / 10 min per IP` limiter with `trust proxy` limited to loopback/link-local/private ranges, Zod-validated input plus a honeypot field, `read_only` + `cap_drop: ALL` + `no-new-privileges` + no published ports on both tiers, and `personal-site-contact` on `personal-site-net` only (SMTP egress, no edge, no backend, no Traefik labels). Residual: the site content is public by definition, anyone can submit the form (bounded, not prevented), and the contact API is the only service here that parses untrusted request bodies |
 
 > **Comet token caveat:** `/s/<token>` is a bearer secret carried in the URL, so it appears in
 > `traefik/logs/access.log` and in Comet's request log (`docker logs comet`). Treat both as
@@ -286,6 +288,36 @@ no host network, no ports, no privileges), not *behaviour*; the only real answer
 behaviour is keeping `custom_components/` to vetted sources and bumping the pin
 deliberately.
 
+### 2026-12-07 — `personal-site` (new service, first public surface)
+
+The portfolio and its contact form were migrated into the stack from a standalone
+project (`./personal-site`). Recorded here because it is the first router in this
+repo that is **deliberately reachable by anyone** — the only numbered finding is
+**N14**; everything else is stated rather than implied by the compose file.
+
+| Control | Detail |
+|--------|--------|
+| No published port | Both containers publish nothing; the only entry point is the Traefik router `personal-site` on `https://user.<STREAMING_DOMAIN>` (labels-only; AdGuard rewrites `*.<STREAMING_DOMAIN>` for the LAN, DuckDNS answers it from the WAN). `tests/status/test_personal_site.sh` asserts it with `check_no_published_ports` |
+| Middleware chain | `crowdsec,ratelimit` — **no `auth`, no `*-local-only`**. A public portfolio behind basic auth is a 401, not a portfolio, and the no-JS form post/crawlers cannot authenticate. `crowdsec` is the only reputation control in front of it, which is why the API also rate-limits on its own (N14) |
+| No `sec-headers` | Adding it would *weaken* this site: the Caddyfile already sends `Strict-Transport-Security`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, `Cross-Origin-Opener-Policy` and a blocking `Permissions-Policy`, while the shared middleware sets `referrerPolicy=no-referrer` (T9) and a generic header set. The test pins the Caddy values, so a later "consistency" edit fails |
+| Unprivileged uid | `personal-site-web` runs as `caddy` (uid `10001`, `USER caddy`), `personal-site-contact` as `node` (uid `1000`, `USER node`). Neither owns a host path: there are no bind mounts at all, and the only writable path is `/tmp` |
+| Immutable root filesystem | `read_only: true` on both, with a `tmpfs` at `/tmp` (`16m`/`8m`) as the single writable location. Caddy's `XDG_CONFIG_HOME`/`XDG_DATA_HOME`/`HOME` point into that tmpfs so it never needs to write to the image layers |
+| Capabilities | `cap_drop: ALL` + `security_opt: no-new-privileges=true` on both. `:8080`/`:3000` are unprivileged ports, so no capability is needed |
+| Resource limits | `256M` (web) / `192M` (contact) |
+| Network segmentation | `personal-site-contact` is on `personal-site-net` **only** — it can reach the SMTP host and nothing else in the stack (no Traefik, no admin UIs, no `backend-*`, no `proxy_network`). `personal-site-web` is dual-homed (`proxy_network` + `personal-site-net`) and carries `traefik.docker.network=proxy_network`, without which Traefik dials a `personal-site-net` IP whose isolation chain DROPs the SYNs (30 s timeout → `504`) |
+| Input handling | The only service in this stack that parses an untrusted request body: `express.json({ limit: '16kb' })`, Zod schema validation (`400` + field issues), a `website` honeypot field answered `200 {"ok":true}` without sending anything, `helmet`, and `express-rate-limit` at `5 / 10 min per IP` with `trust proxy` = loopback/link-local/uniquelocal (Caddy's `trusted_proxies static private_ranges`, `X-Real-IP` from `{http.request.client_ip}`), so a client cannot rotate its identity by forging `X-Forwarded-For` through Caddy |
+| No new secrets | No SMTP credential is committed: `.env` ships `PERSONAL_SITE_SMTP_*` empty, so the API runs in **dry-run** (nodemailer `jsonTransport` — the message is logged, never sent) and `PERSONAL_SITE_REQUIRE_SMTP` defaults off. Turning mail on is a `.env` edit plus a restart, no rebuild. Nothing else was added: no database, no token, no API key |
+| Build-time URL | `SITE_URL` is baked at build time (canonical/OG/sitemap/RSS) — it is configuration, not a secret. `./start-homelab.sh` warns when it disagrees with `PERSONAL_SITE_DOMAIN` |
+| Capped logging | `logging.options.max-size: 10m` / `max-file: 3`: Caddy logs every request at INFO, and an internet-facing access log that grows without bound is a disk-fill vector |
+
+**Residual risk:** the contact form is a public mail relay by design — it forwards
+a visitor-supplied message to one fixed recipient. It cannot be used to reach
+arbitrary recipients (no recipient field is accepted and `MAIL_TO` comes from the
+environment), and the volume is bounded by the two rate limiters, so the exposed
+half is "someone can make the owner's inbox receive their text", which is the
+feature. The web tier is a static build behind Caddy with no interpreter of
+untrusted input beyond the reverse proxy itself.
+
 ### Vulnerability Scanning Workflow
 
 A periodic CVE scanner is available:
@@ -330,13 +362,13 @@ docker inspect baobab-web --format '{{json .HostConfig.PortBindings}}'   # {}
 |----------|-------|-------------|---------|------------|
 | Secrets in git | 5 | 5 | 0 | 0 |
 | Container isolation | 5 | 2 | 0 | 3 |
-| Network exposure | 13 | 13 | 0 | 0 |
+| Network exposure | 14 | 13 | 0 | 1 |
 | Traefik config | 9 | 7 | 2 | 0 |
 | Container hardening (H1–H7) | 7 | 4 | 1 | 2 |
 | WireGuard + host firewall (W1–W5, U1–U7) | 12 | 6 | 2 | 4 |
 | `markets` dashboard review (M1–M3) | 3 | 2 | 0 | 1 |
 | CVE scanning | 13 | 10 | 0 | 3 |
-| **Total** | **67** | **49** | **5** | **13** |
+| **Total** | **68** | **49** | **5** | **14** |
 
 The `Container hardening` row had drifted: H1–H6 already existed while the row
 still said 5, and H7 was added with the 2026‑11‑28 Home Assistant review, so the
@@ -358,3 +390,12 @@ image runs as root) and no open ones: its controls are listed in the dated secti
 above, and `tests/status/test_homeassistant.sh` asserts them (no published port,
 no `auth` middleware, WebSocket `101` through `ratelimit-gui`, `cap_drop: ALL` +
 `NET_RAW`, not privileged, state directory outside the repo).
+
+The 2026‑12‑07 `personal-site` review adds one accepted item and no open ones:
+N14 (the portfolio is the stack's first public, unauthenticated router — that is
+the requirement, not an oversight), bounded by CrowdSec + Traefik `ratelimit`, the
+contact API's own per-IP limiter, Zod validation with a honeypot, and the contact
+container sitting on `personal-site-net` only. Its controls are in the dated
+section above; `tests/status/test_personal_site.sh` asserts the network placement,
+the hardening flags, the Caddy-owned security headers and the contact API's
+`400`/`200`/`404` behaviour.

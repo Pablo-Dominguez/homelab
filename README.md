@@ -836,6 +836,77 @@ the window selected in the header (`1W … MAX`). The browser refreshes every
   published ports, hardening, router `200`, `/api/` `401` without a
   `WWW-Authenticate` challenge, WebSocket `101`, state outside the repo, TLS).
 
+### 9.11 Personal Site (Portfolio & Contact Form)
+
+Two containers built from `./personal-site` (the standalone Astro project, copied
+in as-is — its own `README.md` and `docker-compose.yml` describe the same pair and
+are **not** used by this stack):
+
+| Service | What it is | Where |
+|---------|------------|-------|
+| `personal-site-web` | Astro static build served by Caddy on `:8080`, proxies `/api/*` to the contact API | `proxy_network` + `personal-site-net` |
+| `personal-site-contact` | Express + Zod + nodemailer contact form on `:3000` | `personal-site-net` only |
+
+- **Access:** `https://user.example.duckdns.org` (the `PERSONAL_SITE_DOMAIN`
+  default, i.e. `user.<STREAMING_DOMAIN>`). This is the only service in the stack
+  that is deliberately **public**: no `auth`, no IP allowlist — the routers chain is
+  `crowdsec,ratelimit` only. It lives under `STREAMING_DOMAIN` so AdGuard's
+  `*.<STREAMING_DOMAIN>` rewrite reaches it from the LAN while DuckDNS covers the WAN.
+- **No `sec-headers`:** the `Caddyfile` already sends HSTS, `X-Frame-Options: DENY`,
+  `Referrer-Policy: strict-origin-when-cross-origin` and a `Permissions-Policy`; the
+  shared middleware would loosen them. `tests/status/test_personal_site.sh` pins them.
+- **`.env` knobs** (`PERSONAL_SITE_*`): `PERSONAL_SITE_DOMAIN`, `PERSONAL_SITE_URL`,
+  `PERSONAL_SITE_SMTP_{HOST,PORT,SECURE,USER,PASS}`, `PERSONAL_SITE_MAIL_{TO,FROM}`,
+  `PERSONAL_SITE_MAIL_SUBJECT_PREFIX`, `PERSONAL_SITE_DRY_RUN` and
+  `PERSONAL_SITE_REQUIRE_SMTP` (the container sees them as `DRY_RUN`/`REQUIRE_SMTP`,
+  the names the standalone project uses). While `PERSONAL_SITE_SMTP_HOST` is empty the
+  API is in **dry-run** (nodemailer `jsonTransport`: the submission is logged, nothing is
+  sent); set `PERSONAL_SITE_REQUIRE_SMTP=true` once real credentials exist so a typo fails
+  at startup instead of silently dropping mail.
+- **`SITE_URL` is a build arg** — it feeds canonical/OG URLs, the sitemap and the RSS
+  feed, so changing it needs a **rebuild**, not a restart. `./start-homelab.sh` warns
+  when `PERSONAL_SITE_URL` and the router hostname disagree.
+- **Build/rebuild** (a code change is not picked up by `up`, which only builds when the
+  image is missing):
+
+  ```bash
+  sudo docker compose -f docker-compose.base.yml -f docker-compose.proxy.yml \
+    -f docker-compose.vpn.yml -f docker-compose.media.yml -f docker-compose.home.yml \
+    -f docker-compose.services.yml -f docker-compose.immich.yml \
+    -f docker-compose.nextcloud.yml -f docker-compose.homeassistant.yml \
+    build personal-site-web personal-site-contact
+  ./start-homelab.sh
+  ```
+- **Hardening:** both containers are `read_only` (only `/tmp` is writable),
+  `cap_drop: ALL`, `no-new-privileges`, `deploy.resources.limits.memory`
+  `256M`/`192M`, run as `caddy` (uid 10001) and `node`, and publish no ports. The
+  contact API is on `personal-site-net` alone, so it needs SMTP egress but cannot
+  reach Traefik, the admin UIs or any backend.
+- **Rate limiting:** Traefik's shared bucket on the router, plus the API's own
+  `5 requests / 10 min per IP` (it trusts the private-range proxy chain, so the real
+  visitor address is the one counted). A `429` from the form after a few rapid submits is
+  this limiter, not a fault.
+- **Content** lives in `personal-site/src/config/site.ts` and
+  `personal-site/src/content/{blog,projects}/*.mdx` (frontmatter is validated by
+  `src/content.config.ts`). Three deliberate conventions: the email address is *printed* only on
+  `/contact` — the hero, header, footer and `/about` link there instead, and the social row carries a
+  mail *icon*, not the text — there is no RSS icon anywhere, while `/rss.xml` is still built, still
+  advertised with `<link rel="alternate">` and still asserted by the status test, so remove the icon,
+  never the route, and `/projects` splits by the `kind` frontmatter field into employer/client work and
+  personal projects (the homelab is `kind: personal`, so it never reads as professional experience).
+  The hero card and the `/about` rail are the same component (`ProfileCard.astro`), which is what keeps
+  the two boxes identical. The writing archive is a placeholder for now (`site.writing.published:
+  false`): `/blog` and the homepage section render `WritingNote.astro` instead of a list, the post
+  pages are not generated and `/rss.xml` stays valid with no items, while the four MDX posts sit
+  untouched in `src/content/blog/` — flipping that one flag brings everything back. The favicon's
+  PNG/ICO set (`favicon.ico`, `favicon-32.png`, `icon-192/512.png`, `apple-touch-icon.png`,
+  `maskable-512.png`) is generated from `public/favicon.svg` by `tools/make-icons.py`; the SVG alone
+  leaves Safari and iOS without an icon.
+- **Verify** with `bash tests/status/test_personal_site.sh` (containers, users, no published
+  ports, network placement, hardening, router `200` without a `WWW-Authenticate`,
+  Caddy headers, `/healthz`, `robots.txt`, `rss.xml`, canonical URL, `404` status,
+  `/_astro/*` cache headers, contact POST probes, TLS).
+
 ---
 
 ## Step 10: Accessing Services
@@ -1160,6 +1231,7 @@ All Traefik-exposed routers now enforce the centralized middleware chain `crowds
 | `comet` | Comet addon | Basic Auth |
 | `fava` | Beancount/Fava | Basic Auth + IP Allowlist |
 | `markets` | Portfolio & Markets dashboard | Basic Auth + IP Allowlist |
+| `personal-site` | Portfolio + contact form (public by design) | None — CrowdSec + rate limit |
 
 > ⚠️ **Remaining open items:** gluetun host ports (9117/11470/8080), AdGuard 3001, wg-easy 51821, Traefik dashboard IP allowlist, `forwardedheaders.trustedips` scope. See `docs/SECURITY_AUDIT.md §5`.
 
