@@ -101,6 +101,7 @@ ALL_TESTS=(
     "fava:Fava Ledger"
     "markets:Markets Dashboard"
     "price_fetcher:Price Fetcher"
+    "personal_site:Personal Site"
 )
 
 # Fail fast on a typo instead of silently skipping every test: the loop below

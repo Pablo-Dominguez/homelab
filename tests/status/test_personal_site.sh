@@ -1,0 +1,315 @@
+#!/bin/bash
+# ============================================================
+# personal_site — portfolio + blog, and its contact form API
+# ============================================================
+# Two containers behind one origin: `personal-site-web` (Caddy serving the Astro
+# build from /srv and proxying /api/* to the contact service) and
+# `personal-site-contact` (Express + Zod + nodemailer; dry-run while no SMTP host
+# is configured, so a test submission is logged and discarded, never sent).
+#
+# This is the stack's only *public* service, so most assertions here are the
+# inverse of the admin-UI tests: the site must answer 200 to anyone (no `auth`,
+# no `*-local-only` allowlist — CrowdSec and the shared rate limit are the
+# perimeter), and the contact container must stay off the edge network. The
+# header checks pin the Caddyfile's own security headers, which is also why the
+# router deliberately has no `sec-headers` middleware (it would loosen
+# referrer-policy) — see AGENTS.md.
+#
+# Note on the POST probes: the contact limiter allows 5 requests / 10 min per IP.
+# A second run of this suite inside that window therefore sees 429, which is the
+# limiter doing its job, so those assertions skip instead of failing.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/_helpers.sh"
+parse_verbose "$@"
+set_service_name "personal_site"
+log_header "Personal Site (portfolio + contact form)"
+
+# Router host: $PERSONAL_SITE_DOMAIN from _helpers.sh, which mirrors the nested
+# default in docker-compose.services.yml (user.<STREAMING_DOMAIN>). Unlike the
+# admin UIs this one is reachable from the WAN too, and through the same
+# letsencrypt resolver, so a hairpin still answers 200 — only the certificate
+# and the allowlists differ.
+PERSONAL_SITE_URL="https://${PERSONAL_SITE_DOMAIN}"
+
+log_info "--- Containers ---"
+for site_container in personal-site-web personal-site-contact; do
+    check_container_running "$site_container"
+    check_container_healthy "$site_container"
+done
+# USER caddy (uid 10001) / USER node (uid 1000): neither needs a privileged port
+# (Caddy binds 8080, Express 3000) and neither writes outside its tmpfs.
+check_container_user "personal-site-web" "caddy"
+check_container_user "personal-site-contact" "node"
+check_no_published_ports "personal-site-web"
+check_no_published_ports "personal-site-contact"
+check_routed_through_traefik "personal-site-web"
+
+log_info ""
+log_info "--- Network Placement ---"
+if [ "$SKIP_DOCKER_CHECKS" = "1" ]; then
+    log_skip "Network placement — Docker checks disabled"
+else
+    site_networks() {
+        docker_cmd inspect -f '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}} {{end}}' "$1" 2>/dev/null | tr -s ' '
+    }
+
+    web_nets="$(site_networks personal-site-web)"
+    if echo "$web_nets" | grep -q 'proxy_network' && echo "$web_nets" | grep -q 'personal-site-net'; then
+        log_pass "personal-site-web is dual-homed ($web_nets)"
+    else
+        log_fail "personal-site-web networks are '${web_nets:-unknown}' — expected proxy_network + personal-site-net"
+    fi
+
+    # The contact API has SMTP egress and nothing else: on the edge network it
+    # could reach Traefik, the admin UIs and both backends, which is exactly the
+    # blast radius a public-facing container must not have.
+    contact_nets="$(site_networks personal-site-contact)"
+    if echo "$contact_nets" | grep -q 'proxy_network'; then
+        log_fail "personal-site-contact is attached to proxy_network — the contact API must stay off the edge"
+    else
+        log_pass "personal-site-contact is off the edge network (${contact_nets:-none})"
+    fi
+
+    contact_labels="$(docker_cmd inspect personal-site-contact --format '{{json .Config.Labels}}' 2>/dev/null)"
+    if echo "$contact_labels" | grep -q 'traefik'; then
+        log_fail "personal-site-contact carries Traefik labels — it must only be reachable through Caddy"
+    else
+        log_pass "personal-site-contact has no Traefik labels (reached only via /api/* on Caddy)"
+    fi
+
+    # Dual-homed router: without this label the Docker provider can pick the
+    # personal-site-net address and Docker's isolation chain DROPs Traefik's
+    # SYNs (30 s dial timeout → 504, see AGENTS.md).
+    web_labels="$(docker_cmd inspect personal-site-web --format '{{json .Config.Labels}}' 2>/dev/null)"
+    if echo "$web_labels" | grep -q 'traefik.docker.network.*proxy_network'; then
+        log_pass "personal-site-web pins traefik.docker.network=proxy_network"
+    else
+        log_fail "traefik.docker.network=proxy_network is missing — routing would be a coin flip"
+    fi
+fi
+
+log_info ""
+log_info "--- Container Hardening ---"
+if [ "$SKIP_DOCKER_CHECKS" = "1" ]; then
+    log_skip "Hardening flags — Docker checks disabled"
+else
+    for site_container in personal-site-web personal-site-contact; do
+        inspect_site() { docker_cmd inspect -f "$1" "$site_container" 2>/dev/null; }
+
+        if [ "$(inspect_site '{{.HostConfig.ReadonlyRootfs}}')" = "true" ]; then
+            log_pass "$site_container: root filesystem is read-only"
+        else
+            log_fail "$site_container: root filesystem is writable (expected read_only: true)"
+        fi
+
+        if inspect_site '{{json .HostConfig.CapDrop}}' | grep -q 'ALL'; then
+            log_pass "$site_container: all capabilities dropped (cap_drop: ALL)"
+        else
+            log_fail "$site_container: cap_drop does not contain ALL"
+        fi
+
+        if inspect_site '{{json .HostConfig.SecurityOpt}}' | grep -q 'no-new-privileges'; then
+            log_pass "$site_container: no-new-privileges is set"
+        else
+            log_fail "$site_container: no-new-privileges is missing"
+        fi
+
+        if inspect_site '{{json .HostConfig.Tmpfs}}' | grep -q '/tmp'; then
+            log_pass "$site_container: /tmp is a tmpfs (the only writable path)"
+        else
+            log_fail "$site_container: no tmpfs at /tmp — a read-only rootfs would break it"
+        fi
+
+        case "$site_container" in
+            personal-site-web)     site_mem_expected=268435456 ;; # 256M
+            personal-site-contact) site_mem_expected=201326592 ;; # 192M
+            *)                     site_mem_expected=0 ;;
+        esac
+        site_mem="$(inspect_site '{{.HostConfig.Memory}}')"
+        if [ "${site_mem:-0}" = "$site_mem_expected" ]; then
+            log_pass "$site_container: memory is capped at $site_mem_expected bytes"
+        else
+            log_fail "$site_container: memory limit is '${site_mem:-unknown}' (expected $site_mem_expected) — an internet-facing container must have one"
+        fi
+        unset -f inspect_site
+    done
+fi
+
+log_info ""
+log_info "--- Public Access (no auth, no allowlist) ---"
+# check_router pins the hostname to $HOST_IP (curl --resolve), so SNI, Host and
+# the certificate are all validated without trusting public DNS: from the LAN
+# this name resolves through AdGuard's wildcard rewrite.
+check_router "$PERSONAL_SITE_DOMAIN" "200"
+check_http "$PERSONAL_SITE_URL" "200"
+# A 401 would mean someone re-added the shared `auth` (which also breaks the
+# no-JS form post and every crawler). Assert the challenge is absent *and* that
+# the anonymous request actually got a page: "no WWW-Authenticate" is also true
+# of a 000 or a Traefik 404, i.e. of a site that is not deployed at all.
+site_headers="$(curl -s -o /dev/null -D - -w '\nSTATUS:%{http_code}' \
+    --connect-timeout 10 --max-time 15 "$PERSONAL_SITE_URL" 2>/dev/null)"
+site_status="$(printf '%s\n' "$site_headers" | sed -n 's/^STATUS://p')"
+if printf '%s\n' "$site_headers" | grep -qi '^www-authenticate:'; then
+    log_fail "Traefik answered with a basic-auth challenge — auth was re-added to the router"
+elif [ "$site_status" = "200" ]; then
+    log_pass "No WWW-Authenticate challenge and the homepage answers 200 anonymously"
+else
+    log_fail "No WWW-Authenticate, but the homepage answered ${site_status:-nothing} — the public router is not serving"
+fi
+
+log_info ""
+log_info "--- Headers & Pages ---"
+# These come from the Caddyfile's security_headers snippet, and they are the
+# reason the router carries no `sec-headers` middleware: that one would overwrite
+# referrer-policy with `no-referrer` and replace the Permissions-Policy.
+check_header "$PERSONAL_SITE_URL" "strict-transport-security" "max-age=31536000"
+check_header "$PERSONAL_SITE_URL" "x-frame-options" "DENY"
+check_header "$PERSONAL_SITE_URL" "referrer-policy" "strict-origin-when-cross-origin"
+# nosniff is the one header Traefik's own "404 page not found" also sets, so it
+# cannot distinguish "Caddy served this" from "the route is missing" on its own:
+# only assert it once $site_status (the probe above) proved Caddy answered 200.
+if [ "$site_status" = "200" ]; then
+    check_header "$PERSONAL_SITE_URL" "x-content-type-options" "nosniff"
+else
+    log_skip "x-content-type-options — no 200 from Caddy to check (Traefik's error page sets nosniff too)"
+fi
+
+check_http "$PERSONAL_SITE_URL/healthz" "200"
+check_http_body_contains "$PERSONAL_SITE_URL/healthz" "ok"
+check_http "$PERSONAL_SITE_URL/robots.txt" "200"
+check_http "$PERSONAL_SITE_URL/rss.xml" "200"
+
+# The canonical URL comes from the SITE_URL *build arg*, so this asserts what
+# went into the image rather than merely that the page renders: a wrong SITE_URL
+# produces a perfectly healthy site whose canonical/OG/sitemap links point at
+# another origin.
+check_http_body_contains "$PERSONAL_SITE_URL" "rel=\"canonical\" href=\"https://${PERSONAL_SITE_DOMAIN}"
+
+# A miss must be a real 404 (the site's own error page, status preserved), not
+# the index served with 200 — that is what handle_errors plus try_files is for.
+# The body needle is a sentence from src/pages/404.astro, *not* the bare "404":
+# Traefik's own "404 page not found" would satisfy that even when the site is
+# down, which is exactly how this assertion passed while the service was
+# undeployed.
+check_http "$PERSONAL_SITE_URL/this-page-does-not-exist" "404"
+check_http_body_contains "$PERSONAL_SITE_URL/this-page-does-not-exist" "This page took a different route"
+
+# /_astro/* filenames are content-hashed, so Caddy serves them immortal. Pick a
+# real one out of the homepage instead of guessing a hash.
+asset_path="$(curl -s --connect-timeout 10 --max-time 15 "$PERSONAL_SITE_URL" 2>/dev/null \
+    | grep -oE '/_astro/[A-Za-z0-9._-]+\.(js|css)' | head -1)"
+if [ -z "$asset_path" ]; then
+    log_fail "No /_astro/ asset referenced by the homepage — the built site did not deploy"
+else
+    asset_cc="$(curl -sI -k --connect-timeout 10 --max-time 15 "$PERSONAL_SITE_URL$asset_path" 2>/dev/null \
+        | grep -i '^cache-control:' | tr -d '\r')"
+    if echo "$asset_cc" | grep -qi 'immutable'; then
+        log_pass "Hashed asset is served immutable: $asset_path ($asset_cc)"
+    else
+        log_fail "Hashed asset $asset_path Cache-Control is '${asset_cc:-none}' (expected immutable)"
+    fi
+fi
+
+log_info ""
+log_info "--- Contact API (through the edge: Traefik → Caddy → Express) ---"
+# These probes exercise the whole chain, so they also prove the Caddyfile's
+# /api/* reverse_proxy works. The answers are Express's JSON — Caddy on its own
+# would answer plain text — which is how the proxy hop is visible from outside.
+site_tmp="$(mktemp)"
+cleanup_site_tmp() { rm -f -- "$site_tmp"; }
+trap cleanup_site_tmp EXIT
+
+post_contact() { # <content-type> <body>
+    curl -s -o "$site_tmp" -w '%{http_code}' \
+        -X POST -H "Content-Type: $1" --data-binary "$2" \
+        --connect-timeout 10 --max-time 20 "$PERSONAL_SITE_URL/api/contact" 2>/dev/null
+}
+
+check_contact_post() { # <label> <expected status> <content-type> <body> <body needle>
+    local label="$1" expected="$2" ctype="$3" body="$4" needle="$5" status
+    status="$(post_contact "$ctype" "$body")"
+    if [ "$status" = "429" ]; then
+        log_skip "$label — 429: the contact limiter allows 5 per 10 min per IP; rerun after the window"
+        return 0
+    fi
+    if [ "$status" != "$expected" ]; then
+        log_fail "$label — HTTP ${status:-no response} (expected $expected)"
+        $VERBOSE && echo "    Body: $(head -c 300 "$site_tmp" 2>/dev/null)"
+        return 1
+    fi
+    if ! grep -q "$needle" "$site_tmp"; then
+        log_fail "$label — body does not contain '$needle'"
+        $VERBOSE && echo "    Body: $(head -c 300 "$site_tmp" 2>/dev/null)"
+        return 1
+    fi
+    log_pass "$label — HTTP $status"
+}
+
+check_contact_post "Malformed JSON is rejected by Express" \
+    "400" "application/json" '{"name":' "Malformed JSON body"
+check_contact_post "Incomplete submission is rejected with field issues" \
+    "400" "application/json" '{"name":"A"}' '"issues"'
+check_contact_post "Valid submission is accepted (dry-run: logged, never sent)" \
+    "200" "application/json" \
+    '{"name":"Status Check","email":"status@example.com","subject":"Monitor","message":"This is the status suite verifying the contact endpoint end to end."}' \
+    '"ok":true'
+# The honeypot must answer 200 too, so a bot learns nothing, and must not reach SMTP.
+check_contact_post "Honeypot hit is silently accepted" \
+    "200" "application/json" \
+    '{"name":"Status Check","email":"status@example.com","message":"This is the status suite verifying the honeypot handling.","company":"bot"}' \
+    '"ok":true'
+
+# A GET on the POST-only route shows Express's catch-all, i.e. the request did
+# reach the contact container instead of dying in Caddy.
+check_http "$PERSONAL_SITE_URL/api/contact" "404"
+check_http_body_contains "$PERSONAL_SITE_URL/api/contact" '"error":"Not found"'
+
+log_info ""
+log_info "--- In-Container ---"
+if [ "$SKIP_CONTAINER_CHECKS" = "1" ]; then
+    log_skip "In-container probes — container checks disabled"
+else
+    web_health="$(docker_http_get personal-site-web http://127.0.0.1:8080/healthz)"
+    if [ "$web_health" = "ok" ]; then
+        log_pass "Caddy answers /healthz on :8080 with 'ok'"
+    else
+        log_fail "Caddy /healthz probe failed (got '${web_health:-no output}')"
+    fi
+
+    # node:24-alpine ships neither curl nor wget (so docker_http_get cannot be
+    # used here, same as markets), but node's own fetch is enough.
+    contact_health="$(docker_exec personal-site-contact node -e "
+fetch('http://127.0.0.1:3000/healthz')
+  .then(async (r) => {
+    const body = await r.json();
+    if (!r.ok || body.ok !== true || typeof body.uptime !== 'number') process.exit(1);
+    console.log('ok uptime');
+  })
+  .catch(() => process.exit(1));
+")"
+    if [ "$contact_health" = "ok uptime" ]; then
+        log_pass "Contact /healthz answers {ok:true, uptime} on :3000"
+    else
+        log_fail "Contact /healthz probe failed (got '${contact_health:-no output}')"
+    fi
+
+    check_process_in_container "personal-site-web" "caddy"
+    check_process_in_container "personal-site-contact" "node"
+fi
+
+log_info ""
+log_info "--- Sources (they are the build contexts, so they must be in the repo) ---"
+check_file_exists "$REPO_ROOT/personal-site/Dockerfile"
+check_file_exists "$REPO_ROOT/personal-site/Caddyfile"
+check_file_exists "$REPO_ROOT/personal-site/astro.config.mjs"
+check_file_exists "$REPO_ROOT/personal-site/src/pages/index.astro"
+check_file_exists "$REPO_ROOT/personal-site/contact/Dockerfile"
+check_file_exists "$REPO_ROOT/personal-site/contact/src/server.js"
+
+check_tls_cert "$PERSONAL_SITE_DOMAIN" 443
+
+log_info ""
+log_info "NOTE: this service is deliberately reachable from the WAN (no allowlist)."
+log_info "Check it from mobile data: curl -sI ${PERSONAL_SITE_URL} | head -3"
+
+print_summary

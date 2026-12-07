@@ -110,6 +110,13 @@ MARKETS_DOMAIN="${MARKETS_DOMAIN:-markets.${STREAMING_DOMAIN}}"
 # homeassistant.<STREAMING_DOMAIN>) — on the ${DOMAIN} apex it would hairpin to
 # the WAN IP and the router's ipallowlist would answer 403.
 HOMEASSISTANT_DOMAIN="${HOMEASSISTANT_DOMAIN:-homeassistant.${STREAMING_DOMAIN}}"
+# The personal site is *public* (no auth, no allowlist), routed as
+# <name>.$STREAMING_DOMAIN like markets/homeassistant — AdGuard's wildcard
+# rewrite points LAN clients at this host and DuckDNS answers the same subname
+# with the WAN IP for everybody else. The compose default is
+# user.<STREAMING_DOMAIN>; PERSONAL_SITE_URL (a build arg, so the canonical/OG/
+# sitemap URLs) has to be https://<this name>.
+PERSONAL_SITE_DOMAIN="${PERSONAL_SITE_DOMAIN:-user.${STREAMING_DOMAIN}}"
 # The admin UIs (adguard/portainer/komga/wg) are routed as <name>.$ADMIN_DOMAIN,
 # and the compose files default that to $STREAMING_DOMAIN. AdGuard rewrites only
 # *.<STREAMING_DOMAIN> to this host: <name>.${DOMAIN} resolves to the WAN IP from
