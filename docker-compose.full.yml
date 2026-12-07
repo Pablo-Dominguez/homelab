@@ -13,6 +13,8 @@ networks:
   docker-socket:
     internal: true
     name: homelab_docker-socket
+  personal-site-net:
+    name: homelab_personal-site-net
   proxy:
     name: proxy_network
 services:
@@ -776,6 +778,87 @@ services:
     networks:
       backend-nextcloud: null
     restart: unless-stopped
+  personal-site-contact:
+    build:
+      context: /home/user/Documents/homelab/personal-site/contact
+      dockerfile: Dockerfile
+    cap_drop:
+      - ALL
+    container_name: personal-site-contact
+    deploy:
+      resources:
+        limits:
+          memory: 192M
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - SMTP_HOST=${PERSONAL_SITE_SMTP_HOST:-}
+      - SMTP_PORT=${PERSONAL_SITE_SMTP_PORT:-587}
+      - SMTP_SECURE=${PERSONAL_SITE_SMTP_SECURE:-false}
+      - SMTP_USER=${PERSONAL_SITE_SMTP_USER:-}
+      - SMTP_PASS=${PERSONAL_SITE_SMTP_PASS:-}
+      - MAIL_TO=${PERSONAL_SITE_MAIL_TO:-}
+      - MAIL_FROM=${PERSONAL_SITE_MAIL_FROM:-Website contact form <no-reply@example.com>}
+      - MAIL_SUBJECT_PREFIX=${PERSONAL_SITE_MAIL_SUBJECT_PREFIX:-[website]}
+      - REQUIRE_SMTP=${PERSONAL_SITE_REQUIRE_SMTP:-false}
+      - DRY_RUN=${PERSONAL_SITE_DRY_RUN:-false}
+    expose:
+      - "3000"
+    logging:
+      driver: json-file
+      options:
+        max-file: "3"
+        max-size: 10m
+    networks:
+      personal-site-net: null
+    read_only: true
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges=true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=8m,mode=1777
+  personal-site-web:
+    build:
+      args:
+        SITE_URL: ${PERSONAL_SITE_URL:-https://${PERSONAL_SITE_DOMAIN:-user.${STREAMING_DOMAIN:?Streaming domain not set}}}
+      context: /home/user/Documents/homelab/personal-site
+      dockerfile: Dockerfile
+    cap_drop:
+      - ALL
+    container_name: personal-site-web
+    depends_on:
+      personal-site-contact:
+        condition: service_healthy
+        required: true
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    environment:
+      - CONTACT_UPSTREAM=personal-site-contact:3000
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=proxy_network
+      - traefik.http.routers.personal-site.rule=Host(`${PERSONAL_SITE_DOMAIN:-user.${STREAMING_DOMAIN:?Streaming domain not set}}`)
+      - traefik.http.routers.personal-site.entrypoints=websecure
+      - traefik.http.routers.personal-site.tls=true
+      - traefik.http.routers.personal-site.tls.certresolver=letsencrypt
+      - traefik.http.services.personal-site.loadbalancer.server.port=8080
+      - traefik.http.routers.personal-site.middlewares=crowdsec,ratelimit
+    logging:
+      driver: json-file
+      options:
+        max-file: "3"
+        max-size: 10m
+    networks:
+      personal-site-net: null
+      proxy: null
+    read_only: true
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges=true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=16m,mode=1777
   portainer:
     container_name: portainer
     image: portainer/portainer-ce:latest

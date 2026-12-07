@@ -115,3 +115,147 @@ services:
     # came back, keeps the old file otherwise, and retries instead of exiting;
     # price-fetcher/tests/test_fetch_prices.sh pins exactly that.
     command: ["sh", "/opt/price-fetcher/fetch-prices.sh"]
+
+  # 15. Personal site — portfolio + blog (Astro 7, static) and its contact API.
+  # Public: https://<PERSONAL_SITE_DOMAIN>, no auth and no IP allowlist (a
+  # portfolio nobody can reach is not a portfolio). CrowdSec and the rate limit
+  # are the perimeter; HTTPS comes from the shared letsencrypt resolver.
+  #
+  # The source lives in the checkout at ./personal-site (copied from the
+  # standalone project, which ships the same two containers). `up` only builds a
+  # service whose image is absent, so a code change needs
+  #   ./start-homelab.sh                     (rebuilds anything missing)
+  # or an explicit build of these two services with the nine -f flags.
+  personal-site-web:
+    container_name: personal-site-web
+    # Multi-stage: node build (SITE_URL baked in) -> caddy:2-alpine serving /srv.
+    # The Astro build is what turns src/content into dist/, so there is no way to
+    # deploy this from a checkout without building.
+    build:
+      context: ./personal-site
+      dockerfile: Dockerfile
+      args:
+        # SITE_URL is a *build arg*: canonical tags, Open Graph URLs, the
+        # sitemap and the RSS feed are generated from it, so the value must be
+        # the public URL and a change requires a rebuild (not a restart).
+        # PERSONAL_SITE_URL and PERSONAL_SITE_DOMAIN are kept in step by
+        # ./start-homelab.sh, which warns when they disagree.
+        SITE_URL: ${PERSONAL_SITE_URL:-https://${PERSONAL_SITE_DOMAIN:-user.${STREAMING_DOMAIN:?Streaming domain not set}}}
+    restart: unless-stopped
+    depends_on:
+      personal-site-contact:
+        condition: service_healthy
+    environment:
+      # The Caddyfile proxies /api/* to this upstream, so the form stays
+      # same-origin: the browser never talks to a second host, and the contact
+      # container needs no published port or Traefik route of its own.
+      - CONTACT_UPSTREAM=personal-site-contact:3000
+    # The image reads /srv and /etc/caddy and writes only to the tmpfs (Caddy's
+    # XDG dirs are pointed at /tmp/caddy by the Dockerfile).
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=16m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges=true
+    # This is the stack's only internet-facing web server, so give it a ceiling
+    # (same reasoning as markets): a runaway Caddy cannot starve the host.
+    # `deploy.resources` is this repo's spelling for a memory cap (markets and
+    # homeassistant use it too); compose v2 applies it without swarm, so it lands
+    # in HostConfig.Memory where tests/status reads it.
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    # Docker and Traefik. Both are needed: proxy_network is the edge Traefik
+    # routes over, personal-site-net is the only path to the contact service.
+    networks:
+      - proxy
+      - personal-site-net
+    # Caddy logs every request to stderr at INFO (it is the web server for a
+    # public site and the only place a 4xx/5xx pattern shows up), so cap it.
+    logging:
+      driver: json-file
+      options:
+        max-size: '10m'
+        max-file: '3'
+    labels:
+      - traefik.enable=true
+      # Dual-homed (proxy + personal-site-net), so name the edge network
+      # explicitly: without the label the Docker provider can pick the
+      # personal-site-net address, and Docker's isolation chains then DROP
+      # Traefik's SYNs, which shows up as a 30 s dial timeout and a 504.
+      - traefik.docker.network=proxy_network
+      # A nested default, so no .env entry and no DNS record are needed:
+      # AdGuard rewrites *.<STREAMING_DOMAIN> to this host for LAN clients and
+      # DuckDNS answers every subname with the WAN IP for everyone else, so the
+      # name works on both sides and the certificate comes from the existing
+      # resolver. Do not move it to a subdomain of ${DOMAIN}: only that bare
+      # apex is rewritten, so LAN clients would hairpin through the WAN.
+      - traefik.http.routers.personal-site.rule=Host(`${PERSONAL_SITE_DOMAIN:-user.${STREAMING_DOMAIN:?Streaming domain not set}}`)
+      - traefik.http.routers.personal-site.entrypoints=websecure
+      - traefik.http.routers.personal-site.tls=true
+      - traefik.http.routers.personal-site.tls.certresolver=letsencrypt
+      # Caddy listens on 8080 as its unprivileged user (uid 10001), not 80/443.
+      - traefik.http.services.personal-site.loadbalancer.server.port=8080
+      # NO `auth` (a public portfolio; same rule as nextcloud/komga, and basic
+      # auth would also break the no-JS form posts and every crawler) and NO
+      # `*-local-only` allowlist (the point is to be reachable from the
+      # internet). NO `sec-headers` either: the Caddyfile already emits HSTS,
+      # X-Frame-Options DENY, Referrer-Policy strict-origin-when-cross-origin,
+      # COOP and a Permissions-Policy, and this middleware would overwrite them
+      # with looser values (notably referrer-policy: no-referrer). CrowdSec and
+      # the shared 20/s rate limit are what a public router gets.
+      - traefik.http.routers.personal-site.middlewares=crowdsec,ratelimit
+
+  personal-site-contact:
+    container_name: personal-site-contact
+    # Express 5 + Zod + nodemailer. Listens on 3000, reachable only from
+    # personal-site-web over personal-site-net (no publish, no Traefik labels).
+    build:
+      context: ./personal-site/contact
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      # SMTP_* empty => dry-run: submissions are validated, rate limited and
+      # logged, but nothing is sent (the startup log says so). Set
+      # PERSONAL_SITE_SMTP_HOST/_USER/_PASS to deliver, and
+      # PERSONAL_SITE_REQUIRE_SMTP=true to make a missing configuration fatal
+      # instead of a silent downgrade.
+      - SMTP_HOST=${PERSONAL_SITE_SMTP_HOST:-}
+      - SMTP_PORT=${PERSONAL_SITE_SMTP_PORT:-587}
+      - SMTP_SECURE=${PERSONAL_SITE_SMTP_SECURE:-false}
+      - SMTP_USER=${PERSONAL_SITE_SMTP_USER:-}
+      - SMTP_PASS=${PERSONAL_SITE_SMTP_PASS:-}
+      - MAIL_TO=${PERSONAL_SITE_MAIL_TO:-}
+      - MAIL_FROM=${PERSONAL_SITE_MAIL_FROM:-Website contact form <no-reply@example.com>}
+      - MAIL_SUBJECT_PREFIX=${PERSONAL_SITE_MAIL_SUBJECT_PREFIX:-[website]}
+      - REQUIRE_SMTP=${PERSONAL_SITE_REQUIRE_SMTP:-false}
+      - DRY_RUN=${PERSONAL_SITE_DRY_RUN:-false}
+    # Documentation only: the port is reachable on personal-site-net.
+    expose:
+      - '3000'
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=8m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges=true
+    # Same spelling as markets/homeassistant: a hard ceiling for a public-facing
+    # process that parses untrusted bodies.
+    deploy:
+      resources:
+        limits:
+          memory: 192M
+    networks:
+      - personal-site-net
+    logging:
+      driver: json-file
+      options:
+        max-size: '10m'
+        max-file: '3'
+

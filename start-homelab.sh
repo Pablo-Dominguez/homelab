@@ -131,6 +131,49 @@ if [ ! -s "$REPO_ROOT/price-fetcher/fetch-prices.sh" ]; then
   exit 1
 fi
 
+# personal-site-web and personal-site-contact are built from ./personal-site and
+# ./personal-site/contact. Both are multi-stage Dockerfiles that COPY the source,
+# so a missing file only fails after the node/npm layers have run -- or, for a
+# missing Caddyfile, produces an image that serves nothing and dies on start.
+# Check the files the builds actually need, not just that the directories exist.
+for site_file in \
+  personal-site/Dockerfile \
+  personal-site/Caddyfile \
+  personal-site/package.json \
+  personal-site/package-lock.json \
+  personal-site/contact/Dockerfile \
+  personal-site/contact/package.json \
+  personal-site/contact/package-lock.json; do
+  if [ ! -s "$REPO_ROOT/$site_file" ]; then
+    echo "ERROR: personal-site source '$site_file' is missing or empty." >&2
+    echo "       docker-compose.services.yml builds ./personal-site and" >&2
+    echo "       ./personal-site/contact into the two personal-site images." >&2
+    exit 1
+  fi
+done
+
+# SITE_URL is a build arg, so it is baked into the canonical tags, Open Graph
+# URLs, the sitemap and the RSS feed at build time, while the router host comes
+# from PERSONAL_SITE_DOMAIN at run time. Compose defaults both to
+# user.<STREAMING_DOMAIN>, so leaving them unset is the normal case; setting
+# only one of them (or the URL to a different origin) yields a site that renders
+# perfectly and links to the wrong place, which nothing at runtime reports.
+# Warn instead of failing: the fix is a rebuild, not a restart.
+site_domain="$(env_value PERSONAL_SITE_DOMAIN)"
+site_url="$(env_value PERSONAL_SITE_URL)"
+if [ -z "$site_domain" ]; then
+  streaming_domain="$(env_value STREAMING_DOMAIN)"
+  if [ -n "$streaming_domain" ]; then
+    site_domain="user.$streaming_domain"
+  fi
+fi
+if [ -n "$site_url" ] && [ -n "$site_domain" ] && [ "$site_url" != "https://$site_domain" ]; then
+  echo "WARNING: PERSONAL_SITE_URL ($site_url) does not match the personal-site" >&2
+  echo "         router host (https://$site_domain). SITE_URL is a build arg baked" >&2
+  echo "         into canonical/OpenGraph/sitemap/RSS URLs, so the site would link" >&2
+  echo "         to the wrong origin. Align them, then rebuild personal-site-web." >&2
+fi
+
 # Immich starts its Redis with --requirepass. Refuse to start without a
 # password so it cannot silently come up unauthenticated.
 if [ -z "$(env_value REDIS_PASSWORD)" ]; then
