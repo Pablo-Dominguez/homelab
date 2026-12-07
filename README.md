@@ -658,11 +658,16 @@ the window selected in the header (`1W … MAX`). The browser refreshes every
   a self-recorded line is never mistaken for Onvista's series (`points_source` in
   `/api/dashboard`: `upstream` / `local` / `none`). Samples are keyed by the
   quote's own timestamp, so a closed market cannot append the same instant
-  twice; the files are compacted once a day (7 days at full resolution, hourly
-  up to 120 days, daily beyond — ~5k samples per instrument per year). Recording
-  is best-effort by design: an unwritable directory turns it off
-  (`history.writable=false`) instead of failing the service, and the charts then
-  fall back to whatever the upstream still answers.
+  twice. Its resolution follows your visits rather than a timer: a sample is
+  only written when a quote is actually fetched, there is no background
+  sampler, and the quote snapshot lives `max(MARKETS_QUOTE_TTL, Onvista's own
+  max-age)` ≈ 50 min — so an open dashboard records about one point per 50 min
+  and a week nobody looks at records nothing (`MARKETS_HISTORY_MIN_INTERVAL`,
+  240 s, is only a throttle). The files are compacted once a day (7 days at full
+  resolution, hourly up to 120 days, daily beyond — ~5k samples per instrument
+  per year). Recording is best-effort by design: an unwritable directory turns
+  it off (`history.writable=false`) instead of failing the service, and the
+  charts then fall back to whatever the upstream still answers.
 - Nothing to configure: `MARKETS_DOMAIN` is optional with the nested default
   `markets.${STREAMING_DOMAIN}`, so the hostname is labels-only — no `.env`
   entry, no DuckDNS record and no published port. AdGuard's
