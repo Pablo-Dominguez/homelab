@@ -1,0 +1,68 @@
+---
+title: Self-hosting everything, including this site
+summary: One Linux host, nine compose files and a single Traefik edge — DNS filtering, a VPN, photos, home automation, and the two containers that serve this page.
+year: '2026'
+tags: ['Self-hosting', 'Traefik', 'Docker']
+kind: personal
+order: 6
+---
+
+This page arrives from a machine in my flat. Not a VPS: a Linux box that also runs the DNS for the
+house, the VPN I use from trains, the photo library and the home automation. Building it was the most
+useful infrastructure education I have had, because every mistake was mine and every outage had a user
+I could hear.
+
+## The constraint
+
+One host, no orchestration layer, no on-call rota — and it still has to survive a reboot at 3am while
+nobody is watching. A Kubernetes distribution would have been the wrong answer: I wanted services
+that restart themselves, not a control plane to babysit.
+
+The second constraint is honesty. A homelab rots quietly: a container pinned two years ago keeps
+running until the day it does not. Anything that is not written down and tested is already broken, it
+just has not noticed yet.
+
+## The shape of it
+
+- **Compose, split by responsibility.** Nine files — base, proxy, VPN, media, home, services, plus one
+  per heavy application — merged in a fixed order by one script. The merged result is generated, so
+  what actually runs is reviewable in a diff rather than living in someone's shell history.
+- **One edge.** Traefik terminates TLS, obtains the certificates and routes by container label;
+  CrowdSec reads the access log and bans. Admin interfaces sit behind basic auth *and* an IP
+  allowlist, and the app that must stay LAN-only has no router at all.
+- **DNS as a feature, not plumbing.** AdGuard Home is the resolver for the whole house, so internal
+  names resolve to the host instead of leaking to a public record. A device that bypasses it with
+  hardcoded DNS gets a hairpin and a `403` — correct, and confusing enough that it took me an evening
+  to understand the first time.
+- **Network segmentation that means something.** The edge network is the only one everything shares;
+  the databases and the contact API live on their own `internal: true` bridges, so a compromised
+  container cannot reach the admin UIs by accident.
+- **State outside the repository, secrets inside it.** Databases, uploads and Home Assistant's
+  configuration live on the data drives; the credentials in the checkout are encrypted with
+  `git-crypt`, so the repository can be public-safe and still be the source of truth.
+- **Hardening as a habit.** Read-only root filesystems with a `tmpfs` for scratch where the image
+  supports it, `cap_drop: ALL`, `no-new-privileges`, memory caps, no published ports except the two
+  that must be (DNS and the VPN handshake), and a non-root user wherever the image allows one. Each of
+  those has cost me an afternoon of debugging; each of them has also made a container boring to own,
+  which is the point.
+
+## The half nobody demos
+
+The repository carries a status suite that checks the deployed stack, not the intention: containers
+healthy under the right user, routers answering through the certificate rather than through public
+DNS, headers, an anonymous request that must *not* be challenged, a form post that must traverse
+Traefik, Caddy and Express in that order. Alongside it, an audit script for the things that are easy
+to drift on.
+
+Two examples of why that matters more than the dashboards: the firewall needed its own rules for
+container-to-host traffic — Docker publishes ports past the host's input chain, so the rules that
+made the VPN work were not the ones I assumed — and Home Assistant refuses every request from a
+reverse proxy until it is told which proxies to trust, which it imports into its own storage and then
+ignores in YAML. Neither failure is visible until the thing is actually deployed.
+
+## Why it is worth the evenings
+
+Owning the whole path — DNS, TLS, routing, containers, backups — collapses a lot of abstractions I
+used to take on faith. When a feature I build at work fails at the network boundary, I know exactly
+what the boundary looks like now. And this page is the proof of work: two containers, a static build
+and a contact API, on the same edge as everything else.

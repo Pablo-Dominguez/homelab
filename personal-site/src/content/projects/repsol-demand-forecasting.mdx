@@ -1,0 +1,53 @@
+---
+title: Forecasting fuel demand across a station network
+summary: Daily demand for every station of a fuel retailer — PySpark ETL on Databricks, engineered calendar and lag features, and XGBoost models that had to beat a planner's spreadsheet.
+year: '2020'
+tags: ['Forecasting', 'XGBoost', 'PySpark', 'Databricks']
+order: 4
+featured: true
+---
+
+My first year in the industry came with two production projects, and this was the one with a deadline
+attached to a number someone else was going to act on: a fuel retailer wanted to know how much each of
+its stations would sell next week, so supply could be planned per site instead of per region.
+
+## The constraint
+
+Hundreds of stations, each with its own rhythm — a motorway site behaves nothing like one in a town
+centre, and both change on holidays, price moves and whatever is happening within a kilometre. The
+history was daily, noisy, and shorter than a deep model would have liked. The baseline was a
+spreadsheet that a planner had been tuning for years, which is a much harder thing to beat than an
+academic benchmark.
+
+## What I built
+
+- **The ETL in PySpark**, running on Databricks over Azure: raw station transactions to a daily
+  station/product table with a documented definition of "a day" — timezone, opening hours and
+  closures included, because that argument alone took a week to settle.
+- **Feature engineering as the actual model.** Lags and rolling means per station, day-of-week and
+  holiday flags, local events, promotions, and the station's own price history against its
+  neighbours.
+- **Gradient-boosted trees (XGBoost)** — one model per product family, retrained weekly — instead of
+  the sequence models I had reached for first: with this much noise and this little history per
+  series, the trees fitted better, trained in minutes, and could be explained to a planner.
+- **A rolling backtest** rather than a random split, scored against the spreadsheet, because a
+  time-series split is the only one that resembles how the forecast is actually used.
+
+```python
+model = XGBRegressor(
+    n_estimators=800,
+    learning_rate=0.03,
+    max_depth=6,
+    subsample=0.8,
+    colsample_bytree=0.8,
+    early_stopping_rounds=50,
+)
+model.fit(X_train, y_train, eval_set=[(X_valid, y_valid)])
+```
+
+## What I learned
+
+A forecast is only as good as the definition of the thing being forecast, and that definition is a
+conversation with the people who will use it — not a line in a ticket. It is also the project that
+taught me to keep the baseline in the room: if the model cannot beat the spreadsheet on the same
+weeks, there is nothing to deploy, and saying that out loud is part of the job.

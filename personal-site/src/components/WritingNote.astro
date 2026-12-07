@@ -1,0 +1,30 @@
+---
+import { site } from '../config/site';
+
+/**
+ * What replaces the post list while `site.writing.published` is false: one quiet
+ * panel with the placeholder quote and a line about what is coming. It lives in
+ * a component so `/blog` and the homepage's writing section cannot word the same
+ * absence differently, and so bringing the archive back is a one-line flag in
+ * `src/config/site.ts` rather than a hunt through two pages.
+ */
+interface Props {
+  class?: string;
+}
+
+const { class: className = '' } = Astro.props;
+const { eyebrow, quote, note } = site.writing.placeholder;
+---
+
+<figure class:list={['panel glass p-8 sm:p-10', className]}>
+  <p class="eyebrow flex items-center gap-2">
+    <span class="inline-block size-1.5 rounded-full bg-brand" aria-hidden="true" />
+    {eyebrow}
+  </p>
+  <blockquote class="mt-4 max-w-2xl font-display text-xl leading-relaxed tracking-tight text-ink sm:text-2xl">
+    &ldquo;{quote}&rdquo;
+  </blockquote>
+  <figcaption class="mt-4 max-w-xl text-[0.95rem] leading-relaxed text-ink-muted">
+    {note}
+  </figcaption>
+</figure>

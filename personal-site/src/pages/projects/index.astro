@@ -1,0 +1,117 @@
+---
+import { getCollection } from 'astro:content';
+import CtaPanel from '../../components/CtaPanel.astro';
+import ProjectCard from '../../components/ProjectCard.astro';
+import SectionHeading from '../../components/SectionHeading.astro';
+import { site } from '../../config/site';
+import BaseLayout from '../../layouts/BaseLayout.astro';
+
+const projects = (await getCollection('projects', ({ data }) => !data.draft)).sort(
+  (a, b) => a.data.order - b.data.order,
+);
+
+/**
+ * Client/employer delivery and personal projects are shown apart: the homelab is
+ * not professional experience, and mixing it into the case studies flattens both.
+ * The split is driven by `kind` in each file's frontmatter.
+ */
+const groups = [
+  {
+    id: 'professional',
+    eyebrow: 'Client & employer work',
+    title: 'Delivered inside a team',
+    description:
+      'Systems built for an employer or a client, with the constraint that made them interesting — and what changed once they were running.',
+    projects: projects.filter((project) => project.data.kind === 'professional'),
+  },
+  {
+    id: 'personal',
+    eyebrow: 'Personal',
+    title: 'Built for myself',
+    description:
+      'Things I run, break and document on my own time. Same standards, nobody to blame.',
+    projects: projects.filter((project) => project.data.kind === 'personal'),
+  },
+].filter((group) => group.projects.length > 0);
+
+const allTags = [...new Set(projects.flatMap((project) => project.data.tags))].sort();
+---
+
+<BaseLayout
+  title="Work"
+  description={`Selected projects by ${site.fullName}: ${projects.map((p) => p.data.title).join(', ')}.`}
+>
+  <header class="max-w-3xl">
+    <p class="eyebrow">Portfolio</p>
+    <h1 class="mt-3 font-display text-4xl font-semibold tracking-tight sm:text-5xl">
+      Selected <span class="accent-text">work</span>
+    </h1>
+    <p class="mt-5 text-[1.02rem] leading-relaxed text-ink-soft">
+      Systems I have designed and shipped: agents, retrieval pipelines, computer vision, and the
+      platform work that keeps them reproducible. Each one notes the constraint that made it
+      interesting — and what actually changed afterwards. The projects I build for myself are listed
+      separately, further down.
+    </p>
+    <p class="mt-4 flex flex-wrap items-center gap-2 text-xs text-ink-muted">
+      <span class="chip chip-brand">{projects.length} projects</span>
+      {
+        allTags.map((tag) => (
+          <span class="chip">
+            {tag}
+          </span>
+        ))
+      }
+    </p>
+  </header>
+
+  {
+    groups.map((group) => (
+      <section class="mt-16" aria-labelledby={`${group.id}-heading`}>
+        <SectionHeading
+          id={`${group.id}-heading`}
+          eyebrow={group.eyebrow}
+          title={group.title}
+          description={group.description}
+        >
+          <Fragment slot="action">
+            <span class="chip shrink-0">
+              {group.projects.length} {group.projects.length === 1 ? 'project' : 'projects'}
+            </span>
+          </Fragment>
+        </SectionHeading>
+
+        <div class="mt-8 grid gap-5 md:grid-cols-2">
+          {group.projects.map((project) => (
+            <ProjectCard
+              title={project.data.title}
+              summary={project.data.summary}
+              year={project.data.year}
+              tags={project.data.tags}
+              links={project.data.links}
+              featured={project.data.featured}
+              href={`/projects/${project.id}`}
+            />
+          ))}
+        </div>
+      </section>
+    ))
+  }
+
+  {
+    projects.length === 0 && (
+      <p class="mt-12 text-sm text-ink-muted">
+        No projects published yet — add a file to <code class="font-mono">src/content/projects/</code>.
+      </p>
+    )
+  }
+
+  <div class="mt-16">
+    <CtaPanel primaryLabel="Get in touch" primaryHref="/contact">
+      <Fragment slot="title">Something missing?</Fragment>
+      <Fragment slot="body">
+        Most of this was built inside client teams, so the write-ups describe the problem and the
+        decisions rather than the code. Happy to go deeper in a call.
+      </Fragment>
+    </CtaPanel>
+  </div>
+</BaseLayout>

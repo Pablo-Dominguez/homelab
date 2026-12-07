@@ -1,0 +1,59 @@
+---
+import { site } from '../config/site';
+import Icon from './Icon.astro';
+import ProfileCard from './ProfileCard.astro';
+import SocialLinks from './SocialLinks.astro';
+
+const accent = site.headlineAccent;
+const headlineStart = site.headline.split(accent)[0];
+---
+
+<section class="relative pt-4 sm:pt-8">
+  <div class="grid items-start gap-12 lg:grid-cols-[1.15fr_0.85fr] lg:gap-14">
+    <!-- Copy -->
+    <div class="animate-fade-up">
+      {
+        site.availability && (
+          <p class="inline-flex items-center gap-2 rounded-md border border-line/70 bg-glass px-2.5 py-1 text-xs font-medium text-ink-soft">
+            <span
+              class="inline-block size-1.5 rounded-full bg-emerald-600 dark:bg-emerald-400"
+              aria-hidden="true"
+            />
+            {site.availability}
+          </p>
+        )
+      }
+
+      <h1
+        class="mt-6 font-display text-[2.4rem] font-semibold leading-[1.1] tracking-[-0.025em] sm:text-5xl lg:text-[3.4rem]"
+      >
+        {headlineStart}<span class="accent-text">{accent}</span>
+      </h1>
+
+      <p class="mt-6 max-w-xl text-[1.02rem] leading-relaxed text-ink-soft">
+        {site.tagline}
+      </p>
+
+      <div class="mt-8 flex flex-wrap items-center gap-3">
+        <a href="/projects" class="btn btn-primary">
+          Selected work
+          <Icon name="arrow-right" class="size-4" />
+        </a>
+        <a href="/blog" class="btn btn-ghost">Read the notes</a>
+      </div>
+
+      <div class="mt-10 flex flex-wrap items-center gap-x-6 gap-y-3">
+        <SocialLinks />
+        <p class="inline-flex items-center gap-1.5 text-xs text-ink-muted">
+          <Icon name="pin" class="size-3.5" />
+          {site.location}
+        </p>
+      </div>
+    </div>
+
+    <!-- Profile card — the same component the /about rail uses -->
+    <div class="animate-fade-up">
+      <ProfileCard />
+    </div>
+  </div>
+</section>

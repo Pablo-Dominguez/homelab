@@ -1,0 +1,41 @@
+---
+title: Boring pipelines are the ones that survive
+description: Idempotent jobs, versioned inputs and alerts that mean something. A Spark pipeline is only as good as the person who has to debug it on call.
+pubDate: 2025-11-21
+tags: ['Data engineering', 'Spark', 'Process']
+---
+
+Every pipeline I have inherited that was on fire had the same three problems: it rewrites without
+being safe to rerun, it reads a table that changes underneath it, and its alerts fire so often that
+someone muted the channel a year ago.
+
+None of those are hard engineering problems. They are habits.
+
+## Three rules I will defend in review
+
+1. **Reruns are free, or it is broken.** A job over a date range must be idempotent: writing a
+   partition means replacing it, not appending to it.
+2. **Inputs are versioned.** A model or report that reads a live table can never be reproduced. Read a
+   view or a snapshot, and pin the version in the job config.
+3. **An alert means someone acts.** If a failure needs no action, it is a log line. If it needs
+   action, it needs a runbook entry too.
+
+```python
+def daily_job(ds: str) -> None:
+    df = spark.read.parquet(f"{INPUT_ROOT}/dt={ds}")
+    (
+        df.transform(clean).transform(enrich)
+          .write.mode("overwrite")
+          .option("replaceWhere", f"dt = '{ds}'")
+          .parquet(OUTPUT_ROOT)
+    )
+```
+
+## What "boring" buys you
+
+When the on-call engineer is not me, the schedule holds, the backfill takes one command, and the
+number in the morning report matches the number in the warehouse — nobody thanks you for that. That
+is the point. The pipeline is supposed to disappear into the background.
+
+The alternative, in my experience, is a Slack thread at 3am where four people rediscover how the
+job was assembled. Excitement is a bad metric for infrastructure.

@@ -1,0 +1,24 @@
+---
+import Icon from './Icon.astro';
+
+interface Props {
+  class?: string;
+}
+const { class: className = '' } = Astro.props;
+---
+
+<button
+  type="button"
+  data-theme-toggle
+  aria-pressed="false"
+  aria-label="Toggle colour theme"
+  title="Toggle colour theme"
+  class:list={[
+    'group relative grid size-9 shrink-0 place-items-center rounded-md border border-line/70 bg-glass text-ink-muted transition-colors hover:border-line-strong hover:text-ink',
+    className,
+  ]}
+>
+  <Icon name="sun" class="size-[18px] dark:hidden" />
+  <Icon name="moon" class="hidden size-[18px] dark:block" />
+  <span class="sr-only">Toggle colour theme</span>
+</button>

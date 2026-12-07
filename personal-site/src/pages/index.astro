@@ -1,0 +1,150 @@
+---
+import { getCollection } from 'astro:content';
+import CtaPanel from '../components/CtaPanel.astro';
+import Hero from '../components/Hero.astro';
+import Icon from '../components/Icon.astro';
+import PostCard from '../components/PostCard.astro';
+import PrincipleCard from '../components/PrincipleCard.astro';
+import ProjectCard from '../components/ProjectCard.astro';
+import SectionHeading from '../components/SectionHeading.astro';
+import SkillGroupCard from '../components/SkillGroupCard.astro';
+import WritingNote from '../components/WritingNote.astro';
+import { site } from '../config/site';
+import BaseLayout from '../layouts/BaseLayout.astro';
+import { readingTime } from '../lib/utils';
+
+const allProjects = (await getCollection('projects', ({ data }) => !data.draft)).sort(
+  (a, b) => a.data.order - b.data.order,
+);
+const featured = allProjects.filter((project) => project.data.featured);
+const shownProjects = (featured.length > 0 ? featured : allProjects).slice(0, 3);
+
+const posts = site.writing.published
+  ? (
+      await getCollection('blog', ({ data }) => {
+        const published = import.meta.env.DEV ? true : data.pubDate <= new Date();
+        return !data.draft && published;
+      })
+    )
+      .sort((a, b) => b.data.pubDate.valueOf() - a.data.pubDate.valueOf())
+      .slice(0, 3)
+  : [];
+---
+
+<BaseLayout structuredData>
+  <Hero />
+
+  <!-- Selected work -->
+  <section class="mt-28 sm:mt-36" aria-labelledby="work-heading">
+    <SectionHeading
+      id="work-heading"
+      eyebrow="Selected work"
+      title="Systems I have shipped"
+      description="A few projects where I owned the decision and the pipeline — from the first question to the alert that fires at 3am."
+    >
+      <a slot="action" href="/projects" class="btn btn-ghost hidden sm:inline-flex">
+        All projects
+        <Icon name="arrow-right" class="size-4" />
+      </a>
+    </SectionHeading>
+
+    <div class="mt-10 grid gap-5 md:grid-cols-2 lg:grid-cols-3">
+      {
+        shownProjects.map((project) => (
+          <ProjectCard
+            title={project.data.title}
+            summary={project.data.summary}
+            year={project.data.year}
+            tags={project.data.tags}
+            links={project.data.links}
+            featured={project.data.featured}
+            href={`/projects/${project.id}`}
+          />
+        ))
+      }
+    </div>
+
+    <a href="/projects" class="btn btn-ghost mt-8 inline-flex w-full sm:hidden">
+      All projects
+      <Icon name="arrow-right" class="size-4" />
+    </a>
+  </section>
+
+  <!-- How I work -->
+  <section class="mt-28 sm:mt-32" aria-labelledby="principles-heading">
+    <SectionHeading id="principles-heading" eyebrow="How I work" title="Four habits that survive contact with reality" />
+    <div class="mt-10 grid gap-4 sm:grid-cols-2">
+      {
+        site.about.principles.map((principle, index) => (
+          <PrincipleCard index={index} title={principle.title} body={principle.body} />
+        ))
+      }
+    </div>
+  </section>
+
+  <!-- Writing -->
+  <section class="mt-28 sm:mt-32" aria-labelledby="writing-heading">
+    <SectionHeading
+      id="writing-heading"
+      eyebrow="Writing"
+      title="Notes from the pipeline"
+      description="Longer thoughts on LLM features, evaluation and the unglamorous parts of running data platforms."
+    >
+      <a slot="action" href="/blog" class="btn btn-ghost hidden sm:inline-flex">
+        All posts
+        <Icon name="arrow-right" class="size-4" />
+      </a>
+    </SectionHeading>
+
+    {
+      posts.length > 0 ? (
+        <div class="mt-8 space-y-1">
+          {posts.map((post) => (
+            <PostCard
+              title={post.data.title}
+              description={post.data.description}
+              pubDate={post.data.pubDate}
+              tags={post.data.tags}
+              minutes={readingTime(post.body)}
+              href={`/blog/${post.id}`}
+            />
+          ))}
+        </div>
+      ) : (
+        <WritingNote class="mt-8" />
+      )
+    }
+  </section>
+
+  <!-- Skills -->
+  <section class="mt-28 sm:mt-32" aria-labelledby="skills-heading">
+    <SectionHeading id="skills-heading" eyebrow="Toolbox" title="What I reach for" />
+    <div class="mt-10 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+      {
+        site.skills.map((group) => (
+          <SkillGroupCard title={group.title} items={group.items} />
+        ))
+      }
+    </div>
+  </section>
+
+  <!-- CTA -->
+  <section class="mt-28 sm:mt-32">
+    <CtaPanel
+      align="center"
+      eyebrow="Next project"
+      primaryLabel="Start a conversation"
+      primaryHref="/contact"
+      secondaryLabel="More about me"
+      secondaryHref="/about"
+    >
+      <Fragment slot="title">
+        Got a model that needs to <span class="accent-text">survive production?</span>
+      </Fragment>
+      <Fragment slot="body">
+        Happy to talk about data platforms, LLM features, or the unglamorous work of keeping them
+        running. Tell me what you are building and where it hurts.
+      </Fragment>
+    </CtaPanel>
+  </section>
+</BaseLayout>

@@ -1,0 +1,100 @@
+---
+import { site } from '../config/site';
+import Icon from './Icon.astro';
+import ThemeToggle from './ThemeToggle.astro';
+
+const path = Astro.url.pathname.replace(/\/+$/, '') || '/';
+const isActive = (href: string) => (href === '/' ? path === '/' : path.startsWith(href));
+---
+
+<header class="sticky top-0 z-50 w-full">
+  <div class="glass-strong border-b border-line/70">
+    <div class="mx-auto flex h-16 w-full max-w-6xl items-center justify-between gap-4 px-5 sm:px-8">
+      <!-- Wordmark -->
+      <a
+        href="/"
+        class="group flex items-center gap-2.5 rounded-full"
+        aria-label={`${site.fullName} — home`}
+      >
+        <span
+          class="grid size-9 place-items-center rounded-lg bg-ink text-sm font-semibold text-canvas"
+          aria-hidden="true"
+        >
+          {site.name.slice(0, 1)}
+        </span>
+        <span class="font-display text-[1.05rem] font-semibold tracking-tight">
+          {site.name}<span class="text-brand">.</span>
+        </span>
+      </a>
+
+      <!-- Desktop nav -->
+      <nav class="hidden items-center gap-1 md:flex" aria-label="Main">
+        {
+          site.nav.map((item) => (
+            <a
+              href={item.href}
+              aria-current={isActive(item.href) ? 'page' : undefined}
+              class:list={[
+                'rounded-md px-3 py-2 text-sm font-medium transition-colors',
+                isActive(item.href)
+                  ? 'bg-ink/[0.07] text-ink'
+                  : 'text-ink-muted hover:bg-ink/5 hover:text-ink',
+              ]}
+            >
+              {item.label}
+            </a>
+          ))
+        }
+      </nav>
+
+      <div class="flex items-center gap-2">
+        <ThemeToggle />
+        <button
+          type="button"
+          data-menu-toggle
+          aria-controls="mobile-nav"
+          aria-expanded="false"
+          aria-label="Open menu"
+          class="group relative grid size-9 place-items-center rounded-md border border-line/70 bg-glass text-ink transition hover:border-line-strong hover:text-brand md:hidden"
+        >
+          <Icon
+            name="menu"
+            class="size-[18px] transition-opacity group-aria-expanded:opacity-0"
+          />
+          <Icon
+            name="close"
+            class="absolute inset-0 m-auto size-[18px] opacity-0 transition-opacity group-aria-expanded:opacity-100"
+          />
+        </button>
+      </div>
+    </div>
+
+    <!-- Mobile nav -->
+    <div
+      id="mobile-nav"
+      data-open="false"
+      inert
+      class="hidden border-t border-line/70 bg-canvas data-[open=true]:block md:hidden"
+    >
+      <nav class="mx-auto flex w-full max-w-6xl flex-col gap-1 px-5 pb-5 pt-3" aria-label="Mobile">
+        {
+          site.nav.map((item) => (
+            <a
+              href={item.href}
+              aria-current={isActive(item.href) ? 'page' : undefined}
+              class:list={[
+                'flex items-center justify-between rounded-lg px-3.5 py-2.5 text-[0.95rem] font-medium transition-colors',
+                isActive(item.href)
+                  ? 'bg-ink/[0.07] text-ink'
+                  : 'text-ink-soft hover:bg-ink/5 hover:text-ink',
+              ]}
+            >
+              {item.label}
+              <Icon name="arrow-right" class="size-4 opacity-50" />
+            </a>
+          ))
+        }
+      </nav>
+    </div>
+  </div>
+</header>

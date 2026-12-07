@@ -1,0 +1,52 @@
+---
+import Icon from '../components/Icon.astro';
+import BaseLayout from '../layouts/BaseLayout.astro';
+---
+
+<BaseLayout title="Page not found" description="That page does not exist — but the good stuff is one click away." noindex>
+  <section class="mx-auto flex min-h-[62vh] max-w-2xl flex-col items-center justify-center text-center">
+    <p class="font-mono text-[0.7rem] uppercase tracking-[0.3em] text-ink-muted">Error 404</p>
+    <p class="mt-4 font-display text-[5.5rem] font-semibold leading-none tracking-tighter accent-text sm:text-[7rem]">
+      404
+    </p>
+    <h1 class="mt-4 font-display text-2xl font-semibold tracking-tight sm:text-3xl">
+      This page took a different route
+    </h1>
+    <p class="mt-3 max-w-md text-sm leading-relaxed text-ink-muted">
+      The link may be old, or the page moved. Everything below still works.
+    </p>
+
+    <div class="mt-8 flex flex-wrap items-center justify-center gap-3">
+      <a href="/" class="btn btn-primary">
+        Back home
+        <Icon name="arrow-right" class="size-4" />
+      </a>
+      <a href="/projects" class="btn btn-ghost">Projects</a>
+      <a href="/blog" class="btn btn-ghost">Writing</a>
+    </div>
+
+    <div class="panel glass mt-12 w-full p-5 text-left">
+      <p class="eyebrow">Popular</p>
+      <ul class="mt-3 divide-y divide-line/60">
+        <li>
+          <a href="/blog/static-site-in-docker" class="flex items-center justify-between gap-4 py-2.5 text-sm text-ink-soft transition-colors hover:text-brand">
+            Shipping a static site with Docker
+            <Icon name="arrow-up-right" class="size-4 shrink-0" />
+          </a>
+        </li>
+        <li>
+          <a href="/projects/sql-agent" class="flex items-center justify-between gap-4 py-2.5 text-sm text-ink-soft transition-colors hover:text-brand">
+            A SQL agent for people who do not write SQL
+            <Icon name="arrow-up-right" class="size-4 shrink-0" />
+          </a>
+        </li>
+        <li>
+          <a href="/contact" class="flex items-center justify-between gap-4 py-2.5 text-sm text-ink-soft transition-colors hover:text-brand">
+            Get in touch
+            <Icon name="arrow-up-right" class="size-4 shrink-0" />
+          </a>
+        </li>
+      </ul>
+    </div>
+  </section>
+</BaseLayout>

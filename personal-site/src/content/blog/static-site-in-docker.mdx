@@ -1,0 +1,94 @@
+---
+title: Shipping a static site with Docker, and not regretting it
+description: A two-stage build, a 40 MB image, a healthcheck that actually means something, and why the API gets its own container.
+pubDate: 2026-01-08
+tags: ['Docker', 'Astro', 'Infrastructure']
+---
+
+Static sites and Docker are usually a bad match in people's heads: why containerise HTML? Because
+the container is how the rest of your stack talks to it. Reproducible builds, one deploy artifact per
+commit, and the same `docker compose up` locally and in production.
+
+## Two stages, two jobs
+
+```dockerfile
+FROM node:24-alpine AS build
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci
+COPY . .
+ARG SITE_URL
+ENV SITE_URL=${SITE_URL}
+RUN npm run build
+
+FROM caddy:2-alpine AS runtime
+COPY --from=build /app/dist /srv
+EXPOSE 80
+```
+
+The build stage has Node, the runtime stage does not. The image that ends up serving traffic is about
+40 MB and contains no `node_modules`, no shell scripts and no package manager.
+
+## Healthchecks that mean something
+
+`HEALTHCHECK CMD wget -qO- http://127.0.0.1/healthz` is only useful if `/healthz` is served by the
+same process that serves your pages. A file on disk does not prove Caddy can route to it.
+
+That is why the route lives in the server config, not in `public/`:
+
+```nginx
+handle /healthz {
+	respond "ok" 200
+}
+```
+
+## The API is a different container
+
+A static container cannot send email. Rather than adding a server runtime to a site that does not
+need one, the contact form posts to a sibling service on the same private network:
+
+```yaml
+services:
+  web:
+    build: .
+    networks: [internal]
+    read_only: true
+    tmpfs: [/tmp]
+  contact:
+    build: ./contact
+    networks: [internal]
+    environment:
+      SMTP_HOST: ${SMTP_HOST}
+```
+
+Caddy proxies `/api/*` to `contact:3000`, so the browser only ever sees one origin. No CORS, no
+third-party form provider, no surprise downtime when someone else's status page goes red.
+
+## Where it actually runs
+
+Containers only earn their keep if the rest of the stack speaks the same language, so this site does
+not publish a port. Traefik terminates TLS at the edge of my homelab and routes the hostname to the
+Caddy container; CrowdSec reads that proxy's access log, AdGuard answers internal names so a LAN
+request never leaves the house, and the rate limiter sees the real client IP because Caddy trusts
+`X-Forwarded-For` only from private ranges.
+
+Three consequences of running it that way:
+
+- **No port mapping anywhere.** The only way in is the edge, so a router mistake is visible
+  immediately instead of hidden behind an exposed port.
+- **One origin.** Caddy proxies `/api/*` to the contact container, which lives on its own `internal`
+  network with SMTP egress and nothing else — it cannot reach the edge, the admin UIs or a database
+  if it is ever compromised.
+- **A rebuild, not a restart, when the URL changes.** `SITE_URL` is a build arg: canonical tags, Open
+  Graph URLs, the sitemap and the feed are baked into the image, and a stale one looks like a working
+  deploy right up until something links to the wrong origin.
+
+The compose file shipped with this site is deliberately the plain version, so it starts without a
+reverse proxy in front of it; the homelab keeps the labels and the routing.
+
+## What I would do differently
+
+Pin the base image by digest, not by tag. `node:24-alpine` changed under me once between a Friday
+deploy and a Monday rebuild, and the only symptom was a slightly different CSS ordering.
+
+Static does not mean simple. It means the complexity is in one place you control.

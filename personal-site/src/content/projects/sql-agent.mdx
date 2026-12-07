@@ -1,0 +1,44 @@
+---
+title: A SQL agent for people who do not write SQL
+summary: An NLP-driven agent framework that turns a plain-language question into a reviewed, runnable query against a live warehouse schema.
+year: '2024'
+tags: ['GenAI', 'LangGraph', 'FastAPI']
+order: 2
+featured: true
+---
+
+Analysts were queuing behind a handful of people who could write the queries. The ask was a
+chatbot; the actual requirement was answers that the requester could trust enough to put in a deck.
+
+## The constraint
+
+The warehouse has hundreds of tables with names that mean nothing outside the team that owns them.
+A naive text-to-SQL prompt produced queries that ran — and returned the wrong number, quietly, which
+is the worst possible failure mode.
+
+## What I built
+
+- **A graph, not a prompt.** Retrieval of the relevant tables, schema summarisation, query drafting,
+  a validation pass and a repair loop are separate nodes with separate failure modes, so a bad draft
+  is retried instead of shipped.
+- **Schema retrieval first.** The agent only ever sees the slice of the schema that the question
+  plausibly needs, which cut hallucinated column names dramatically.
+- **A typed contract.** The graph talks to the rest of the service through Pydantic models; the
+  FastAPI layer, the evals and the front end all consume the same shape.
+- **Local models where they fit.** Ollama for development and for the low-sensitivity paths, Azure
+  endpoints for the rest, so nobody needs a cloud budget to run the test suite.
+
+```python
+graph = StateGraph(AgentState)
+graph.add_node('retrieve_schema', retrieve_schema)
+graph.add_node('draft_sql', draft_sql)
+graph.add_node('validate', validate_sql)
+graph.add_node('repair', repair_sql)
+graph.add_conditional_edges('validate', needs_repair, {'yes': 'repair', 'no': END})
+```
+
+## What changed
+
+The useful measure was not accuracy on a benchmark but the share of questions answered without a
+human in the loop, and the share of those that were later contested. Every contested answer became
+an eval case — the suite grew from the failures, which is exactly what it is for.

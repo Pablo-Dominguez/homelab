@@ -1,0 +1,142 @@
+---
+import { getCollection, render } from 'astro:content';
+import Icon from '../../components/Icon.astro';
+import { site } from '../../config/site';
+import BaseLayout from '../../layouts/BaseLayout.astro';
+
+export async function getStaticPaths() {
+  const projects = (await getCollection('projects', ({ data }) => !data.draft)).sort(
+    (a, b) => a.data.order - b.data.order,
+  );
+
+  return projects.map((project, index) => ({
+    params: { slug: project.id },
+    props: {
+      project,
+      previous: projects[index - 1] ?? null,
+      next: projects[index + 1] ?? null,
+    },
+  }));
+}
+
+const { project, previous, next } = Astro.props;
+const { Content } = await render(project);
+
+const schema = {
+  '@context': 'https://schema.org',
+  '@type': 'CreativeWork',
+  name: project.data.title,
+  description: project.data.summary,
+  dateCreated: project.data.year,
+  url: new URL(`/projects/${project.id}/`, site.url).href,
+  author: { '@type': 'Person', name: site.fullName, url: site.url },
+  keywords: project.data.tags.join(', '),
+};
+---
+
+<BaseLayout
+  title={project.data.title}
+  description={project.data.summary}
+  type="article"
+>
+  <script type="application/ld+json" set:html={JSON.stringify(schema)} is:inline />
+
+  <article class="mx-auto max-w-3xl">
+    <nav aria-label="Breadcrumb" class="mb-8 text-xs text-ink-muted">
+      <a href="/projects" class="inline-flex items-center gap-1.5 transition-colors hover:text-brand">
+        <Icon name="arrow-right" class="size-3.5 rotate-180" />
+        All projects
+      </a>
+    </nav>
+
+    <header>
+      <div class="flex flex-wrap items-center gap-3 text-xs text-ink-muted">
+        <span class="chip chip-brand">{project.data.year}</span>
+        <span class="chip">
+          {project.data.kind === 'personal' ? 'Personal project' : 'Client work'}
+        </span>
+        {project.data.featured && <span class="chip">Featured</span>}
+      </div>
+
+      <h1 class="mt-5 font-display text-[2.1rem] font-semibold leading-[1.1] tracking-[-0.03em] sm:text-[2.85rem]">
+        {project.data.title}
+      </h1>
+      <p class="mt-5 text-lg leading-relaxed text-ink-soft">{project.data.summary}</p>
+
+      {
+        project.data.tags.length > 0 && (
+          <ul class="mt-6 flex flex-wrap gap-1.5">
+            {project.data.tags.map((tag) => (
+              <li class="chip">{tag}</li>
+            ))}
+          </ul>
+        )
+      }
+
+      {
+        project.data.links.length > 0 && (
+          <div class="mt-7 flex flex-wrap gap-2.5">
+            {project.data.links.map((link, index) => (
+              <a
+                href={link.href}
+                target="_blank"
+                rel="noopener noreferrer"
+                class:list={['btn', index === 0 ? 'btn-primary' : 'btn-ghost']}
+              >
+                {link.label}
+                <Icon name="external" class="size-4" />
+              </a>
+            ))}
+          </div>
+        )
+      }
+
+      <div class="mt-10 h-px bg-line" aria-hidden="true"></div>
+    </header>
+
+    <div class="prose prose-site mt-10 max-w-none">
+      <Content />
+    </div>
+
+    <footer class="mt-16 grid gap-3 sm:grid-cols-2">
+      {
+        previous && (
+          <a
+            href={`/projects/${previous.id}`}
+            class="group card glass p-5 transition-colors hover:border-brand/40"
+          >
+            <span class="eyebrow inline-flex items-center gap-1.5">
+              <Icon name="arrow-right" class="size-3 rotate-180" /> Previous
+            </span>
+            <p class="mt-2 text-sm font-medium text-ink transition-colors group-hover:text-brand">
+              {previous.data.title}
+            </p>
+          </a>
+        )
+      }
+      {
+        next && (
+          <a
+            href={`/projects/${next.id}`}
+            class="group card glass p-5 text-right transition-colors hover:border-brand/40 sm:col-start-2"
+          >
+            <span class="eyebrow inline-flex items-center gap-1.5">
+              Next <Icon name="arrow-right" class="size-3" />
+            </span>
+            <p class="mt-2 text-sm font-medium text-ink transition-colors group-hover:text-brand">
+              {next.data.title}
+            </p>
+          </a>
+        )
+      }
+    </footer>
+
+    <div class="panel glass mt-6 flex flex-wrap items-center justify-between gap-3 p-5">
+      <p class="text-sm text-ink-muted">Building something similar? I would love to hear about it.</p>
+      <a href="/contact" class="btn btn-primary !px-4 !py-2 text-sm">
+        Get in touch
+        <Icon name="arrow-right" class="size-4" />
+      </a>
+    </div>
+  </article>
+</BaseLayout>

@@ -1,0 +1,126 @@
+# Two containers, one origin:
+#   web     — Caddy serving the static build and proxying /api/* to the contact service
+#   contact — Express API that validates and delivers contact-form email over SMTP
+#
+# Quick start:
+#   cp .env.example .env      # then edit it
+#   docker compose up --build
+#   open http://localhost:8080
+#
+# Behind Traefik: uncomment the `proxy` network and the labels on `web`, then remove `ports`.
+
+name: personal-site
+
+services:
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        # Baked into canonical tags, Open Graph, sitemap and RSS at build time.
+        SITE_URL: ${SITE_URL:-https://example.com}
+    image: personal-site-web:local
+    restart: unless-stopped
+    depends_on:
+      contact:
+        condition: service_healthy
+    environment:
+      CONTACT_UPSTREAM: ${CONTACT_UPSTREAM:-contact:3000}
+    ports:
+      - '${WEB_PORT:-8080}:8080'
+    # The image only needs to read /srv and write to /tmp/caddy.
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ['CMD', 'wget', '-q', '-O', '/dev/null', 'http://127.0.0.1:8080/healthz']
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    networks:
+      - internal
+      # - proxy
+    # labels:
+    #   traefik.enable: 'true'
+    #   traefik.docker.network: 'proxy'
+    #   traefik.http.routers.personal-site.rule: 'Host(`${SITE_HOST:-example.com}`)'
+    #   traefik.http.routers.personal-site.entrypoints: 'websecure'
+    #   traefik.http.routers.personal-site.tls.certresolver: 'letsencrypt'
+    #   traefik.http.services.personal-site.loadbalancer.server.port: '8080'
+    #   # Optional: send HTTP to HTTPS at the edge instead of in Caddy.
+    #   traefik.http.routers.personal-site-http.rule: 'Host(`${SITE_HOST:-example.com}`)'
+    #   traefik.http.routers.personal-site-http.entrypoints: 'web'
+    #   traefik.http.routers.personal-site-http.middlewares: 'personal-site-redirect'
+    #   traefik.http.middlewares.personal-site-redirect.redirectscheme.scheme: 'https'
+    logging:
+      driver: json-file
+      options:
+        max-size: '10m'
+        max-file: '3'
+
+  contact:
+    build:
+      context: ./contact
+      dockerfile: Dockerfile
+    image: personal-site-contact:local
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: '3000'
+      # Without SMTP_HOST the service runs in dry-run mode and logs messages instead of sending.
+      # Set REQUIRE_SMTP=true to make a missing SMTP configuration fatal instead.
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_SECURE: ${SMTP_SECURE:-false}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      MAIL_TO: ${MAIL_TO:-}
+      MAIL_FROM: ${MAIL_FROM:-Website contact form <no-reply@example.com>}
+      MAIL_SUBJECT_PREFIX: ${MAIL_SUBJECT_PREFIX:-[website]}
+      REQUIRE_SMTP: ${REQUIRE_SMTP:-false}
+      DRY_RUN: ${DRY_RUN:-false}
+      # No-JS form posts: static confirmation page on success, back to the form on failure.
+      FORM_SUCCESS_PATH: ${FORM_SUCCESS_PATH:-/contact/thanks/}
+      FORM_ERROR_PATH: ${FORM_ERROR_PATH:-/contact/?error=1}
+      # Rate limiting is per container and in-memory: it resets on restart and scales with replicas.
+      RATE_LIMIT_WINDOW_MS: ${RATE_LIMIT_WINDOW_MS:-600000}
+      RATE_LIMIT_MAX: ${RATE_LIMIT_MAX:-5}
+    expose:
+      - '3000'
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,size=8m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3000/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    networks:
+      - internal
+    logging:
+      driver: json-file
+      options:
+        max-size: '10m'
+        max-file: '3'
+
+networks:
+  internal:
+    driver: bridge
+  # Shared edge network owned by Traefik:
+  #   docker network create proxy
+  # proxy:
+  #   external: true

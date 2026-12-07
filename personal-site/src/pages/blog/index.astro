@@ -1,0 +1,104 @@
+---
+import { getCollection } from 'astro:content';
+import PostCard from '../../components/PostCard.astro';
+import WritingNote from '../../components/WritingNote.astro';
+import { site } from '../../config/site';
+import BaseLayout from '../../layouts/BaseLayout.astro';
+import { readingTime } from '../../lib/utils';
+
+/**
+ * `site.writing.published` is false while the archive is a placeholder: the MDX
+ * files stay in `src/content/blog/`, but nothing here lists them and the page
+ * shows the note instead. The counts and tag chips go with the list — "0 posts,
+ * 0 min of reading" is a worse answer than the quote.
+ */
+const showPosts: boolean = site.writing.published;
+
+const posts = showPosts
+  ? (
+      await getCollection('blog', ({ data }) => {
+        const published = import.meta.env.DEV ? true : data.pubDate <= new Date();
+        return !data.draft && published;
+      })
+    ).sort((a, b) => b.data.pubDate.valueOf() - a.data.pubDate.valueOf())
+  : [];
+
+const tags = [...new Set(posts.flatMap((post) => post.data.tags))].sort();
+
+/** Group by year for a readable archive. */
+const byYear = posts.reduce<Record<string, typeof posts>>((groups, post) => {
+  const year = String(post.data.pubDate.getUTCFullYear());
+  groups[year] = [...(groups[year] ?? []), post];
+  return groups;
+}, {});
+const years = Object.keys(byYear).sort((a, b) => Number(b) - Number(a));
+
+const totalMinutes = posts.reduce((sum, post) => sum + readingTime(post.body), 0);
+---
+
+<BaseLayout title="Writing" description={`Essays and notes by ${site.fullName}.`}>
+  <header class="max-w-3xl">
+    <p class="eyebrow">Writing</p>
+    <h1 class="mt-3 font-display text-4xl font-semibold tracking-tight sm:text-5xl">
+      Notes from <span class="accent-text">the pipeline</span>
+    </h1>
+    <p class="mt-5 text-[1.02rem] leading-relaxed text-ink-soft">
+      LLM features, evaluation, and the data engineering that nobody screenshots. No schedule, no
+      growth hacks — just what I learn while building things that have to work on a Tuesday.
+    </p>
+
+    <div class="mt-6 flex flex-wrap items-center gap-2">
+      {showPosts && <span class="chip chip-brand">{posts.length} posts</span>}
+      {showPosts && <span class="chip">{totalMinutes} min of reading</span>}
+    </div>
+
+    {
+      showPosts && tags.length > 0 && (
+        <ul class="mt-4 flex flex-wrap gap-1.5">
+          {tags.map((tag) => (
+            <li class="chip">{tag}</li>
+          ))}
+        </ul>
+      )
+    }
+  </header>
+
+  {
+    showPosts ? (
+      <div class="mt-14 space-y-12">
+        {years.map((year) => (
+          <section aria-labelledby={`year-${year}`}>
+            <div class="flex items-center gap-4">
+              <h2 id={`year-${year}`} class="font-mono text-xs uppercase tracking-[0.22em] text-ink-muted">
+                {year}
+              </h2>
+              <span class="h-px flex-1 bg-line" aria-hidden="true" />
+            </div>
+            <div class="mt-4 space-y-1">
+              {byYear[year]!.map((post) => (
+                <PostCard
+                  title={post.data.title}
+                  description={post.data.description}
+                  pubDate={post.data.pubDate}
+                  tags={post.data.tags}
+                  minutes={readingTime(post.body)}
+                  href={`/blog/${post.id}`}
+                />
+              ))}
+            </div>
+          </section>
+        ))}
+      </div>
+    ) : (
+      <WritingNote class="mt-14" />
+    )
+  }
+
+  {
+    showPosts && posts.length === 0 && (
+      <p class="mt-12 text-sm text-ink-muted">
+        Nothing published yet. Add an MDX file to <code class="font-mono">src/content/blog/</code>.
+      </p>
+    )
+  }
+</BaseLayout>

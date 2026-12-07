@@ -1,0 +1,36 @@
+---
+title: Retrieval that people actually use
+summary: An internal RAG system over scattered company documentation, plus the web interface that made it part of the working day.
+year: '2023'
+tags: ['RAG', 'LLMs', 'Azure']
+order: 3
+---
+
+The documents existed. They were spread across wikis, shared drives and exported tickets, and the
+average answer was "ask someone who has been here longer".
+
+## The constraint
+
+Two hard rules from the start: an answer must cite its source, and "I do not know" has to be an
+acceptable reply. Both are easy to promise and easy to lose the moment retrieval quality is weak.
+
+## What I built
+
+- **An ingestion pipeline with an opinion.** Chunking by document structure rather than character
+  count, stable IDs so re-indexing is idempotent, and metadata rich enough to filter by team and date.
+- **A retriever that is evaluated separately.** Retrieval quality and answer quality were measured
+  apart; most of the regressions we fixed were retrieval bugs, not model bugs.
+- **A framework modelled on the public API it replaced.** Same primitives — documents, chunks,
+  embeddings, completions — so the team could reason about it with what they already knew.
+- **The interface.** A small web front end where the answer sits next to its citations, because
+  trust is a UI problem as much as a model problem.
+
+```bash
+# re-index is content-addressed: unchanged documents are skipped
+python -m rag.index --source confluence --since 2024-01-01 --dry-run
+```
+
+## What changed
+
+People stopped asking where a document lived. The system did not make anyone redundant; it made the
+answer findable at 9am rather than at 2pm, which turned out to be the whole point.
