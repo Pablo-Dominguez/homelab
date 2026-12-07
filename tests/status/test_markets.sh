@@ -99,7 +99,9 @@ assert set(data['ranges']) == {'1m', '1w', '3m', '6m', '1y', '5y', 'max'}, sorte
 assert data['cache']['writable'] is True, data.get('cache')
 # The rate-limit gate: one per endpoint, so a throttled chart endpoint does not
 # freeze the quotes (and the flag explains why requests stop reaching Onvista).
-assert set(data['upstream']['scopes']) == {'quotes', 'series'}, data.get('upstream')
+# 'anchors' is the performance_values backfill, gated separately because it is
+# the one history endpoint that still answers.
+assert set(data['upstream']['scopes']) == {'quotes', 'series', 'anchors'}, data.get('upstream')
 assert isinstance(data['upstream']['rate_limited'], bool), data.get('upstream')
 # A scope's status is the last HTTP code it saw: 429 while Onvista keeps its
 # chart endpoint closed, None once it answers again -- so this must not pin 429.
@@ -118,6 +120,13 @@ assert data['history']['enabled'] is True, data.get('history')
 assert data['history']['writable'] is True, data.get('history')
 assert data['history']['instruments'] > 0, data.get('history')
 assert data['history']['samples'] > 0, data.get('history')
+# The backfill from performance_values (the history endpoint that still answers):
+# it gives every range a shape before enough samples exist.
+assert data['history']['anchors_enabled'] is True, data.get('history')
+assert isinstance(data['history']['anchor_instruments'], int), data.get('history')
+assert data['history']['anchors_fetched_at'] is None or isinstance(
+    data['history']['anchors_fetched_at'], str
+), data.get('history')
 # A 403 closes a host-wide gate (the client is refused, not one endpoint), and
 # cache_max_age carries the TTL floor the upstream's Cache-Control asked for.
 assert data['upstream']['host']['status'] in (None, 403), data.get('upstream')
@@ -143,14 +152,19 @@ data = json.load(urllib.request.urlopen('http://127.0.0.1:8080/api/dashboard?ran
 blocks = data.get('rate_limited_blocks')
 assert isinstance(blocks, int), blocks
 assert blocks == 0 or data.get('rate_limited') is True, (blocks, data.get('rate_limited'))
-# Every chart names its source: Onvista's series, the samples recorded here, or
-# nothing yet.  A local line must be backed by the history block saying so.
+# Every chart names its source: Onvista's series, the samples recorded here,
+# the dated anchors backfilled from performance_values, or nothing yet.  A local
+# line must be backed by the history block saying so.
 history = data['history']
 assert history['enabled'] is True, history
 assert isinstance(history['used'], bool), history
+assert isinstance(history['anchors_used'], bool), history
 sources = {item.get('points_source') for item in data['instruments'].values()}
-assert sources <= {'upstream', 'local', 'none'}, sources
+assert sources <= {'upstream', 'local', 'local+anchors', 'anchors', 'none'}, sources
 assert 'local' not in sources or history['used'] is True, (sources, history)
+assert not (sources & {'anchors', 'local+anchors'}) or history[
+    'anchor_instruments'
+] > 0, (sources, history)
 print('blocks', blocks, 'sources', ','.join(sorted(sources)))
 " 2>/dev/null)"
     case "$probe_dashboard" in

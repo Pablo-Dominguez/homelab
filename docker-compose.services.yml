@@ -50,11 +50,11 @@ services:
       - MARKETS_PORT=8080
       - MARKETS_CACHE_DIR=/tmp/markets-cache
       # The chart history the service records itself (HistoryStore in
-      # server.py): Onvista's chart endpoint answers 429 to anonymous clients,
-      # so the line is built from the price samples written on every quote
-      # poll. This one has to survive a restart, so it lives on the bind mount
-      # below instead of the tmpfs cache -- and MARKETS_STATE_DIR from .env is
-      # the *host* path, interpolated into the volume line only.
+      # server.py) plus the dated anchors it backfills from Onvista's
+      # performance_values (still open while the chart endpoint answers 429).
+      # It has to survive a restart, so it lives on the bind mount below
+      # instead of the tmpfs cache -- and MARKETS_STATE_DIR from .env is the
+      # *host* path, interpolated into the volume line only.
       - MARKETS_STATE_DIR=/state
     volumes:
       # State outside the repo, on the data drive, like Immich's uploads and

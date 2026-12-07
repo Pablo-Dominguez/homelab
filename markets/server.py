@@ -112,6 +112,48 @@ HISTORY_MIN_INTERVAL = _env_float("MARKETS_HISTORY_MIN_INTERVAL", 240.0, 30.0)
 HISTORY_FULL_RESOLUTION = 7 * 86400
 HISTORY_HOURLY_UNTIL = 120 * 86400
 HISTORY_COMPACT_INTERVAL = 86400.0
+# The rest of Onvista's history family is still open: ``performance_values``
+# answers 200 to anonymous callers (verified 2026-12-07 for FUND, INDEX,
+# COMMODITY, PRECIOUS_METAL, CURRENCY and CRYPTO) and returns the price at a
+# handful of *dated* offsets -- 1w, 1m, 3m, 6m, 52w, 3y, 5y, 7y, 10y and the
+# last year-end.  Ten requests a day therefore backfill every range that the
+# samples recorded here cannot cover yet: without it a 1m chart starts at the
+# deploy date and a 1y chart is a straight stub.
+ANCHORS_ENABLED = _env_str("MARKETS_ANCHORS_ENABLED", "1").strip().lower() not in {
+    "0",
+    "false",
+    "no",
+    "off",
+}
+ANCHOR_TTL = _env_float("MARKETS_ANCHOR_TTL", 86400.0, 300.0)
+# The anchors cover a year, so ask for a year; the longer offsets (3y..10y) come
+# with it, which is what gives MAX a shape beyond the 52w anchor.
+ANCHOR_UPSTREAM_RANGE = "1Y"
+# The dated prices, as ``performance_values`` names them: one ``date*`` field per
+# price field.  A fund that launched last year simply renders the offsets it has
+# as empty strings, which parse_time() drops.
+ANCHOR_FIELDS = (
+    ("dateW1Last", "lastPriceW1"),
+    ("dateW4Last", "lastPriceW4"),
+    ("dateM3Last", "lastPriceM3"),
+    ("dateM6Last", "lastPriceM6"),
+    ("dateW52Last", "lastPriceW52"),
+    ("dateY3Last", "lastPriceY3"),
+    ("dateY5Last", "lastPriceY5"),
+    ("dateY7Last", "lastPriceY7"),
+    ("dateY10Last", "lastPriceY10"),
+    ("dateCyLast", "lastPriceCy"),
+    # The extrema of the two short windows, at their own dates.  Without them a
+    # 1W chart stays empty until the samples recorded here add up: ``dateW1Last``
+    # means "a week before the last *trading* day", so it is usually 7-10 days
+    # old and falls outside a 7-day window, while ``dateW1High``/``dateW1Low``
+    # are inside it by construction.
+    ("dateW1High", "highPriceW1"),
+    ("dateW1Low", "lowPriceW1"),
+    ("dateM1High", "highPriceM1"),
+    ("dateM1Low", "lowPriceM1"),
+)
+
 MAX_UPSTREAM_BYTES = _env_int("MARKETS_MAX_UPSTREAM_BYTES", 8 * 1024 * 1024, 1024)
 CACHE_RETRY_AFTER_FAILURE = 30
 CACHE_RETRY_AFTER_PARTIAL = 60
@@ -434,6 +476,28 @@ def parse_series(payload: Any) -> tuple[list[list[float]], dict[str, str]]:
     return points, meta
 
 
+def parse_anchors(payload: Any) -> list[list[float]]:
+    """Dated prices out of a ``performance_values`` payload, oldest first.
+
+    That endpoint answers with one price per fixed offset instead of a series
+    (``lastPriceW1`` is the value one week ago), which is exactly what a backfill
+    needs.  A field that is missing or blank -- the funds launched in 2025, so
+    their Y3..Y10 come back as ``""`` -- and a non-positive price are dropped: a
+    ``0`` would draw a crash to the floor.
+    """
+
+    if not isinstance(payload, dict):
+        raise UpstreamError("performance_values payload is not an object")
+    picked: dict[int, float] = {}
+    for date_field, price_field in ANCHOR_FIELDS:
+        timestamp = parse_time(payload.get(date_field))
+        number = _as_float(payload.get(price_field))
+        if timestamp is None or number is None or number <= 0.0:
+            continue
+        picked[timestamp] = number
+    return [[timestamp, picked[timestamp]] for timestamp in sorted(picked)]
+
+
 def window_stats(points: Iterable[Iterable[float]]) -> dict[str, Any] | None:
     """First/last/absolute/percent change for a (possibly merged) series."""
 
@@ -474,6 +538,23 @@ def merge_quote(
     return merged
 
 
+def normalise_points(points: Any) -> list[list[float]]:
+    """``[[ts, value], ...]`` of any timestamp flavour, sorted and deduped."""
+
+    if not isinstance(points, list):
+        return []
+    deduped: dict[int, float] = {}
+    for point in points:
+        if not isinstance(point, (list, tuple)) or len(point) < 2:
+            continue
+        timestamp = parse_time(point[0])
+        number = _as_float(point[1])
+        if timestamp is None or number is None:
+            continue
+        deduped[timestamp] = number
+    return [[timestamp, deduped[timestamp]] for timestamp in sorted(deduped)]
+
+
 def merge_samples(
     points: Iterable[Iterable[float]], samples: Iterable[Iterable[float]]
 ) -> list[list[float]]:
@@ -491,6 +572,32 @@ def merge_samples(
     for point in samples:
         merged[int(point[0])] = float(point[1])
     return [[stamp, merged[stamp]] for stamp in sorted(merged)]
+
+
+def chart_source(
+    *, upstream: int, samples: int, anchors: int, stale: bool
+) -> str:
+    """Name the inputs a card's line is actually drawn from.
+
+    Onvista's own series wins whenever it is fresh -- it is denser and
+    authoritative.  Otherwise the line is the samples recorded here, the dated
+    anchors backfilled from ``performance_values``, or both, and the name says
+    which: a card must not call a backfilled line "local history", because that
+    is a different (and weaker) claim about where the numbers came from.
+    """
+
+    if upstream >= 2 and not stale:
+        return "upstream"
+    has_local = samples >= 2
+    # One anchor plus one sample already draws a line between two dated prices.
+    has_anchors = anchors >= 1 and anchors + samples >= 2
+    if has_local and has_anchors:
+        return "local+anchors"
+    if has_local:
+        return "local"
+    if has_anchors:
+        return "anchors"
+    return "none"
 
 
 def quote_from_payload(payload: Any, instrument: Instrument) -> dict[str, Any]:
@@ -906,7 +1013,7 @@ class UpstreamGates:
 
 
 _UPSTREAM_GATES = UpstreamGates(
-    ("quotes", "series"),
+    ("quotes", "series", "anchors"),
     RATE_LIMIT_COOLDOWN,
     RATE_LIMIT_MAX_COOLDOWN,
     jitter=RATE_LIMIT_JITTER,
@@ -1144,6 +1251,29 @@ def fetch_history(instrument: Instrument, upstream_range: str) -> dict[str, Any]
     }
 
 
+def anchor_url(instrument: Instrument) -> str:
+    """``performance_values``: the part of the history family that still answers.
+
+    ``simple_chart_history`` returns its 429 to every anonymous caller (2026-12-04
+    on), this one returns 200 -- so it is the only way to backfill the window the
+    recorded samples cannot cover yet.
+    """
+
+    entity_type = urllib.parse.quote(instrument.entity_type, safe="")
+    entity_value = urllib.parse.quote(instrument.entity_value, safe="")
+    return (
+        f"{ONVISTA_API}/instruments/{entity_type}/{entity_value}"
+        f"/performance_values?range={ANCHOR_UPSTREAM_RANGE}"
+    )
+
+
+def fetch_anchors(instrument: Instrument) -> dict[str, Any]:
+    points = parse_anchors(fetch_json(anchor_url(instrument), "anchors"))
+    if not points:
+        raise UpstreamError("performance_values payload has no usable anchors")
+    return {"id": instrument.id, "points": points, "fetched_at": now_ms()}
+
+
 class DiskCache:
     """Small JSON cache with atomic writes.
 
@@ -1241,6 +1371,9 @@ class HistoryStore:
         # Parsed file per instrument, keyed by (mtime_ns, size): a dashboard
         # build must not re-parse ten files nobody has appended to.
         self._loaded: dict[str, tuple[int, int, list[list[float]]]] = {}
+        # Same for the anchors, which are a document per instrument rather than
+        # an append-only log.
+        self._anchors: dict[str, tuple[int, int, list[list[float]]]] = {}
         self._stats: dict[str, Any] = {}
         self._stats_at = 0.0
         self._compacted_at = 0.0
@@ -1374,6 +1507,118 @@ class HistoryStore:
             return [list(point) for point in points]
         return [list(point) for point in points if point[0] >= since_ms]
 
+    # -- anchors ----------------------------------------------------------
+
+    def anchor_path(self, item_id: str) -> Path | None:
+        """Where one instrument's backfilled anchors live (``<id>.anchors.json``).
+
+        Beside the samples but a separate document: the anchors are a snapshot of
+        Onvista's dated prices, rewritten whenever they are refetched, not an
+        append-only log -- putting them in the ``.jsonl`` would mean inserting
+        out-of-order lines into a file whose whole design assumes monotonic appends.
+        """
+
+        if not ID_RE.match(item_id):
+            return None
+        return self.directory / f"{item_id}.anchors.json"
+
+    def save_anchors(
+        self, item_id: str, points: Iterable[Iterable[float]], fetched_at: int
+    ) -> bool:
+        """Atomically (re)write one instrument's anchors; False when it cannot."""
+
+        path = self.anchor_path(item_id)
+        if not self.writable or path is None:
+            return False
+        cleaned: dict[int, float] = {}
+        for point in points:
+            stamp = parse_time(point[0])
+            value = _as_float(point[1])
+            if stamp is None or value is None or value <= 0.0:
+                continue
+            cleaned[stamp] = value
+        if not cleaned:
+            return False
+        document = json.dumps(
+            {
+                "fetched_at": int(fetched_at),
+                "points": [
+                    [stamp, cleaned[stamp]] for stamp in sorted(cleaned)
+                ],
+            },
+            separators=(",", ":"),
+        )
+        temp_name = ""
+        with self._lock:
+            try:
+                handle_fd, temp_name = tempfile.mkstemp(
+                    prefix=f".{path.stem}.", suffix=".tmp", dir=self.directory
+                )
+                with os.fdopen(handle_fd, "w", encoding="utf-8") as handle:
+                    handle.write(document)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(temp_name, path)
+            except OSError as exc:
+                LOG.warning("could not save anchors to %s: %s", path, exc)
+                if temp_name:
+                    try:
+                        os.unlink(temp_name)
+                    except OSError:
+                        pass
+                return False
+            self._anchors.pop(item_id, None)
+            self._stats_at = 0.0
+        return True
+
+    def _read_anchors(self, path: Path) -> tuple[int, list[list[float]]]:
+        """``(fetched_at_ms, points)`` of one anchor file; ``(0, [])`` if unusable."""
+
+        try:
+            document = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return 0, []
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            LOG.warning("ignoring anchors %s: %s", path, exc)
+            return 0, []
+        if not isinstance(document, dict):
+            LOG.warning("ignoring anchors %s: top level is not an object", path)
+            return 0, []
+        return parse_time(document.get("fetched_at")) or 0, normalise_points(
+            document.get("points")
+        )
+
+    def load_anchors(
+        self, item_id: str, since_ms: int | None = None
+    ) -> list[list[float]]:
+        """Backfilled anchors for one instrument, oldest first.
+
+        A missing file is the normal state before the first refetch, so this
+        returns an empty list instead of raising -- the chart falls back to the
+        samples the service records itself.
+        """
+
+        if not self.enabled:
+            return []
+        path = self.anchor_path(item_id)
+        if path is None:
+            return []
+        try:
+            info = path.stat()
+        except OSError:
+            return []
+        key = (info.st_mtime_ns, info.st_size)
+        with self._lock:
+            cached = self._anchors.get(item_id)
+        if cached is None or cached[0] != key[0] or cached[1] != key[1]:
+            _, points = self._read_anchors(path)
+            with self._lock:
+                cached = self._anchors[item_id] = (key[0], key[1], points)
+        points = cached[2]
+        if since_ms is None:
+            return [list(point) for point in points]
+        return [list(point) for point in points if point[0] >= since_ms]
+
     # -- housekeeping -----------------------------------------------------
 
     @staticmethod
@@ -1468,6 +1713,19 @@ class HistoryStore:
             samples += len(points)
             if first is None or points[0][0] < first:
                 first = int(points[0][0])
+        # The backfill: how many instruments have a usable anchor set, and when
+        # the oldest of them was fetched (the honest "as of" for the whole set).
+        anchor_instruments = 0
+        anchors_fetched_at: int | None = None
+        for path in sorted(self.directory.glob("*.anchors.json")):
+            fetched_at, points = self._read_anchors(path)
+            if len(points) < 2:
+                continue
+            anchor_instruments += 1
+            if fetched_at and (
+                anchors_fetched_at is None or fetched_at < anchors_fetched_at
+            ):
+                anchors_fetched_at = fetched_at
         return {
             "enabled": True,
             "writable": self.writable,
@@ -1478,6 +1736,8 @@ class HistoryStore:
             "compacted_at": (
                 iso_utc(int(self._compacted_at * 1000)) if self._compacted_at else None
             ),
+            "anchor_instruments": anchor_instruments,
+            "anchors_fetched_at": iso_utc(anchors_fetched_at),
         }
 
     def stats(self) -> dict[str, Any]:
@@ -1492,6 +1752,8 @@ class HistoryStore:
                 "samples": 0,
                 "stored_since": None,
                 "compacted_at": None,
+                "anchor_instruments": 0,
+                "anchors_fetched_at": None,
             }
         now = time.monotonic()
         with self._lock:
@@ -1580,6 +1842,10 @@ class MarketData:
             Path(STATE_DIR_ENV) if STATE_DIR_ENV else cache.directory
         )
         self._last_sample = 0.0
+        # When the dated anchors were last refetched (monotonic).  Anchors are a
+        # daily thing, so this keeps the backfill off the request path.
+        self._anchors_at = 0.0
+        self._anchor_lock = threading.Lock()
         self.executor = ThreadPoolExecutor(
             max_workers=UPSTREAM_WORKERS, thread_name_prefix="onvista"
         )
@@ -1755,18 +2021,7 @@ class MarketData:
 
     @staticmethod
     def _normalise_points(points: Any) -> list[list[float]]:
-        if not isinstance(points, list):
-            return []
-        deduped: dict[int, float] = {}
-        for point in points:
-            if not isinstance(point, (list, tuple)) or len(point) < 2:
-                continue
-            timestamp = parse_time(point[0])
-            number = _as_float(point[1])
-            if timestamp is None or number is None:
-                continue
-            deduped[timestamp] = number
-        return [[timestamp, deduped[timestamp]] for timestamp in sorted(deduped)]
+        return normalise_points(points)
 
     # -- chart series -----------------------------------------------------
 
@@ -1779,6 +2034,50 @@ class MarketData:
 
     def _local_points(self, item_id: str, range_key: str) -> list[list[float]]:
         return self.history.load(item_id, self._range_start_ms(range_key))
+
+    def _anchor_points(self, item_id: str, range_key: str) -> list[list[float]]:
+        """The backfilled anchors that fall inside the selected window."""
+
+        return self.history.load_anchors(item_id, self._range_start_ms(range_key))
+
+    def _refresh_anchors(self) -> None:
+        """Backfill the dated anchors from ``performance_values``, once per ANCHOR_TTL.
+
+        ``simple_chart_history`` answers 429 to anonymous callers but
+        ``performance_values`` does not, and it carries the price at a handful of
+        dated offsets.  Ten requests a day is therefore enough to give every range
+        a real shape instead of only the visits since the deploy -- and it is
+        deliberately *not* a sampler: it never touches the throttled endpoint and
+        never spends quota to make an intraday line denser.
+
+        Nothing here is fatal: a read-only state directory or an upstream failure
+        only means the charts keep using the samples recorded during visits.
+        """
+
+        if not ANCHORS_ENABLED or not self.history.writable:
+            return
+        now = time.monotonic()
+        if now - self._anchors_at < ANCHOR_TTL:
+            return
+        if not self._anchor_lock.acquire(blocking=False):
+            return  # another request is already refetching them
+        try:
+            # Set even when the fan-out fails: the gate already knows how long to
+            # wait, and re-probing a closed endpoint on every load is the habit
+            # that turned one 429 into a sustained block.
+            self._anchors_at = now
+            tasks = {
+                instrument.id: (lambda inst=instrument: fetch_anchors(inst))
+                for instrument in self.config.instruments.values()
+            }
+            results, errors = self._run_tasks(tasks, "anchors")
+            for item_id, record in results.items():
+                self.history.save_anchors(
+                    item_id, record["points"], record["fetched_at"]
+                )
+            self._record_errors("anchors", errors)
+        finally:
+            self._anchor_lock.release()
 
     def get_series(
         self, range_key: str, force: bool = False
@@ -1885,6 +2184,9 @@ class MarketData:
     ) -> tuple[dict[str, Any], int]:
         if range_key not in RANGES:
             raise KeyError(range_key)
+        # Before the cards are built, so the first load after a restart already
+        # has the backfill (once a day; the TTL keeps it off every other load).
+        self._refresh_anchors()
         (
             quotes,
             series,
@@ -1896,23 +2198,31 @@ class MarketData:
 
         instruments: dict[str, Any] = {}
         local_used = False
+        anchors_used = False
         for item_id, instrument in self.config.instruments.items():
             quote = quotes.get(item_id) or {}
             history = series.get(item_id) or {}
             upstream_points = self._normalise_points(history.get("points"))
             samples = self._local_points(item_id, range_key)
-            # Upstream series first, then the samples recorded here: Onvista shut
-            # its chart endpoint to anonymous callers, so this line is what keeps
-            # a chart moving once the upstream part stops arriving.
-            points = merge_samples(upstream_points, samples)
+            anchors = self._anchor_points(item_id, range_key)
+            # Upstream series first, then the dated anchors backfilled from
+            # performance_values, then the samples recorded here (the value this
+            # service actually observed, so they win a shared instant).  Onvista
+            # shut its chart endpoint to anonymous callers, so the last two are
+            # what keep a chart moving once the upstream part stops arriving.
+            points = merge_samples(upstream_points, anchors)
+            points = merge_samples(points, samples)
             points = merge_quote(points, quote)
-            if len(upstream_points) >= 2 and not history.get("stale"):
-                points_source = "upstream"
-            elif len(samples) >= 2:
-                points_source = "local"
+            points_source = chart_source(
+                upstream=len(upstream_points),
+                samples=len(samples),
+                anchors=len(anchors),
+                stale=bool(history.get("stale")),
+            )
+            if points_source.startswith("local"):
                 local_used = True
-            else:
-                points_source = "none"
+            if "anchors" in points_source:
+                anchors_used = True
             window = window_stats(points)
             chart_points = downsample(
                 points, RANGE_POINT_LIMITS.get(range_key, 600)
@@ -1944,12 +2254,18 @@ class MarketData:
             else:
                 quote_block = None
 
-            if points:
-                last_value: float | None = points[-1][1]
-                as_of: int | None = points[-1][0]
-            elif quote_block is not None:
-                last_value = quote_block["last"]
-                as_of = quote_block["ts"]
+            if quote_last is not None:
+                # A live quote is the card's headline: the backfilled anchors are
+                # dated at least a week back, but a fund's NAV can be older than
+                # that anchor, and then points[-1] would be the anchor rather than
+                # the price being quoted.
+                last_value: float | None = quote_last
+                as_of: int | None = parse_time(quote.get("ts"))
+                if as_of is None and points:
+                    as_of = points[-1][0]
+            elif points:
+                last_value = points[-1][1]
+                as_of = points[-1][0]
             else:
                 last_value = None
                 as_of = None
@@ -1978,9 +2294,10 @@ class MarketData:
                 "last": last_value,
                 "as_of": as_of,
                 "points": chart_points,
-                # "upstream" = the line is Onvista's series; "local" = it is drawn
-                # from the samples this service recorded itself (the chart
-                # endpoint is closed); "none" = nothing to draw yet.
+                # "upstream" = Onvista's own series; "local" = the samples this
+                # service recorded itself; "anchors" = the dated prices backfilled
+                # from performance_values; "local+anchors" = both (the normal state
+                # while the chart endpoint is closed); "none" = nothing to draw.
                 "points_source": points_source,
                 "window": window,
                 "quote": quote_block,
@@ -2058,8 +2375,14 @@ class MarketData:
             },
             # What the chart lines are drawn from.  Onvista closed its history
             # endpoint to anonymous callers, so "local" is the normal state now:
-            # the line comes from the samples this service recorded itself.
-            "history": {**self.history.stats(), "used": local_used},
+            # the line comes from the samples this service recorded itself, plus
+            # the dated anchors backfilled from performance_values.
+            "history": {
+                **self.history.stats(),
+                "used": local_used,
+                "anchors_used": anchors_used,
+                "anchors_enabled": ANCHORS_ENABLED,
+            },
             "cache": {
                 "writable": self.cache.writable,
                 "quotes_fetched_at": iso_utc(
@@ -2131,7 +2454,11 @@ class MarketData:
             },
             # The recorded history is a data source now, not an extra: if this
             # says writable=false the charts have no source of their own left.
-            "history": self.history.stats(),
+            # ``anchors_*`` covers the backfill from performance_values.
+            "history": {
+                **self.history.stats(),
+                "anchors_enabled": ANCHORS_ENABLED,
+            },
             "last_errors": [
                 {key: value for key, value in error.items() if not key.startswith("_")}
                 for error in recent[-5:]
@@ -2143,6 +2470,9 @@ class MarketData:
             # Compaction happens here as well as after a poll, so a container
             # that is restarted often still trims its files once a day.
             self.history.maybe_compact()
+            # The backfill first: it is what gives the very first dashboard a
+            # chart instead of one point per instrument.
+            self._refresh_anchors()
             self.get_quotes(False)
             self.get_series(DEFAULT_RANGE, False)
             LOG.info("initial data ready")
@@ -2460,10 +2790,15 @@ Environment:
   MARKETS_REQUEST_DEADLINE    max seconds a dashboard build waits for upstream (default: 20)
   MARKETS_QUOTE_TTL           quote cache lifetime in seconds (default: 300)
   MARKETS_STATE_DIR           directory for the chart history this service
-                              records itself (default: MARKETS_CACHE_DIR, i.e.
-                              the tmpfs; the compose file mounts /state here)
+                              records itself and the dated anchors it backfills
+                              (default: MARKETS_CACHE_DIR, i.e. the tmpfs; the
+                              compose file mounts /state here)
   MARKETS_HISTORY_ENABLED     1 (default) or 0 to stop recording that history
   MARKETS_HISTORY_MIN_INTERVAL  seconds between two recorded samples (default: 240)
+  MARKETS_ANCHORS_ENABLED     1 (default) or 0 to stop the dated-anchor backfill
+                              (performance_values, still open) that gives every
+                              range a shape before enough samples exist
+  MARKETS_ANCHOR_TTL          seconds between two anchor refetches (default: 86400)
   MARKETS_LOG_LEVEL           DEBUG, INFO (default), WARNING, ...
 """
 

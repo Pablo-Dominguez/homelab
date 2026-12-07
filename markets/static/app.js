@@ -170,9 +170,11 @@
 
   /* The chart history this service records itself (HistoryStore in server.py).
    * Onvista answers 429 to anonymous callers on its chart endpoint, so a card's
-   * line is built from the price samples written on every quote poll. Payload
-   * block: {enabled, writable, directory, instruments, samples, stored_since,
-   * compacted_at, used}. */
+   * line is built from the price samples written on every quote poll, backfilled
+   * with the dated anchors fetched from performance_values (still open).
+   * Payload block: {enabled, writable, directory, instruments, samples,
+   * stored_since, compacted_at, anchor_instruments, anchors_fetched_at, used,
+   * anchors_used, anchors_enabled}. */
   function historyInfo() {
     const payload = state.payload || {};
     return payload.history || {};
@@ -184,17 +186,31 @@
     return Number.isFinite(ms) ? formatDateTime(ms, false) : "";
   }
 
-  /* What the withdrawn-endpoint banner adds once there is recorded history: the
-   * charts are not empty, they just use the samples written here. */
+  /* What the withdrawn-endpoint banner adds once there is a line to show: the
+   * charts are not empty, they just use the samples written here and/or the
+   * dated anchors backfilled from performance_values. */
   function recordedNote() {
     const history = historyInfo();
-    if (!history.instruments) return "";
     const since = historySince();
+    const recorded = Number(history.instruments) > 0;
+    const backfilled = history.anchors_used === true;
+    if (!recorded && !backfilled) return "";
+    const samples =
+      "the price samples this dashboard recorded itself" +
+      (since ? " since " + since : "");
+    if (recorded && backfilled) {
+      return (
+        " The charts are drawn from " +
+        samples +
+        ", backfilled with Onvista's dated price anchors (1W\u20261Y)."
+      );
+    }
+    if (recorded) {
+      return " The charts are drawn from " + samples + ".";
+    }
     return (
-      " The charts are drawn from the price samples this dashboard recorded " +
-      "itself" +
-      (since ? " since " + since : "") +
-      "."
+      " The charts are drawn from Onvista's dated price anchors " +
+      "(1W\u20261Y) \u2014 nothing has been recorded here yet."
     );
   }
 
@@ -450,7 +466,11 @@
       const scopes = Array.isArray(payload.rate_limited_scopes)
         ? payload.rate_limited_scopes
         : [];
-      const labels = { series: "chart history", quotes: "price quotes" };
+      const labels = {
+        series: "chart history",
+        quotes: "price quotes",
+        anchors: "price anchors",
+      };
       const what =
         scopes.length === 1 && labels[scopes[0]] ? labels[scopes[0]] : "requests";
       const forbidden = Number(payload.rate_limited_status) === 403;
@@ -560,16 +580,40 @@
       chip.title = "Served from the local cache";
       chips.append(chip);
     }
-    if (item.points_source === "local") {
+    const source = item.points_source || "";
+    if (source === "local" || source === "local+anchors" || source === "anchors") {
       // Not a warning: the upstream chart endpoint answers 429 to anonymous
-      // callers, so the line is built from the samples recorded on each poll.
+      // callers, so the line is drawn from the samples recorded on each poll
+      // and/or the dated anchors fetched from performance_values.
       const since = historySince();
-      const chip = el("span", "chip chip-local", "local history");
-      chip.title =
+      const backfilled =
+        "Onvista's dated price anchors (1W\u20261Y, from performance_values, " +
+        "which is still open)";
+      let text = "local history";
+      let title =
         "The upstream chart endpoint is closed to anonymous clients, so this " +
         "line is drawn from the price samples this dashboard recorded itself" +
         (since ? " since " + since : "") +
         ".";
+      if (source === "anchors") {
+        text = "anchors";
+        title =
+          "Nothing has been recorded here for this window yet, so the line is " +
+          "built from " +
+          backfilled +
+          ".";
+      } else if (source === "local+anchors") {
+        text = "local history + anchors";
+        title =
+          "The upstream chart endpoint is closed to anonymous clients, so this " +
+          "line combines the price samples this dashboard recorded itself" +
+          (since ? " since " + since : "") +
+          " with " +
+          backfilled +
+          ".";
+      }
+      const chip = el("span", "chip chip-local", text);
+      chip.title = title;
       chips.append(chip);
     }
     if (Array.isArray(item.errors) && item.errors.length) {
@@ -608,6 +652,7 @@
     const points = Array.isArray(item.points) ? item.points : [];
     if (points.length < 2) {
       const history = historyInfo();
+      const backfilled = Number(history.anchor_instruments) > 0;
       let text = "No chart data";
       let hint = "The upstream source returned no series for this window.";
       if (history.enabled === false) {
@@ -615,10 +660,17 @@
       } else if (history.writable) {
         // The line is built from the samples this service records, so a fresh
         // deployment legitimately has nothing to draw yet.
-        text = "Recording history \u2014 no line yet";
-        hint = history.samples
-          ? "The recorded series is still shorter than this window; it grows with every quote poll."
-          : "The first sample is written by the next successful price poll (one every few minutes).";
+        text = backfilled
+          ? "No line in this window"
+          : "Recording history \u2014 no line yet";
+        hint = backfilled
+          ? "Onvista's dated anchors have no point inside this window and the " +
+            "recorded series is still shorter; it grows with every price poll."
+          : history.anchors_enabled === false
+            ? "The anchor backfill is off (MARKETS_ANCHORS_ENABLED=0); the first " +
+              "sample is written by the next successful price poll."
+            : "The first sample is written by the next successful price poll " +
+              "(one every few minutes).";
       }
       const empty = el("p", "chart-empty", text);
       empty.title = hint;

@@ -133,8 +133,28 @@ def fake_fetch_history(instrument, upstream_range):
     }
 
 
+def fake_fetch_anchors(instrument):
+    """Dated anchors around today, so every range sees at least one.
+
+    performance_values is the endpoint that still answers while
+    simple_chart_history is closed; it returns one price per fixed offset.
+    """
+
+    now = server.now_ms()
+    return {
+        "id": instrument.id,
+        "points": [
+            [now - 200 * 86400000, 90.0],
+            [now - 30 * 86400000, 95.0],
+            [now - 3 * 86400000, 98.0],
+        ],
+        "fetched_at": now,
+    }
+
+
 server.fetch_quote = fake_fetch_quote
 server.fetch_history = fake_fetch_history
+server.fetch_anchors = fake_fetch_anchors
 
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -692,7 +712,7 @@ try:
     check("403 is not retried", forbidden_upstream.calls == 1, forbidden_upstream.calls)
     check(
         "403 pauses every scope",
-        server._UPSTREAM_GATES.closed_scopes() == ["quotes", "series"],
+        server._UPSTREAM_GATES.closed_scopes() == ["quotes", "series", "anchors"],
         server._UPSTREAM_GATES.closed_scopes(),
     )
     check(
@@ -715,7 +735,7 @@ try:
         and server._UPSTREAM_GATES.state()["host"]["status"] == 403,
         server._UPSTREAM_GATES.state()["host"],
     )
-    for forbidden_scope in ("quotes", "series"):
+    for forbidden_scope in ("quotes", "series", "anchors"):
         try:
             server.fetch_json("https://example.invalid/history", forbidden_scope)
             check(f"{forbidden_scope} fails fast behind the 403 gate", False)
@@ -744,6 +764,9 @@ try:
 
     server.fetch_quote = blocked_fetch_quote
     server.fetch_history = blocked_fetch_history
+    # No anchors either: this is the "nothing cached anywhere" case, and the
+    # backfill would otherwise give every card a price from disk.
+    server.ANCHORS_ENABLED = False
     try:
         with tempfile.TemporaryDirectory() as tmp:
             blocked = server.MarketData(config, server.DiskCache(Path(tmp)))
@@ -753,7 +776,8 @@ try:
                     "a 403 pauses every scope in the payload",
                     blocked_payload["rate_limited"] is True
                     and blocked_payload["rate_limited_status"] == 403
-                    and blocked_payload["rate_limited_scopes"] == ["quotes", "series"],
+                    and blocked_payload["rate_limited_scopes"]
+                    == ["quotes", "series", "anchors"],
                     (
                         blocked_payload["rate_limited_status"],
                         blocked_payload["rate_limited_scopes"],
@@ -782,6 +806,7 @@ try:
             finally:
                 blocked.close()
     finally:
+        server.ANCHORS_ENABLED = True
         server.fetch_quote = fake_fetch_quote
         server.fetch_history = fake_fetch_history
 finally:
@@ -926,6 +951,205 @@ with tempfile.TemporaryDirectory() as tmp:
     check("a disabled store loads nothing", off.load("world") == [])
     check("a disabled store reports itself", off.stats()["enabled"] is False, off.stats())
 
+# ---------------------------------------------------------------------------
+# Dated anchors.  simple_chart_history is closed to anonymous callers, but
+# performance_values still answers: it returns the price at fixed offsets
+# (1w .. 10y), which is what gives a range a shape before enough samples exist.
+# ---------------------------------------------------------------------------
+anchor_payload = {
+    "dateW1Last": "2026-11-27",
+    "lastPriceW1": 7297.49,
+    "dateW4Last": "2026-11-04T00:00:00.000+00:00",
+    "lastPriceW4": 7688.62,
+    "dateM3Last": "2026-09-04",
+    "lastPriceM3": "7718.6",
+    "dateM6Last": "2026-06-04",
+    "lastPriceM6": 7584.31,
+    # The funds launched in 2025, so Onvista sends "" for the offsets it has no
+    # price for -- and 0/None/garbage for a field it cannot fill.  All must be
+    # dropped, or the chart draws a crash to zero.
+    "dateY3Last": "",
+    "lastPriceY3": "",
+    "dateY5Last": "2021-12-03",
+    "lastPriceY5": 0,
+    "dateY7Last": None,
+    "lastPriceY7": 4538.43,
+    "dateY10Last": "not-a-date",
+    "lastPriceY10": 3112.76,
+}
+parsed_anchors = server.parse_anchors(anchor_payload)
+check(
+    "parse_anchors keeps the offsets it can date",
+    len(parsed_anchors) == 4,
+    parsed_anchors,
+)
+check(
+    "parse_anchors sorts them by date",
+    [value for _stamp, value in parsed_anchors] == [7584.31, 7718.6, 7688.62, 7297.49],
+    parsed_anchors,
+)
+check(
+    "parse_anchors drops a blank date, a zero price and a garbage date",
+    all(value > 0 for _stamp, value in parsed_anchors),
+    parsed_anchors,
+)
+check(
+    "parse_anchors reads a date without a time as UTC",
+    parsed_anchors[-1][0]
+    == int(datetime(2026, 11, 27, tzinfo=timezone.utc).timestamp() * 1000),
+    parsed_anchors[-1],
+)
+try:
+    server.parse_anchors([])
+    check("parse_anchors rejects a non-object", False)
+except server.UpstreamError:
+    check("parse_anchors rejects a non-object", True)
+check(
+    "anchor_url asks performance_values, not the throttled chart endpoint",
+    server.anchor_url(config.instruments["world"]).endswith(
+        "/instruments/FUND/302303457/performance_values?range=1Y"
+    ),
+    server.anchor_url(config.instruments["world"]),
+)
+extrema = server.parse_anchors(
+    {
+        # dateW1Last sits a week before the last trading day, i.e. outside a
+        # 7-day window; the 1W extrema are inside it, which is what gives the
+        # shortest range a line on a fresh deployment.
+        "dateW1High": "2026-12-02T12:00:00.000+00:00",
+        "highPriceW1": 7427.36,
+        "dateW1Low": "2026-12-04T12:00:00.000+00:00",
+        "lowPriceW1": 7269.2,
+        "dateM1High": "",
+        "highPriceM1": 7681.29,
+    }
+)
+check(
+    "parse_anchors reads the dated window extrema too",
+    [round(value, 2) for _stamp, value in extrema] == [7427.36, 7269.2],
+    extrema,
+)
+
+check(
+    "a fresh upstream series outranks the backfill",
+    server.chart_source(upstream=30, samples=9, anchors=9, stale=False) == "upstream",
+)
+check(
+    "a stale series is replaced by samples plus anchors",
+    server.chart_source(upstream=30, samples=9, anchors=9, stale=True)
+    == "local+anchors",
+)
+check(
+    "samples on their own are still a local line",
+    server.chart_source(upstream=0, samples=9, anchors=0, stale=False) == "local",
+)
+check(
+    "anchors on their own backfill a fresh deployment",
+    server.chart_source(upstream=0, samples=0, anchors=9, stale=False) == "anchors",
+)
+check(
+    "one anchor plus one sample is a line",
+    server.chart_source(upstream=0, samples=1, anchors=1, stale=True) == "anchors",
+)
+check(
+    "a single point is not a line",
+    server.chart_source(upstream=0, samples=1, anchors=0, stale=False) == "none"
+    and server.chart_source(upstream=1, samples=0, anchors=0, stale=False) == "none",
+)
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    store = server.HistoryStore(Path(tmp))
+    check(
+        "history rejects a path-traversal anchor id",
+        store.anchor_path("../etc/passwd") is None,
+    )
+    check("a missing anchor file is not an error", store.load_anchors("world") == [])
+    anchor_fetched = server.now_ms()
+    check(
+        "anchors are written atomically",
+        store.save_anchors(
+            "world",
+            [[anchor_fetched - 86400000, 90.0], [anchor_fetched, 95.0]],
+            anchor_fetched,
+        )
+        is True,
+    )
+    check(
+        "anchors load back in order",
+        store.load_anchors("world")
+        == [[anchor_fetched - 86400000, 90.0], [anchor_fetched, 95.0]],
+        store.load_anchors("world"),
+    )
+    check(
+        "anchors honour the window start",
+        store.load_anchors("world", anchor_fetched) == [[anchor_fetched, 95.0]],
+        store.load_anchors("world", anchor_fetched),
+    )
+    check(
+        "a non-positive anchor is not written",
+        store.save_anchors("nah", [[anchor_fetched, 0.0]], anchor_fetched) is False,
+    )
+    anchor_stats = store.stats()
+    check(
+        "history stats count the backfilled instruments",
+        anchor_stats["anchor_instruments"] == 1
+        and isinstance(anchor_stats["anchors_fetched_at"], str),
+        anchor_stats,
+    )
+    (store.directory / "bad.anchors.json").write_text("not json", encoding="utf-8")
+    check("a corrupt anchor file is ignored", store.load_anchors("bad") == [])
+
+# The refetch cadence: once per ANCHOR_TTL, and never on a load that does not
+# need it -- that is the difference between a backfill and a sampler.
+with tempfile.TemporaryDirectory() as tmp:
+    anchor_calls = []
+
+    def counting_fetch_anchors(instrument):
+        anchor_calls.append(instrument.id)
+        return fake_fetch_anchors(instrument)
+
+    server.fetch_anchors = counting_fetch_anchors
+    try:
+        store = server.HistoryStore(Path(tmp) / "state")
+        data = server.MarketData(
+            config, server.DiskCache(Path(tmp) / "cache"), history=store
+        )
+        try:
+            data.dashboard("1m")
+            check(
+                "the first dashboard backfills every instrument",
+                len(anchor_calls) == len(config.instruments),
+                len(anchor_calls),
+            )
+            data.dashboard("1w")
+            check(
+                "a load inside the TTL does not refetch the anchors",
+                len(anchor_calls) == len(config.instruments),
+                len(anchor_calls),
+            )
+            data._anchors_at = 0.0  # pretend the TTL has passed
+            data.dashboard("1m")
+            check(
+                "the anchors are refetched once the TTL expires",
+                len(anchor_calls) == 2 * len(config.instruments),
+                len(anchor_calls),
+            )
+            server.ANCHORS_ENABLED = False
+            data._anchors_at = 0.0
+            data.dashboard("1m")
+            check(
+                "MARKETS_ANCHORS_ENABLED=0 stops the backfill",
+                len(anchor_calls) == 2 * len(config.instruments),
+                len(anchor_calls),
+            )
+        finally:
+            server.ANCHORS_ENABLED = True
+            data.close()
+    finally:
+        server.fetch_anchors = fake_fetch_anchors
+
+
 # The dashboard has to draw a line from those samples when the chart endpoint is
 # closed: same 429 as 2026-12-04, quotes still answering.
 def closed_history(instrument, upstream_range):
@@ -958,9 +1182,14 @@ with tempfile.TemporaryDirectory() as tmp:
     world = payload["instruments"]["world"]
     check("a closed chart endpoint still answers 200", status == 200, status)
     check(
-        "a closed chart endpoint is drawn from the recorded samples",
-        world["points_source"] == "local",
+        "a closed chart endpoint is drawn from the samples and the backfill",
+        world["points_source"] == "local+anchors",
         world["points_source"],
+    )
+    check(
+        "the backfill reaches back past the first recorded sample",
+        world["window"]["first_ts"] <= recorded - 3 * 86400000 + 1000,
+        (world["window"]["first_ts"], recorded),
     )
     check(
         "the recorded line has the samples plus the quote",
@@ -980,6 +1209,13 @@ with tempfile.TemporaryDirectory() as tmp:
         payload["history"],
     )
     check(
+        "the payload reports the backfill",
+        payload["history"]["anchors_used"] is True
+        and payload["history"]["anchors_enabled"] is True
+        and payload["history"]["anchor_instruments"] == len(config.instruments),
+        payload["history"],
+    )
+    check(
         "the closed endpoint is still reported as rate-limited",
         payload["rate_limited"] is True and payload["rate_limited_scopes"] == ["series"],
         (payload["rate_limited"], payload["rate_limited_scopes"]),
@@ -988,6 +1224,55 @@ with tempfile.TemporaryDirectory() as tmp:
         "healthz reports the recording too",
         data.health()["history"]["samples"] >= 4,
         data.health()["history"],
+    )
+
+# A fresh deployment has no samples at all, and the backfill alone must still
+# draw a line -- otherwise the first month of a new install shows empty charts.
+with tempfile.TemporaryDirectory() as tmp:
+    server._UPSTREAM_GATES.reset()
+    store = server.HistoryStore(Path(tmp) / "state")
+    backfilled = server.now_ms()
+    for item_id in config.instruments:
+        store.save_anchors(
+            item_id,
+            [
+                [backfilled - 90 * 86400000, 88.0],
+                [backfilled - 30 * 86400000, 93.0],
+                [backfilled - 7 * 86400000, 96.0],
+            ],
+            backfilled,
+        )
+    data = server.MarketData(
+        config, server.DiskCache(Path(tmp) / "cache"), history=store
+    )
+    # Keep the refetch out of the way: this case is about what the stored
+    # anchors alone can draw.
+    data._anchors_at = time.monotonic()
+    server.fetch_history = closed_history
+    server._UPSTREAM_GATES.block("series", 600.0)
+    try:
+        anchors_payload, anchors_status = data.dashboard("3m")
+    finally:
+        server.fetch_history = fake_fetch_history
+        server._UPSTREAM_GATES.reset()
+        data.close()
+    anchors_world = anchors_payload["instruments"]["world"]
+    check(
+        "a fresh deployment draws the backfilled anchors",
+        anchors_world["points_source"] == "anchors",
+        anchors_world["points_source"],
+    )
+    check(
+        "the backfilled line has a measurable change",
+        anchors_status == 200
+        and isinstance(anchors_world["window"]["change_pct"], (int, float)),
+        anchors_world["window"],
+    )
+    check(
+        "the backfill is not reported as recorded history",
+        anchors_payload["history"]["used"] is False
+        and anchors_payload["history"]["anchors_used"] is True,
+        anchors_payload["history"],
     )
 
 

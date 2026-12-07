@@ -650,24 +650,38 @@ the window selected in the header (`1W … MAX`). The browser refreshes every
   on the card vs `performance1YearPct` +9.11 %).
 
 - When Onvista's chart endpoint is **closed** (see the two 429 shapes below), a
-  card is drawn from the history this service records itself: every successful
-  quote poll appends one `[time, price]` sample per instrument to
-  `/state/history/<id>.jsonl`, and the line is built from those samples as soon
-  as two of them fall inside the selected window. The card then carries a
-  `local history` chip and the banner says since when it has been recording, so
-  a self-recorded line is never mistaken for Onvista's series (`points_source` in
-  `/api/dashboard`: `upstream` / `local` / `none`). Samples are keyed by the
+  card is drawn from the history this service records itself, backfilled with
+  Onvista's dated prices: every successful quote poll appends one
+  `[time, price]` sample per instrument to `/state/history/<id>.jsonl`, and once
+  a day — on the startup prefetch and on the first dashboard load after the TTL
+  — the service also fetches `performance_values?range=1Y` per instrument into
+  `/state/history/<id>.anchors.json`. That second endpoint is the part of the
+  history family that *still answers* (200 for every entity type, verified
+  2026-12-07) and it returns one price at a handful of dated offsets: 1W/1M/3M/6M
+  /52W/3Y/5Y/7Y/10Y, the last year-end, plus the dated 1W and 1M high/low. Ten
+  requests a day therefore give `1M`, `3M`, `1Y` and `MAX` a real shape
+  immediately instead of only the visits since the deploy, while `1W` gets its
+  two extrema and the live quote. A card's `points_source` says which inputs it
+  used — `upstream` (Onvista's series, which always wins when fresh), `local`
+  (recorded samples only), `anchors` (backfill only, e.g. a fresh install),
+  `local+anchors` (the normal state while the endpoint is closed) or `none` —
+  and the chip reads `local history`, `anchors` or `local history + anchors`, so
+  a self-recorded or backfilled line is never mistaken for Onvista's series.
+  Samples win a shared instant over both. Samples are keyed by the
   quote's own timestamp, so a closed market cannot append the same instant
   twice. Its resolution follows your visits rather than a timer: a sample is
   only written when a quote is actually fetched, there is no background
   sampler, and the quote snapshot lives `max(MARKETS_QUOTE_TTL, Onvista's own
   max-age)` ≈ 50 min — so an open dashboard records about one point per 50 min
   and a week nobody looks at records nothing (`MARKETS_HISTORY_MIN_INTERVAL`,
-  240 s, is only a throttle). The files are compacted once a day (7 days at full
+  240 s, is only a throttle; the anchors are what cover that gap). The files are
+  compacted once a day (7 days at full
   resolution, hourly up to 120 days, daily beyond — ~5k samples per instrument
   per year). Recording is best-effort by design: an unwritable directory turns
   it off (`history.writable=false`) instead of failing the service, and the
-  charts then fall back to whatever the upstream still answers.
+  charts then fall back to whatever the upstream still answers;
+  `MARKETS_ANCHORS_ENABLED=0` turns only the backfill off and
+  `MARKETS_ANCHOR_TTL` (86400 s) sets its cadence.
 - Nothing to configure: `MARKETS_DOMAIN` is optional with the nested default
   `markets.${STREAMING_DOMAIN}`, so the hostname is labels-only — no `.env`
   entry, no DuckDNS record and no published port. AdGuard's
