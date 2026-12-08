@@ -1116,6 +1116,15 @@ with tempfile.TemporaryDirectory() as tmp:
             config, server.DiskCache(Path(tmp) / "cache"), history=store
         )
         try:
+            # A timestamp is host uptime, so "not fetched yet" has to be a
+            # sentinel -- with 0.0 this suite passed on a long-uptime host and
+            # failed on a 2-minute-old CI runner, where ``now - 0.0`` is still
+            # inside the 24 h TTL.
+            check(
+                "a fresh process has not backfilled yet",
+                data._anchors_at == float("-inf"),
+                data._anchors_at,
+            )
             data.dashboard("1m")
             check(
                 "the first dashboard backfills every instrument",
@@ -1128,7 +1137,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 len(anchor_calls) == len(config.instruments),
                 len(anchor_calls),
             )
-            data._anchors_at = 0.0  # pretend the TTL has passed
+            data._anchors_at = float("-inf")  # pretend the TTL has passed
             data.dashboard("1m")
             check(
                 "the anchors are refetched once the TTL expires",
@@ -1136,7 +1145,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 len(anchor_calls),
             )
             server.ANCHORS_ENABLED = False
-            data._anchors_at = 0.0
+            data._anchors_at = float("-inf")
             data.dashboard("1m")
             check(
                 "MARKETS_ANCHORS_ENABLED=0 stops the backfill",

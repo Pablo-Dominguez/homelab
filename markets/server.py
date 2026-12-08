@@ -1375,7 +1375,12 @@ class HistoryStore:
         # an append-only log.
         self._anchors: dict[str, tuple[int, int, list[list[float]]]] = {}
         self._stats: dict[str, Any] = {}
-        self._stats_at = 0.0
+        # ``-inf``, never ``0.0``: the stamp is compared against
+        # ``time.monotonic()``, which is the *host's* uptime (a container shares
+        # the kernel clock), so on a machine up for less than the window a
+        # zeroed stamp reads as "a moment ago" -- the cache would never be
+        # filled and an invalidation would be ignored.
+        self._stats_at = float("-inf")
         self._compacted_at = 0.0
         if not self.enabled:
             LOG.info("chart history recording disabled (MARKETS_HISTORY_ENABLED=0)")
@@ -1479,7 +1484,7 @@ class HistoryStore:
                     break
                 self._last_stamp[item_id] = stamp
                 self._loaded.pop(item_id, None)
-                self._stats_at = 0.0
+                self._stats_at = float("-inf")
                 written += 1
         return written
 
@@ -1568,7 +1573,7 @@ class HistoryStore:
                         pass
                 return False
             self._anchors.pop(item_id, None)
-            self._stats_at = 0.0
+            self._stats_at = float("-inf")
         return True
 
     def _read_anchors(self, path: Path) -> tuple[int, list[list[float]]]:
@@ -1685,7 +1690,7 @@ class HistoryStore:
                 self._last_stamp.pop(path.stem, None)
                 rewritten = True
             self._compacted_at = current
-            self._stats_at = 0.0
+            self._stats_at = float("-inf")
         if rewritten:
             LOG.info("compacted the recorded history in %s", self.directory)
         return rewritten
@@ -1841,10 +1846,13 @@ class MarketData:
         self.history = history if history is not None else HistoryStore(
             Path(STATE_DIR_ENV) if STATE_DIR_ENV else cache.directory
         )
-        self._last_sample = 0.0
+        # Sentinel, not 0.0: see HistoryStore.__init__ -- with monotonic
+        # (host uptime) a zeroed stamp means "just now" on a fresh boot and
+        # the first sample of the process would be throttled away.
+        self._last_sample = float("-inf")
         # When the dated anchors were last refetched (monotonic).  Anchors are a
         # daily thing, so this keeps the backfill off the request path.
-        self._anchors_at = 0.0
+        self._anchors_at = float("-inf")
         self._anchor_lock = threading.Lock()
         self.executor = ThreadPoolExecutor(
             max_workers=UPSTREAM_WORKERS, thread_name_prefix="onvista"
