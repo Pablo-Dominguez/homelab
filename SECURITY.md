@@ -16,8 +16,8 @@ _Last reviewed: 2026-12-08_
 
 ## Publication gate — 2026-12-08
 
-This repository is prepared for public release (redaction pass and history
-rewrite dated 2026-12-08). This section records what that required, and what a
+This repository is **public since 2026-12-08** (redaction pass and history
+rewrite the same day). This section records what that required, and what a
 reader should
 **not** conclude from it: the report below is the security posture of the
 *deployed host*, and publishing the code does not harden it.
@@ -61,6 +61,15 @@ cannot be removed, so the *repository* has to be replaced, not rewritten:
 either delete and recreate it (a fresh repo has no PR refs) or publish a new one
 under a new name and archive the old. See the fourth trap below for the check.
 
+**What was actually done:** the old repository was renamed to
+`Pablo-Dominguez/homelab-private` and archived (it keeps its ten pre-rewrite PRs,
+still private, and is disposable once nothing needs them), and a fresh
+`Pablo-Dominguez/homelab` was created from the rewritten commits, pushed
+(`dev` and `main`), verified with an anonymous clone, opened as a `dev → main`
+PR and then made public. The published repository therefore contains no
+pre-rewrite object at all: an anonymous `ls-remote` lists `HEAD`, `dev`, `main`
+and that one PR, nothing else.
+
 | Pass | Rule | Effect |
 |---|---|---|
 | 1 | `--replace-text` + `--replace-message`: addresses, DuckDNS/DDNS names, home path, account name, device name, CV filename | identifiers → the placeholders below |
@@ -78,20 +87,29 @@ deliberately **not** repeated here: a document that lists what was redacted
 re-publishes it.
 
 **Two real credentials were in that history, which is why this was not
-optional**: an APR1 hash byte-identical to the one in the live `.env`
+optional**: an APR1 hash matching the one in the live `.env`
 (`TRAEFIK_BASIC_AUTH_USERS` — the HTTP basic-auth password guarding Portainer,
 AdGuard, wg-easy, Fava, markets and baobab) and the wg-easy `WG_PASSWORD_HASH`.
-Neither ever left this machine (the repository was private), but both should be
-treated as disclosed and **rotated before flipping visibility**.
+Both digests were confirmed (escape-agnostically: Compose doubles every `$`, so
+the escaped and unescaped spellings differ and a substring search for the `.env`
+value misses both) in the pre-rewrite `docker-compose.yml` that GitHub still
+served under the old repository's `refs/pull/*`. Neither was ever in a *public*
+place — the repository was private throughout — but both survive in the archived
+repository and in the pre-filter bundle, so treat them as disclosed and
+**rotate them**: a publication gate before 2026-12-08, ordinary hygiene after it.
 
 Verification after the rewrite (2026-12-08): across every reachable object —
 blobs **and** tree entries — and every commit message, the LAN/WAN addresses,
 DuckDNS/DDNS names, home path, device name, CV name, PEM/OpenVPN headers, bcrypt
 and APR1 hashes all return **zero** hits; the only UUID-shaped strings left
-outside git-crypt ciphertext are the zero placeholder in `env.example`. The
-pre-rewrite state is kept outside the repo as a bundle
+outside git-crypt ciphertext are the zero placeholder in `env.example`. Repeated
+against the *published* repository the same day, from an anonymous clone: zero
+identifier lines, neither live password digest present, all nine protected paths
+`\0GITCRYPT`, and `docker-compose.full.yml`/`*.bak`/`server-settings.json` not
+tracked. The pre-rewrite state is kept outside the repo as a bundle
 (`${XDG_STATE_HOME:-$HOME/.local/state}/homelab/pre-filter-backup/`, mode `600`)
-— a secret-bearing artifact, to be deleted once the rewrite is verified.
+— a secret-bearing artifact that no longer has a purpose now that the repository
+has been replaced, and should be deleted.
 
 Four traps worth keeping:
 
