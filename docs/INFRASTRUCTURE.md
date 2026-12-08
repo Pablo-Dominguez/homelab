@@ -282,7 +282,7 @@ changing `PUBLIC_API_TOKEN` or the host means re-installing it from
 | `./traefik/logs` | `traefik` (rw), `crowdsec` (ro) | — | Access log is CrowdSec's acquisition source |
 | `./traefik/dynamic` | `traefik` | ro | `tls.yml` TLS 1.2 floor via the file provider |
 | `./adguard/conf`, `./adguard/work` | `adguardhome` | rw | uid 1000 recursively (renameio rewrites); `conf/` is git-crypt |
-| `/srv/baobab` + curated `/home/user/*`, `/mnt/disk1`, `/mnt/disk2`, `/var/log` | `baobab-web` | ro (anchor rw) | `/srv/baobab` is the scan anchor on the home filesystem; credential dirs are not mounted |
+| `/srv/baobab` + curated `/home/<user>/*`, `/mnt/disk1`, `/mnt/disk2`, `/var/log` | `baobab-web` | ro (anchor rw) | `/srv/baobab` is the scan anchor on the home filesystem; credential dirs are not mounted |
 | `./immich-data/postgres`, `./nextcloud-data/postgres` | the DBs | rw | Only the DB services mount them |
 
 ## 8. Compose file map

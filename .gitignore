@@ -1,7 +1,17 @@
 # .env
 .continue/
-.github/
+# .github/ is tracked on purpose: .github/workflows/ci.yml runs the offline
+# checks (compose merge, shell syntax, Python tests, YAML parse) on push.
+# openspec/ is local agent/planning scratch, never published.
 openspec/
+# start-homelab.sh renders docker-compose.full.yml, so it is generated output:
+# never commit it (a stale copy is worse than none, and it would leak the
+# rendered host paths).
+docker-compose.full.yml
+docker-compose.full.yml.tmp.*
+# A one-off internal review snapshot that started this repo's public-release
+# work; it lists the redaction surface, so it stays local.
+homelab_report.md
 adguard/work/
 homepage/config/logs/
 logs/

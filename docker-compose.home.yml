@@ -3,13 +3,14 @@ services:
     image: adguard/adguardhome
     container_name: adguardhome
     restart: unless-stopped
-    # Runs as user (uid 1000), like price-fetcher. AdGuard saves its config with
-    # renameio — a temp file in the same directory, chmod 0600, then rename — so
-    # as root every save (and every startup config upgrade) produced a brand-new
-    # root:root 0600 adguard/conf/AdGuardHome.yaml, and `git add` as user failed
-    # with "Permission denied" on the very file git-crypt has to encrypt. As
-    # uid 1000 those rewrites stay user-owned, so git-crypt and git keep
-    # working, and no host-side chown can be undone by the next save.
+    # Runs as uid 1000 (the checkout owner), like price-fetcher. AdGuard saves
+    # its config with renameio — a temp file in the same directory, chmod 0600,
+    # then rename — so as root every save (and every startup config upgrade)
+    # produced a brand-new root:root 0600 adguard/conf/AdGuardHome.yaml, and
+    # `git add` as uid 1000 failed with "Permission denied" on the very file
+    # git-crypt has to encrypt. As uid 1000 those rewrites stay user-owned, so
+    # git-crypt and git keep working, and no host-side chown can be undone by
+    # the next save.
     # Consequence: adguard/conf and adguard/work must be uid-1000-owned;
     # ./start-homelab.sh refuses to start otherwise, because a leftover
     # root-owned config would make AdGuard abort while parsing it (no LAN DNS).
@@ -38,7 +39,8 @@ services:
       - traefik.enable=true
       # Hostname = <name>.${ADMIN_DOMAIN}, which defaults to ${STREAMING_DOMAIN}.
       # DuckDNS answers any subname with the WAN IP and AdGuard rewrites
-      # *.<STREAMING_DOMAIN> to 192.168.1.100, so this needs neither a new
+      # *.<STREAMING_DOMAIN> to ${HOMELAB_HOST_IP} (the host's LAN address, set
+      # in .env), so this needs neither a new
       # DuckDNS record nor a new .env variable. It must NOT be a subdomain of
       # ${DOMAIN}: AdGuard only rewrites that bare apex, so a LAN client asking
       # for adguard.${DOMAIN} gets the WAN IP, hairpins, and the allowlist below
@@ -71,8 +73,10 @@ services:
       - docker-socket # Required so it can securely talk to your socket-proxy
     # We intentionally leave out Traefik labels so it stays strictly on the local network!
     environment:
-    # Replace 192.168.1.100 with the actual local IP of your server
-      - HOMEPAGE_ALLOWED_HOSTS=192.168.1.100:3005
+      # Homepage answers 403 to any request whose Host header is not listed
+      # here, so this must be the address clients actually use: HOMELAB_HOST_IP
+      # is the host's LAN IP in .env (no documented default — see env.example).
+      - HOMEPAGE_ALLOWED_HOSTS=${HOMELAB_HOST_IP:?HOMELAB_HOST_IP not set}:3005
 
   portainer:
     image: portainer/portainer-ce:latest
@@ -116,8 +120,9 @@ services:
   # Docker layer/volume usage is invisible here — use doku (port 9090) for that.
   #
   # Scope (SECURITY.md C4): the app runs as uid 1000, i.e. the same user that
-  # owns /home/user, so mounting all of $HOME would let it read everything
-  # user can. Home is therefore mounted *curated*: the data/cache trees listed
+  # owns $HOME (HOMELAB_HOME_DIR in .env), so mounting all of it would let the
+  # GUI read everything that user can. Home is therefore mounted *curated*: the
+  # data/cache trees listed
   # under volumes:, all read-only, while the credential trees (.ssh, .gnupg,
   # .pki, .docker, .config, .local — keyrings live in .local/share/keyrings)
   # and the shell history files stay outside the container. Every host path
@@ -206,18 +211,21 @@ services:
       # filesystems" rule) — they are still part of the startup
       # `--all-file-systems` scan, and navigating *into* them from that scan
       # never re-scans.
-      - /home/user/Videos:/storage/home/Videos:ro
-      - /home/user/Documents:/storage/home/Documents:ro
-      - /home/user/Downloads:/storage/home/Downloads:ro
-      - /home/user/Pictures:/storage/home/Pictures:ro
-      - /home/user/Music:/storage/home/Music:ro
-      - /home/user/Public:/storage/home/Public:ro
-      - /home/user/Desktop:/storage/home/Desktop:ro
-      - "/home/user/Calibre Library:/storage/home/Calibre Library:ro"
-      - /home/user/snap:/storage/home/snap:ro
-      - /home/user/.cache:/storage/home/.cache:ro
-      - /home/user/.vscode:/storage/home/.vscode:ro
-      - /home/user/.vscode-server:/storage/home/.vscode-server:ro
+      # HOMELAB_HOME_DIR is the home directory to analyse (set it in .env; it is
+      # deliberately not defaulted to $HOME, because a container path is what
+      # Compose interpolates here and the host user is not the caller's).
+      - ${HOMELAB_HOME_DIR:?HOMELAB_HOME_DIR not set}/Videos:/storage/home/Videos:ro
+      - ${HOMELAB_HOME_DIR:?HOMELAB_HOME_DIR not set}/Documents:/storage/home/Documents:ro
+      - ${HOMELAB_HOME_DIR:?HOMELAB_HOME_DIR not set}/Downloads:/storage/home/Downloads:ro
+      - ${HOMELAB_HOME_DIR:?HOMELAB_HOME_DIR not set}/Pictures:/storage/home/Pictures:ro
+      - ${HOMELAB_HOME_DIR:?HOMELAB_HOME_DIR not set}/Music:/storage/home/Music:ro
+      - ${HOMELAB_HOME_DIR:?HOMELAB_HOME_DIR not set}/Public:/storage/home/Public:ro
+      - ${HOMELAB_HOME_DIR:?HOMELAB_HOME_DIR not set}/Desktop:/storage/home/Desktop:ro
+      - "${HOMELAB_HOME_DIR:?HOMELAB_HOME_DIR not set}/Calibre Library:/storage/home/Calibre Library:ro"
+      - ${HOMELAB_HOME_DIR:?HOMELAB_HOME_DIR not set}/snap:/storage/home/snap:ro
+      - ${HOMELAB_HOME_DIR:?HOMELAB_HOME_DIR not set}/.cache:/storage/home/.cache:ro
+      - ${HOMELAB_HOME_DIR:?HOMELAB_HOME_DIR not set}/.vscode:/storage/home/.vscode:ro
+      - ${HOMELAB_HOME_DIR:?HOMELAB_HOME_DIR not set}/.vscode-server:/storage/home/.vscode-server:ro
       - /mnt/disk1:/storage/disk1:ro
       - /mnt/disk2:/storage/disk2:ro
       - /var/log:/storage/log:ro

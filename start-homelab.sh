@@ -29,7 +29,7 @@ container drops all capabilities and cannot override permissions), that Home
 Assistant's HTTP store trusts Traefik's X-Forwarded-For (it writes the stable
 slot if not, stopping the container first), the Nextcloud data root exists and
 is writable/searchable by www-data (uid 33), the AdGuard conf/work trees are
-owned by uid 1000 (its container runs as user, so AdGuard's own config
+owned by uid 1000 (its container runs as uid 1000, so AdGuard's own config
 rewrites stay readable by git), the baobab scan anchor (/srv/baobab) exists
 on the home filesystem holding only the bind-mount targets Docker creates, and
 the markets state directory is writable by uid 10001 (warns only: the dashboard
@@ -251,7 +251,7 @@ done
 # write:
 #   PermissionError: [Errno 13] Permission denied: '/config/.ha_run.lock'
 # and the container restart-loops (exit 1, seen on the first deploy 2026-11-28,
-# because the directory had been created as user). Refuse to start instead.
+# because the directory had been created as a plain user). Refuse to start instead.
 HA_OWNER="$(stat -c %u -- "$HOMEASSISTANT_CONFIG_DIR")"
 HA_MODE="$(stat -c %a -- "$HOMEASSISTANT_CONFIG_DIR")"
 if [ "$HA_OWNER" != "0" ]; then
@@ -462,7 +462,7 @@ fi
 
 # 6. AdGuard Home writes adguard/conf/AdGuardHome.yaml and everything under
 #    adguard/work as the container user. docker-compose.home.yml runs it as uid
-#    1000 (user) because AdGuard saves through renameio — temp file in the same
+#    1000 because AdGuard saves through renameio — temp file in the same
 #    directory, chmod 0600, rename — so as root every save produced a brand-new
 #    root:root 0600 config that git, running as user, could not even open;
 #    chowning it by hand was undone by the next save. A root-owned file left over
@@ -527,7 +527,16 @@ fi
 #    breaks every later rescan. It must stay empty apart from the bind targets
 #    Docker creates, or host data becomes visible in the web UI under /storage.
 BAOBAB_ANCHOR_DIR="/srv/baobab"
-BAOBAB_TREE_DIR="/home/user"
+# The home directory baobab analyses — the same value docker-compose.home.yml
+# mounts from (HOMELAB_HOME_DIR), read from .env so the anchor check below and
+# the container agree instead of one of them pointing at a stale path.
+BAOBAB_TREE_DIR="$(env_value HOMELAB_HOME_DIR)"
+if [ -z "$BAOBAB_TREE_DIR" ] || [ ! -d "$BAOBAB_TREE_DIR" ]; then
+  echo "ERROR: HOMELAB_HOME_DIR ('$BAOBAB_TREE_DIR') must be set in .env to the" >&2
+  echo "       home directory baobab analyses (the paths docker-compose.home.yml" >&2
+  echo "       mounts under /storage/home). It must exist on this host." >&2
+  exit 1
+fi
 if [ ! -d "$BAOBAB_ANCHOR_DIR" ]; then
   echo "ERROR: baobab scan anchor '$BAOBAB_ANCHOR_DIR' does not exist." >&2
   echo "       docker-compose.home.yml mounts it at /storage, next to the trees" >&2

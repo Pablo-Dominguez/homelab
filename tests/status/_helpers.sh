@@ -96,7 +96,7 @@ if [ -z "${DOMAIN:-}" ] || { [ -n "${HOMELAB_HOST:-}" ] && [ "$DOMAIN" = "localh
 fi
 DOMAIN="${DOMAIN:-localhost}"
 LOCAL_DNS_IP="${LOCAL_DNS_IP:-192.168.1.100}"
-HOST_IP="${HOST_IP:-${HOMELAB_HOST:-192.168.1.100}}"
+HOST_IP="${HOST_IP:-${HOMELAB_HOST:-${HOMELAB_HOST_IP:-192.168.1.100}}}"
 STREMIO_DOMAIN="${STREMIO_DOMAIN:-stremio.${DOMAIN}}"
 STREAMING_DOMAIN="${STREAMING_DOMAIN:-streaming.${DOMAIN}}"
 STREMIO_JACKETT_DOMAIN="${STREMIO_JACKETT_DOMAIN:-comet.${DOMAIN}}"
@@ -777,7 +777,7 @@ check_network_mode() {
 # check_container_user <container> <expected_user>
 # adguardhome must run as uid 1000: AdGuard rewrites its config with renameio
 # (temp file + rename, mode 0600), so as root every save left
-# adguard/conf/AdGuardHome.yaml root:root 0600 and `git add` failed for user.
+# adguard/conf/AdGuardHome.yaml root:root 0600 and `git add` failed for uid 1000.
 check_container_user() {
     local container="$1"
     local expected="$2"

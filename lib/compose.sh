@@ -20,6 +20,9 @@
 #   HOMELAB_COMPOSE_ARGS[]    — the same files as `-f <name>` pairs
 #   homelab_compose ...       — `docker compose` with every -f flag
 #   homelab_env_value KEY     — read KEY from the environment or repo .env
+#   homelab_env_address KEY [DEFAULT]
+#                             — the same, but only when it looks like an
+#                               address/hostname (see its comment)
 #   homelab_check_compose_files — warn about unlisted docker-compose.*.yml
 
 # --- Guard: a library, not a program ---------------------------------------
@@ -89,6 +92,23 @@ homelab_env_value() {
     value="${value%"${value##*[![:space:]]}"}"
   fi
   printf '%s' "$value"
+}
+
+# homelab_env_address KEY [DEFAULT]
+# Prints the value of KEY (see homelab_env_value) only when it looks like an
+# IPv4 address, IPv6 address, hostname or URL host — otherwise DEFAULT.
+# The filter is not paranoia: with the repository *locked* .env is git-crypt
+# ciphertext, and handing "\0GITCRYPT…" to `curl --resolve` or `nc` turns every
+# host-side check into a DNS error that reads like a failed test instead of an
+# unreadable secret. Placeholders in this repository are documentation values
+# (192.168.1.100), so a fresh clone still gets something usable.
+homelab_env_address() {
+  local key="$1" default="${2:-}" value
+  value="$(homelab_env_value "$key" 2>/dev/null)" || value=""
+  case "$value" in
+    ''|GITCRYPT*|*[!A-Za-z0-9.:_-]*) value="" ;;
+  esac
+  printf '%s' "${value:-$default}"
 }
 
 # homelab_check_compose_files
