@@ -45,9 +45,21 @@ reader should
 
 The committed *tree* was clean after the redaction; the *history* was not. The
 identifiers were still in plaintext blobs from before it, and a blob scan also
-turned up two real credential **hashes**, so the history was rewritten with four
+turned up two real credential **hashes**, so the history was rewritten with five
 `git filter-repo` passes. Every ref now has new SHAs and `main`/`dev` were
 force-pushed, so any other checkout must be re-cloned (or `reset --hard`ed).
+
+**A force-push does not unpublish.** GitHub retains every pull request's head
+commit under `refs/pull/N/head`, so the pre-rewrite commits stay fetchable by SHA
+and their *Files changed* pages keep rendering the old file contents. Measured
+against the real repository on 2026-12-08, after the force-push, the ten retained
+PR heads still served the live `TRAEFIK_BASIC_AUTH_USERS` **and**
+`WG_PASSWORD_HASH` digests (both inside the pre-split `docker-compose.yml`), 516
+lines carrying the real LAN address, the basic-auth account name, the DDNS names
+and 866 home-path lines. GitHub offers no "delete this PR" API and a closed PR
+cannot be removed, so the *repository* has to be replaced, not rewritten:
+either delete and recreate it (a fresh repo has no PR refs) or publish a new one
+under a new name and archive the old. See the fourth trap below for the check.
 
 | Pass | Rule | Effect |
 |---|---|---|
@@ -81,7 +93,7 @@ pre-rewrite state is kept outside the repo as a bundle
 (`${XDG_STATE_HOME:-$HOME/.local/state}/homelab/pre-filter-backup/`, mode `600`)
 — a secret-bearing artifact, to be deleted once the rewrite is verified.
 
-Three traps worth keeping:
+Four traps worth keeping:
 
 - `--replace-text` matches file **contents only**; a name that sits in a *path*
   needs `--filename-callback`.
@@ -93,6 +105,14 @@ Three traps worth keeping:
   was right while the matching rule was wrong. After a purge, verify token
   **fingerprints and lengths** (`sha256sum` of the matched token), never the
   count of a substring the replacement itself also contains.
+- **`git rev-list --all` is not the publication surface, and neither is the
+  force-push.** The surface is `refs/pull/*/head` on GitHub (see above): fetch it
+  with `git fetch origin '+refs/pull/*/head:refs/prheads/*'`, `git grep` the
+  identifiers and the live password *digests* over those refs (match the digest
+  only — Compose doubles every `$`, so the escaped and unescaped spellings of one
+  hash differ and a substring search for the `.env` value misses both), then
+  `git update-ref -d` them again and `git gc --prune=now`, or the pre-rewrite
+  objects sit in the local object database and come back in `rev-list --all`.
 
 **The five open ⚠️ items do not block publication**, and none of them concerns
 this repository's contents:
