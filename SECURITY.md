@@ -70,6 +70,28 @@ PR and then made public. The published repository therefore contains no
 pre-rewrite object at all: an anonymous `ls-remote` lists `HEAD`, `dev`, `main`
 and that one PR, nothing else.
 
+**Decision 2026-12-08: keep `homelab-private`, do not delete it.** It stays
+archived and private, so the retained PR heads are only reachable by an
+authenticated owner — the exposure is a private copy of the old history, not a
+public one. It therefore needs no further scrub, and it must **not** be
+un-archived, renamed back or made public.
+
+**Both disclosed digests were rotated on 2026-12-08**, so the retained copies
+authenticate nothing even to someone who can read them: `TRAEFIK_BASIC_AUTH_USERS`
+(APR1 → bcrypt `$2b$10$`) and `WG_PASSWORD_HASH` (bcrypt `$2a$10$`). The new
+values live only in `.env` (git-crypt) plus a `0600` note outside the repo
+(`${XDG_STATE_HOME:-$HOME/.local/state}/homelab/rotated-credentials-*.txt`, to be
+copied into a password manager and deleted). `.env` keeps the Compose-doubled
+`$$` form because compose-go's dotenv collapses each `$$` to a literal `$`
+(`dotenv/parser.go`, `expandEscapes`) — a single-`$` hash would be
+indistinguishable to the parser only by accident, and the doubling is the
+documented shape (`env.example`). Verified against `docker compose config`: the
+label renders `liluni:$$2b$$…` in the *printed* config, which is the renderer
+re-escaping the single-`$` value the container actually receives. The hash only
+matters when the container is recreated, so `traefik` and `wg-easy` must be
+`up -d --force-recreate`d before the old values stop working; the previous
+passwords keep working in a running container until then.
+
 | Pass | Rule | Effect |
 |---|---|---|
 | 1 | `--replace-text` + `--replace-message`: addresses, DuckDNS/DDNS names, home path, account name, device name, CV filename | identifiers → the placeholders below |
