@@ -195,15 +195,16 @@
 
   /* What the withdrawn-endpoint banner adds once there is a line to show: the
    * charts are not empty, they just use the samples written here, the fund NAV
-   * history read from the ledger and/or the dated anchors backfilled from
-   * performance_values. */
+   * history read from the ledger, the daily series backfilled from the market
+   * data upstream and/or the dated anchors backfilled from performance_values. */
   function recordedNote() {
     const history = historyInfo();
     const since = historySince();
     const recorded = Number(history.instruments) > 0;
     const backfilled = history.anchors_used === true;
     const ledger = history.ledger_used === true;
-    if (!recorded && !backfilled && !ledger) return "";
+    const daily = history.daily_used === true;
+    if (!recorded && !backfilled && !ledger && !daily) return "";
     const parts = [];
     if (recorded) {
       parts.push(
@@ -214,10 +215,13 @@
     if (ledger) {
       parts.push("the fund NAV history price-fetcher writes into prices.bean");
     }
+    if (daily) {
+      parts.push("the daily market history backfilled from Yahoo Finance");
+    }
     if (backfilled) {
       parts.push("Onvista's dated price anchors (1W\u20261Y)");
     }
-    if (!recorded && !ledger) {
+    if (!recorded && !ledger && !daily) {
       return (
         " The charts are drawn from " +
         listPhrases(parts) +
@@ -465,12 +469,23 @@
       ? "Updated " + formatDateTime(payload.generated_at, true)
       : "";
 
+    // A closed history endpoint answers 429 on every single load, so the banner
+    // used to be permanent: "N requests failed" about a source the charts
+    // already work around, on cards that were drawing a line.  Only speak up
+    // when a card is actually missing something -- no line, or no price -- and
+    // let each card's chip carry the rest (the 429 state stays in /api/healthz).
+    const missing = Object.values(payload.instruments || {}).filter(
+      (item) => !Array.isArray(item.points) || item.points.length < 2
+    ).length;
+
     if (status === 503) {
       setNotice(
         "No instrument could be priced right now \u2014 the upstream source " +
           "is unreachable and there is no cached data yet.",
         "error"
       );
+    } else if (!missing) {
+      setNotice("");
     } else if (payload.rate_limited) {
       // 429 = a throttled endpoint, 403 = the upstream refuses this client. Both
       // make the service back off on its own (RateLimitGate in server.py) while
@@ -611,11 +626,14 @@
       // Not a warning: the upstream chart endpoint answers 429 to anonymous
       // callers, so the chip names the parts the line is really built from --
       // the samples recorded on each poll, the fund NAV history in the ledger
-      // next door and/or the dated anchors fetched from performance_values.
+      // next door, the daily series backfilled from the market data upstream
+      // and/or the dated anchors fetched from performance_values.  The labels
+      // stay short because three of them can share one card header.
       const since = historySince();
       const labels = {
-        local: "local history",
-        ledger: "fund NAV ledger",
+        local: "local",
+        ledger: "fund NAV",
+        daily: "daily",
         anchors: "anchors",
       };
       const details = {
@@ -625,6 +643,9 @@
         ledger:
           "the daily NAV history price-fetcher writes into the fund ledger " +
           "(prices.bean)",
+        daily:
+          "the daily close series backfilled from Yahoo Finance (five years of " +
+          "daily closes, refetched a few times a day at most)",
         anchors:
           "Onvista's dated price anchors (1W\u20261Y, from performance_values, " +
           "which is still open)",
@@ -682,24 +703,27 @@
     const points = Array.isArray(item.points) ? item.points : [];
     if (points.length < 2) {
       const history = historyInfo();
+      const daily = history.daily || {};
       const backfilled =
         Number(history.anchor_instruments) > 0 ||
-        (history.ledger && history.ledger.available === true);
+        (history.ledger && history.ledger.available === true) ||
+        Number(daily.points) > 0;
       let text = "No chart data";
       let hint = "The upstream source returned no series for this window.";
       if (history.enabled === false) {
         hint = "Chart history recording is disabled (MARKETS_HISTORY_ENABLED=0).";
       } else if (history.writable) {
         // The line is built from the samples this service records, the fund NAV
-        // history in the ledger next door and the anchors, so a fresh deployment
+        // history in the ledger next door, the daily series backfilled from the
+        // market data upstream and the anchors, so a fresh deployment
         // legitimately has nothing to draw yet.
         text = backfilled
           ? "No line in this window"
           : "Recording history \u2014 no line yet";
         hint = backfilled
-          ? "Neither the dated anchors nor the fund ledger have a point inside " +
-            "this window, and the recorded series is still shorter; it grows " +
-            "with every price poll."
+          ? "Neither the daily series, the dated anchors nor the fund ledger " +
+            "have a point inside this window, and the recorded series is still " +
+            "shorter; it grows with every price poll."
           : history.anchors_enabled === false
             ? "The anchor backfill is off (MARKETS_ANCHORS_ENABLED=0); the first " +
               "sample is written by the next successful price poll."

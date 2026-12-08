@@ -298,6 +298,10 @@ main {
   border-radius: var(--radius);
   box-shadow: var(--shadow);
   min-width: 0;
+  /* A belt for the header: chips are allowed to wrap (below), and anything that
+   * still cannot fit is clipped at the card's rounded corner instead of hanging
+   * over the neighbouring card and the range selector. */
+  overflow: hidden;
 }
 
 .is-loading .cards {
@@ -315,11 +319,15 @@ main {
 .card-title {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 0.45rem;
+  row-gap: 0.3rem;
   min-width: 0;
 }
 
 .card-label {
+  flex: 0 1 auto;
+  min-width: 0;
   font-size: 0.92rem;
   font-weight: 650;
   overflow: hidden;
@@ -451,7 +459,9 @@ main {
 }
 
 .chip {
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
   padding: 0.06rem 0.4rem;
   border-radius: 999px;
   border: 1px solid var(--line);
@@ -459,6 +469,9 @@ main {
   font-weight: 700;
   letter-spacing: 0.03em;
   text-transform: uppercase;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .chip-stale {
@@ -483,6 +496,11 @@ main {
 
 .chips {
   display: inline-flex;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  min-width: 0;
+  max-width: 100%;
   gap: 0.3rem;
   margin-left: auto;
 }

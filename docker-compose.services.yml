@@ -31,7 +31,10 @@ services:
     container_name: markets
     # Portfolio/markets dashboard: stdlib-only Python service serving the static
     # UI plus /api/dashboard. Built from ./markets so the UI, the parsers and
-    # the instrument map ship as one artifact. Upstream is Onvista only.
+    # the instrument map ship as one artifact. Two keyless upstreams: Onvista
+    # for the quotes and the dated anchors, Yahoo Finance for the daily series
+    # backfill (`daily` in instruments.json) that gives the markets tab a real
+    # line -- Onvista's own history endpoint is closed to anonymous callers.
     build: ./markets
     restart: unless-stopped
     # The image already runs as 10001:10001; repeated here so the compose file
@@ -50,11 +53,14 @@ services:
       - MARKETS_PORT=8080
       - MARKETS_CACHE_DIR=/tmp/markets-cache
       # The chart history the service records itself (HistoryStore in
-      # server.py) plus the dated anchors it backfills from Onvista's
-      # performance_values (still open while the chart endpoint answers 429).
+      # server.py), the dated anchors it backfills from Onvista's
+      # performance_values (still open while the chart endpoint answers 429)
+      # and the daily series it backfills from Yahoo (`<id>.daily.json`).
       # It has to survive a restart, so it lives on the bind mount below
       # instead of the tmpfs cache -- and MARKETS_STATE_DIR from .env is the
       # *host* path, interpolated into the volume line only.
+      # The daily backfill's knobs (MARKETS_DAILY_ENABLED, MARKETS_DAILY_TTL)
+      # have defaults in server.py and need no entry here.
       - MARKETS_STATE_DIR=/state
       # The fund NAV history price-fetcher already writes, read read-only (one
       # file, see the volume below). Without it the four portfolio funds fall

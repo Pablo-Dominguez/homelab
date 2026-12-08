@@ -153,9 +153,32 @@ def fake_fetch_anchors(instrument):
     }
 
 
+def fake_fetch_daily_symbol(symbol):
+    """Sixty daily closes for any ticker, so no test ever reaches Yahoo.
+
+    The projection makes a fund-vs-markets difference visible: identical ticks
+    would hide a card drawn from the wrong source.
+    """
+
+    now = server.now_ms()
+    base = 1.08 if symbol == "EURUSD=X" else 1000.0
+    return {
+        "symbol": symbol,
+        "points": [
+            [now - (60 - day) * 86400000, base + day] for day in range(60)
+        ],
+        "currency": "EUR" if symbol in {"BTC-EUR"} else "USD",
+        "fetched_at": now,
+    }
+
+
 server.fetch_quote = fake_fetch_quote
 server.fetch_history = fake_fetch_history
 server.fetch_anchors = fake_fetch_anchors
+# The real fetch stays reachable: one test below drives it through a fake
+# fetch_json to pin the URL, the gate scope and the User-Agent it sends.
+REAL_FETCH_DAILY_SYMBOL = server.fetch_daily_symbol
+server.fetch_daily_symbol = fake_fetch_daily_symbol
 
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -799,7 +822,8 @@ try:
     check("403 is not retried", forbidden_upstream.calls == 1, forbidden_upstream.calls)
     check(
         "403 pauses every scope",
-        server._UPSTREAM_GATES.closed_scopes() == ["quotes", "series", "anchors"],
+        server._UPSTREAM_GATES.closed_scopes()
+        == ["quotes", "series", "anchors", "daily"],
         server._UPSTREAM_GATES.closed_scopes(),
     )
     check(
@@ -851,9 +875,10 @@ try:
 
     server.fetch_quote = blocked_fetch_quote
     server.fetch_history = blocked_fetch_history
-    # No anchors either: this is the "nothing cached anywhere" case, and the
-    # backfill would otherwise give every card a price from disk.
+    # No anchors or daily series either: this is the "nothing cached anywhere"
+    # case, and either backfill would otherwise give every card a price from disk.
     server.ANCHORS_ENABLED = False
+    server.DAILY_ENABLED = False
     try:
         with tempfile.TemporaryDirectory() as tmp:
             blocked = server.MarketData(config, server.DiskCache(Path(tmp)))
@@ -864,7 +889,7 @@ try:
                     blocked_payload["rate_limited"] is True
                     and blocked_payload["rate_limited_status"] == 403
                     and blocked_payload["rate_limited_scopes"]
-                    == ["quotes", "series", "anchors"],
+                    == ["quotes", "series", "anchors", "daily"],
                     (
                         blocked_payload["rate_limited_status"],
                         blocked_payload["rate_limited_scopes"],
@@ -894,6 +919,7 @@ try:
                 blocked.close()
     finally:
         server.ANCHORS_ENABLED = True
+        server.DAILY_ENABLED = True
         server.fetch_quote = fake_fetch_quote
         server.fetch_history = fake_fetch_history
 finally:
@@ -1590,6 +1616,408 @@ with tempfile.TemporaryDirectory() as tmp:
         health["history"]["ledger"]["available"] is True
         and health["history"]["ledger"]["points"] == 80,
         health["history"]["ledger"],
+    )
+
+
+# ------------------------------------------------------- daily series backfill
+# Onvista's *_history family is closed to anonymous callers and its anchors carry
+# about 14 dates a year, so the markets tab had no line at all for 1W and a
+# straight stub for 1Y (reported 2026-12-08).  The daily backfill is the answer
+# rather than another workaround: one Yahoo Finance chart series per instrument,
+# ~1250 daily closes each, kept on disk so a throttled day still draws.
+yahoo_payload = {
+    "chart": {
+        "result": [
+            {
+                "meta": {"currency": "USD", "symbol": "^GSPC"},
+                "timestamp": [
+                    1764547200,  # 2025-12-01
+                    1764633600,
+                    1764720000,  # a holiday: the close is null
+                    1764806400,
+                    1764892800,  # a bad print: Yahoo sends 0
+                ],
+                "indicators": {
+                    "quote": [{"close": [7000.5, 7010.25, None, 7020.0, 0]}]
+                },
+            }
+        ],
+        "error": None,
+    }
+}
+daily_points, daily_currency = server.parse_yahoo_series(yahoo_payload)
+check(
+    "a Yahoo series is one point per trading day",
+    [round(value, 2) for _stamp, value in daily_points] == [7000.5, 7010.25, 7020.0],
+    daily_points,
+)
+check(
+    "a daily series keeps its currency",
+    daily_currency == "USD",
+    daily_currency,
+)
+check(
+    "epoch seconds become millisecond points",
+    daily_points[0][0] == 1764547200000,
+    daily_points[0],
+)
+check(
+    "a null close and a zero print are dropped, not drawn as a crash",
+    0.0 not in [value for _stamp, value in daily_points],
+    daily_points,
+)
+for label, broken in (
+    ("not an object", []),
+    ("no chart block", {}),
+    ("a chart-level error", {"chart": {"error": {"description": "Not Found"}}}),
+    ("no result", {"chart": {"result": [], "error": None}}),
+    (
+        "no timestamps",
+        {"chart": {"result": [{"timestamp": None}], "error": None}},
+    ),
+    (
+        "no quote series",
+        {"chart": {"result": [{"timestamp": [1], "indicators": {}}], "error": None}},
+    ),
+    (
+        "no closes",
+        {
+            "chart": {
+                "result": [
+                    {"timestamp": [1764547200], "indicators": {"quote": [{}]}}
+                ],
+                "error": None,
+            }
+        },
+    ),
+):
+    try:
+        server.parse_yahoo_series(broken)
+        check(f"parse_yahoo_series rejects {label}", False)
+    except server.UpstreamError:
+        check(f"parse_yahoo_series rejects {label}", True)
+
+one_day_ms = 86400000
+check(
+    "invert turns EUR/USD into USD/EUR",
+    server.compose_daily([[BASE_MS, 1.25]], invert=True) == [[BASE_MS, 0.8]],
+    server.compose_daily([[BASE_MS, 1.25]], invert=True),
+)
+check(
+    "divide_by converts into the unit the card prints",
+    [round(point[1], 2) for point in server.compose_daily(
+        [[BASE_MS, 3792.1]], reference=[[BASE_MS, 1.0871]]
+    )]
+    == [3488.27],
+    server.compose_daily([[BASE_MS, 3792.1]], reference=[[BASE_MS, 1.0871]]),
+)
+check(
+    "the closest reference stamp wins, in either direction",
+    server.compose_daily(
+        [[BASE_MS, 10.0]],
+        # two days back vs one day ahead: the nearer (later) rate is the one used
+        reference=[[BASE_MS - 2 * one_day_ms, 5.0], [BASE_MS + one_day_ms, 4.0]],
+    )
+    == [[BASE_MS, 2.5]],
+    server.compose_daily(
+        [[BASE_MS, 10.0]],
+        reference=[[BASE_MS - 2 * one_day_ms, 5.0], [BASE_MS + one_day_ms, 4.0]],
+    ),
+)
+check(
+    "a reference a month away is refused instead of guessed",
+    server.compose_daily(
+        [[BASE_MS, 10.0]], reference=[[BASE_MS + 30 * one_day_ms, 2.0]]
+    )
+    == [],
+)
+check(
+    "an empty reference series draws nothing",
+    server.compose_daily([[BASE_MS, 10.0]], reference=[]) == [],
+)
+check(
+    "a flat series is its own whole line",
+    server.compose_daily([[BASE_MS, 10.0]]) == [[BASE_MS, 10.0]],
+)
+check(
+    "daily_url percent-encodes the ticker",
+    server.daily_url("^GSPC").endswith("/%5EGSPC?range=5y&interval=1d")
+    and "/BZ%3DF?" in server.daily_url("BZ=F")
+    and "/EURUSD%3DX?" in server.daily_url("EURUSD=X"),
+    (server.daily_url("^GSPC"), server.daily_url("BZ=F")),
+)
+daily_scope = []
+saved_fetch_json = server.fetch_json
+
+
+def recording_fetch_json(url, scope, headers=None):
+    daily_scope.append((url, scope, (headers or {}).get("User-Agent")))
+    return yahoo_payload
+
+
+server.fetch_json = recording_fetch_json
+try:
+    daily_record = REAL_FETCH_DAILY_SYMBOL("^GSPC")
+finally:
+    server.fetch_json = saved_fetch_json
+check(
+    "the daily backfill uses its own gate scope and the bare UA",
+    daily_scope
+    == [
+        (
+            "https://query1.finance.yahoo.com/v8/finance/chart/%5EGSPC"
+            "?range=5y&interval=1d",
+            "daily",
+            "Mozilla/5.0",
+        )
+    ],
+    daily_scope,
+)
+check(
+    "a fetched daily series carries its symbol and currency",
+    daily_record["symbol"] == "^GSPC"
+    and daily_record["currency"] == "USD"
+    and len(daily_record["points"]) == 3,
+    daily_record,
+)
+check(
+    "the daily backfill has a registered rate-limit gate",
+    "daily" in server._UPSTREAM_GATES.state()["scopes"],
+    sorted(server._UPSTREAM_GATES.state()["scopes"]),
+)
+
+check(
+    "every markets instrument has a daily series and no fund does",
+    {item.id: item.daily.key() for item in config.instruments.values() if item.daily}
+    == {
+        "sp500": "^GSPC",
+        "nasdaq": "^IXIC",
+        "brent": "BZ=F",
+        "gold_eur": "GC=F/EURUSD=X",
+        "usdeur": "EURUSD=X!invert",
+        "btc_eur": "BTC-EUR",
+    },
+    {item.id: item.daily.key() for item in config.instruments.values() if item.daily},
+)
+check(
+    "a derived series lists the symbols it needs",
+    config.instruments["gold_eur"].daily.symbols() == ("GC=F", "EURUSD=X")
+    and config.instruments["usdeur"].daily.symbols() == ("EURUSD=X",),
+    config.instruments["gold_eur"].daily.symbols(),
+)
+with tempfile.TemporaryDirectory() as tmp:
+    store = server.HistoryStore(Path(tmp))
+    check(
+        "a daily series has its own document per instrument",
+        store.daily_path("sp500") == store.directory / "sp500.daily.json",
+        store.daily_path("sp500"),
+    )
+    check(
+        "a missing daily document is not an error",
+        store.load_daily("sp500", "^GSPC") == [],
+    )
+    daily_stamp = server.now_ms()
+    check(
+        "the daily series is written atomically",
+        store.save_daily(
+            "sp500",
+            [[daily_stamp - one_day_ms, 7000.0], [daily_stamp, 7010.0]],
+            daily_stamp,
+            "^GSPC",
+        )
+        is True,
+    )
+    check(
+        "the daily series loads back in order",
+        store.load_daily("sp500", "^GSPC")
+        == [[daily_stamp - one_day_ms, 7000.0], [daily_stamp, 7010.0]],
+        store.load_daily("sp500", "^GSPC"),
+    )
+    check(
+        "the daily series honours the window start",
+        store.load_daily("sp500", "^GSPC", daily_stamp) == [[daily_stamp, 7010.0]],
+        store.load_daily("sp500", "^GSPC", daily_stamp),
+    )
+    check(
+        "a document fetched for another symbol is refused",
+        store.load_daily("sp500", "^IXIC") == [],
+        store.load_daily("sp500", "^IXIC"),
+    )
+    check(
+        "a non-positive daily close is not written",
+        store.save_daily("nah", [[daily_stamp, 0.0]], daily_stamp, "NOPE") is False,
+    )
+    daily_stats = store.stats()
+    check(
+        "history stats count the daily series",
+        daily_stats["daily_instruments"] == 1
+        and daily_stats["daily_points"] == 2
+        and isinstance(daily_stats["daily_fetched_at"], str),
+        daily_stats,
+    )
+    # The two documents live side by side: an anchor file must not shadow the
+    # daily series of the same instrument.
+    store.save_anchors(
+        "sp500", [[daily_stamp - one_day_ms, 1.0], [daily_stamp, 2.0]], daily_stamp
+    )
+    check(
+        "anchors and the daily series coexist",
+        len(store.load_anchors("sp500")) == 2
+        and len(store.load_daily("sp500", "^GSPC")) == 2,
+        (store.load_anchors("sp500"), store.load_daily("sp500", "^GSPC")),
+    )
+    (store.directory / "bad.daily.json").write_text("not json", encoding="utf-8")
+    check(
+        "a corrupt daily document is ignored",
+        store.load_daily("bad", "ANY") == [],
+    )
+
+
+# The refetch cadence, and what the cards do with the series: one request per
+# distinct symbol (gold needs its FX reference, EUR/USD is shared), then nothing
+# until the TTL expires -- and never a probe when the whole thing is switched off.
+DAILY_SYMBOLS = ["BTC-EUR", "BZ=F", "EURUSD=X", "GC=F", "^GSPC", "^IXIC"]
+with tempfile.TemporaryDirectory() as tmp:
+    daily_calls = []
+
+    def counting_fetch_daily_symbol(symbol):
+        daily_calls.append(symbol)
+        return fake_fetch_daily_symbol(symbol)
+
+    server.fetch_daily_symbol = counting_fetch_daily_symbol
+    server._UPSTREAM_GATES.reset()
+    try:
+        store = server.HistoryStore(Path(tmp) / "state")
+        data = server.MarketData(
+            config, server.DiskCache(Path(tmp) / "cache"), history=store
+        )
+        try:
+            check(
+                "a fresh process has not backfilled the daily series yet",
+                data._daily_at == float("-inf"),
+                data._daily_at,
+            )
+            data.dashboard("1m")
+            check(
+                "the first dashboard fetches each distinct symbol once",
+                sorted(daily_calls) == DAILY_SYMBOLS,
+                daily_calls,
+            )
+            data.dashboard("1w")
+            check(
+                "a load inside the TTL does not refetch the series",
+                len(daily_calls) == len(DAILY_SYMBOLS),
+                len(daily_calls),
+            )
+            data._daily_at = float("-inf")  # pretend the TTL has passed
+            data.dashboard("1m")
+            check(
+                "the series are refetched once the TTL expires",
+                len(daily_calls) == 2 * len(DAILY_SYMBOLS),
+                len(daily_calls),
+            )
+            server.DAILY_ENABLED = False
+            data._daily_at = float("-inf")
+            data.dashboard("1m")
+            check(
+                "MARKETS_DAILY_ENABLED=0 stops the backfill",
+                len(daily_calls) == 2 * len(DAILY_SYMBOLS),
+                len(daily_calls),
+            )
+        finally:
+            server.DAILY_ENABLED = True
+            data.close()
+    finally:
+        server.fetch_daily_symbol = fake_fetch_daily_symbol
+        server._UPSTREAM_GATES.reset()
+
+def fixed_fetch_anchors(instrument):
+    """Anchors that reach further back than the 60-day daily series on purpose."""
+
+    now = server.now_ms()
+    return {
+        "id": instrument.id,
+        "points": [
+            [now - 200 * one_day_ms, 90.0],
+            [now - 30 * one_day_ms, 95.0],
+            [now - 3 * one_day_ms, 98.0],
+        ],
+        "fetched_at": now,
+    }
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    server._UPSTREAM_GATES.reset()
+    server.fetch_anchors = fixed_fetch_anchors
+    server.fetch_history = closed_history
+    server._UPSTREAM_GATES.block("series", 600.0)
+    store = server.HistoryStore(Path(tmp) / "state")
+    data = server.MarketData(
+        config, server.DiskCache(Path(tmp) / "cache"), history=store
+    )
+    try:
+        payload, status = data.dashboard("1y")
+        health = data.health()
+    finally:
+        data.close()
+        server.fetch_history = fake_fetch_history
+        server.fetch_anchors = fake_fetch_anchors
+        server._UPSTREAM_GATES.reset()
+    sp500 = payload["instruments"]["sp500"]
+    sp500_values = [round(point[1], 2) for point in sp500["points"]]
+    check(
+        "the markets card is drawn from the daily series",
+        status == 200 and "daily" in sp500["points_source"].split("+"),
+        (status, sp500["points_source"]),
+    )
+    check(
+        "the daily series covers the whole window, not the deploy date",
+        sp500["window"]["first_ts"] <= server.now_ms() - 59 * one_day_ms,
+        sp500["window"],
+    )
+    check(
+        "an older anchor still reaches further back than the series",
+        90.0 in sp500_values,
+        sp500_values[:4],
+    )
+    check(
+        "anchors inside the daily window are dropped, not interleaved",
+        95.0 not in sp500_values and 98.0 not in sp500_values,
+        sp500_values,
+    )
+    check(
+        "the funds do not claim a daily series",
+        "daily" not in payload["instruments"]["world"]["points_source"].split("+"),
+        payload["instruments"]["world"]["points_source"],
+    )
+    check(
+        "the payload reports the daily backfill",
+        payload["history"]["daily_used"] is True
+        and payload["history"]["daily_enabled"] is True
+        and payload["history"]["daily"]["instruments"] == len(DAILY_SYMBOLS)
+        and payload["history"]["daily"]["points"] >= 6 * 60,
+        payload["history"]["daily"],
+    )
+    check(
+        "the payload names the symbol each series was fetched for",
+        payload["history"]["daily"]["sources"]["usdeur"] == "EURUSD=X!invert",
+        payload["history"]["daily"]["sources"],
+    )
+    check(
+        "healthz reports the daily backfill too",
+        health["history"]["daily"]["expected"] == len(DAILY_SYMBOLS)
+        and health["history"]["daily"]["error"] is None
+        and health["history"]["daily_points"] >= 6 * 60,
+        health["history"]["daily"],
+    )
+    check(
+        "a live quote is not labelled stale just because the chart endpoint is",
+        payload["instruments"]["sp500"]["stale"] is False
+        and payload["instruments"]["sp500"]["series_stale"] is True,
+        (
+            payload["instruments"]["sp500"]["stale"],
+            payload["instruments"]["sp500"]["series_stale"],
+        ),
     )
 
 

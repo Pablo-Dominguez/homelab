@@ -9,6 +9,7 @@ dashboard.
 
 from __future__ import annotations
 
+import bisect
 import json
 import logging
 import math
@@ -48,6 +49,22 @@ USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+# The daily backfill (DAILY_* below) asks a second host, and the two hosts want
+# opposite clients: Onvista answers this browser UA and refuses the Python one,
+# while Yahoo's edge throttles per (client IP, User-Agent) bucket and on
+# 2026-12-08 answered the long browser UA string to ^GSPC once and then 429'd
+# every symbol -- futures, FX and crypto included -- while the *bare*
+# "Mozilla/5.0" got 200 for all seven series (^GSPC, ^IXIC, BZ=F, GC=F,
+# EURUSD=X, BTC-EUR) and kept answering on repeats.  curl/urllib/wget UA
+# strings and no UA at all were refused.  Hence two UAs, never one shared one.
+YAHOO_API = "https://query1.finance.yahoo.com/v8/finance/chart"
+YAHOO_USER_AGENT = "Mozilla/5.0"
+YAHOO_HEADERS = {
+    "User-Agent": YAHOO_USER_AGENT,
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Encoding": "identity",
+    "Connection": "close",
+}
 
 
 def _env_str(name: str, default: str) -> str:
@@ -164,6 +181,32 @@ ANCHOR_FIELDS = (
     ("dateM1Low", "lowPriceM1"),
 )
 
+# The dense history for the six instruments that are *not* in the fund ledger:
+# one Yahoo Finance chart series each (^GSPC, ^IXIC, BZ=F, GC=F, EURUSD=X,
+# BTC-EUR), ~1250 daily closes over five years per instrument.  This is the
+# answer to Onvista's closed ``*_history`` family rather than another workaround
+# for it: the anchors carry about 14 dates a year and the samples recorded here
+# start at the deploy date, so a 1Y markets chart was a smooth stub between two
+# anchors and a 1W chart had no line at all (reported 2026-12-08).
+#
+# One request per instrument per TTL -- a backfill, not a sampler -- and every
+# series is kept on disk, so a throttled or unreachable day draws the last good
+# line instead of an empty card.  ``MARKETS_DAILY_ENABLED=0`` turns it off.
+DAILY_ENABLED = _env_str("MARKETS_DAILY_ENABLED", "1").strip().lower() not in {
+    "0",
+    "false",
+    "no",
+    "off",
+}
+DAILY_TTL = _env_float("MARKETS_DAILY_TTL", 21600.0, 300.0)
+DAILY_UPSTREAM_RANGE = "5y"
+DAILY_UPSTREAM_INTERVAL = "1d"
+# How far a derived series may sit from the reference it is divided by and still
+# use that day's rate: gold in EUR is GC=F / EURUSD=X, and a futures close and a
+# 00:00 FX fix are not stamped at the same instant.  A week is generous and
+# still refuses to pair a stale rate with a fresh price.
+DAILY_REFERENCE_TOLERANCE = 7 * 86400 * 1000
+
 # The portfolio funds' daily NAV history already exists inside this stack: the
 # price-fetcher container writes ``bean_folder/prices.bean`` from Yahoo, one
 # ``DATE price SYMBOL VALUE EUR`` line per trading day per fund since 2026-03.
@@ -273,6 +316,10 @@ ENTITY_TYPE_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,31}$")
 ENTITY_VALUE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
 # A beancount commodity name as it appears in `price` directives (MSCIG, VEU, ...).
 LEDGER_SYMBOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+# A ticker as the daily backfill quotes it: ^GSPC, BZ=F, EURUSD=X, BTC-EUR.
+DAILY_SYMBOL_RE = re.compile(r"^[A-Za-z0-9^][A-Za-z0-9^=._-]{0,31}$")
+# The per-instrument documents HistoryStore keeps beside the sample logs.
+DOCUMENT_KINDS = ("anchors", "daily")
 
 
 class ConfigError(Exception):
@@ -288,6 +335,43 @@ class UpstreamError(Exception):
 
 
 @dataclass(frozen=True)
+class DailySeries:
+    """One upstream daily series plus the arithmetic that keeps its unit honest.
+
+    ``invert`` turns EUR/USD into USD/EUR -- the ``usdeur`` card is EUR per 1
+    USD, one over Yahoo's ``EURUSD=X`` -- and ``divide_by`` divides by another
+    symbol's series: ``gold_eur`` is ``GC=F`` (USD per ounce) over ``EURUSD=X``
+    (USD per euro), which is the same quantity in the unit the card prints.
+    Neither is cosmetic: a series in the wrong currency would draw a jump at the
+    point where it meets the live quote.
+    """
+
+    symbol: str
+    invert: bool = False
+    divide_by: str = ""
+
+    def symbols(self) -> tuple[str, ...]:
+        """Every upstream symbol this series needs (primary first)."""
+
+        return (self.symbol,) if not self.divide_by else (self.symbol, self.divide_by)
+
+    def key(self) -> str:
+        """Stable stamp, written into the stored document and re-checked on read.
+
+        Editing ``instruments.json`` (a different symbol, or dropping the
+        conversion) must not blend two different quantities into one line, so a
+        document fetched for another stamp is ignored rather than merged.
+        """
+
+        key = self.symbol
+        if self.divide_by:
+            key += "/" + self.divide_by
+        if self.invert:
+            key += "!invert"
+        return key
+
+
+@dataclass(frozen=True)
 class Instrument:
     id: str
     label: str
@@ -297,6 +381,10 @@ class Instrument:
     # Beancount commodity whose daily series lives in the ledger next door (see
     # LEDGER_FILE); empty for the instruments nobody keeps a price series for.
     ledger_symbol: str = ""
+    # Upstream daily series for the instruments the ledger does not cover (see
+    # DailySeries / DAILY_*); None for the funds, whose NAV history price-fetcher
+    # already writes.
+    daily: "DailySeries | None" = None
     isin: str = ""
     badge: str = ""
     currency: str = ""
@@ -317,6 +405,33 @@ def _require_text(value: Any, what: str, *, allow_empty: bool = False) -> str:
     if not text and not allow_empty:
         raise ConfigError(f"{what} must not be empty")
     return text
+
+
+def _load_daily_series(raw: Any, key: str) -> "DailySeries | None":
+    """Validate one instrument's ``daily`` block (see DailySeries)."""
+
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ConfigError(f"instruments.{key}.daily must be an object")
+    symbol = _require_text(raw.get("symbol"), f"instruments.{key}.daily.symbol")
+    if not DAILY_SYMBOL_RE.match(symbol):
+        raise ConfigError(f"instruments.{key}.daily.symbol is not a ticker")
+    reference = _require_text(
+        raw.get("divide_by", ""), f"instruments.{key}.daily.divide_by", allow_empty=True
+    )
+    if reference and not DAILY_SYMBOL_RE.match(reference):
+        raise ConfigError(f"instruments.{key}.daily.divide_by is not a ticker")
+    invert = raw.get("invert", False)
+    if not isinstance(invert, bool):
+        raise ConfigError(f"instruments.{key}.daily.invert must be true or false")
+    if invert and reference:
+        # "invert this and also divide by that" has two readings and no
+        # instrument needs it; refuse instead of guessing.
+        raise ConfigError(
+            f"instruments.{key}.daily cannot set invert and divide_by together"
+        )
+    return DailySeries(symbol=symbol, invert=invert, divide_by=reference)
 
 
 def load_config(path: Path) -> DashboardConfig:
@@ -366,6 +481,7 @@ def load_config(path: Path) -> DashboardConfig:
             raise ConfigError(
                 f"instruments.{key}.ledger must be a beancount commodity name"
             )
+        daily = _load_daily_series(entry.get("daily"), key)
         decimals = entry.get("decimals", 2)
         if not isinstance(decimals, int) or isinstance(decimals, bool):
             raise ConfigError(f"instruments.{key}.decimals must be an integer")
@@ -380,6 +496,7 @@ def load_config(path: Path) -> DashboardConfig:
             entity_type=entity_type,
             entity_value=entity_value,
             ledger_symbol=ledger_symbol,
+            daily=daily,
             isin=_require_text(
                 entry.get("isin", ""), f"instruments.{key}.isin", allow_empty=True
             ),
@@ -757,17 +874,24 @@ def merge_samples(
 
 
 def chart_source(
-    *, upstream: int, samples: int, anchors: int, stale: bool, ledger: int = 0
+    *,
+    upstream: int,
+    samples: int,
+    anchors: int,
+    stale: bool,
+    ledger: int = 0,
+    daily: int = 0,
 ) -> str:
     """Name the inputs a card's line is actually drawn from.
 
     Onvista's own series wins whenever it is fresh -- it is denser and
     authoritative.  Otherwise the line is built from what this deployment does
     have: the samples recorded here, the fund NAV history in the ledger next door
-    (``prices.bean``) and the dated anchors backfilled from
-    ``performance_values``.  The name lists exactly the parts that contributed,
-    because a card must not call a ledger backfill "local history": those are
-    different (and differently strong) claims about where the numbers came from.
+    (``prices.bean``), the daily series backfilled from the market data upstream
+    (see DAILY_*) and the dated anchors backfilled from ``performance_values``.
+    The name lists exactly the parts that contributed, because a card must not
+    call a ledger backfill "local history": those are different (and differently
+    strong) claims about where the numbers came from.
     """
 
     if upstream >= 2 and not stale:
@@ -777,8 +901,10 @@ def chart_source(
         parts.append("local")
     if ledger >= 2:
         parts.append("ledger")
+    if daily >= 2:
+        parts.append("daily")
     # One anchor plus any other point already draws a line between two dates.
-    if anchors >= 1 and samples + ledger + anchors >= 2:
+    if anchors >= 1 and samples + ledger + daily + anchors >= 2:
         parts.append("anchors")
     return "+".join(parts) if parts else "none"
 
@@ -1270,7 +1396,10 @@ class UpstreamGates:
 
 
 _UPSTREAM_GATES = UpstreamGates(
-    ("quotes", "series", "anchors"),
+    # "quotes"/"series"/"anchors" are Onvista's, "daily" is the market data
+    # upstream the dense series backfill reads (see DAILY_*): separate scopes so
+    # one host being throttled never freezes the other's cards.
+    ("quotes", "series", "anchors", "daily"),
     RATE_LIMIT_COOLDOWN,
     RATE_LIMIT_MAX_COOLDOWN,
     jitter=RATE_LIMIT_JITTER,
@@ -1376,17 +1505,28 @@ class CacheHints:
 _UPSTREAM_CACHE = CacheHints()
 
 
-def fetch_json(url: str, scope: str) -> Any:
-    """GET a JSON document from Onvista with one retry for transient failures.
+def fetch_json(url: str, scope: str, headers: Mapping[str, str] | None = None) -> Any:
+    """GET a JSON document from an upstream API with one retry for transient failures.
 
-    ``scope`` names the rate-limit gate ("quotes" or "series") so a throttled
-    endpoint only pauses itself.  An HTTP 429 is not retried here: it is a
-    quota, not a blip, so it closes that gate instead (and any later attempt in
-    the same scope fails fast before the request is made).  A 403, a 5xx that
-    carries ``Retry-After`` and the cooldown window itself all take the same
-    shape: stop, honour the named wait, and never retry into it.
+    ``scope`` names the rate-limit gate ("quotes", "series", "anchors" or
+    "daily") so a throttled endpoint only pauses itself.  An HTTP 429 is not
+    retried here: it is a quota, not a blip, so it closes that gate instead (and
+    any later attempt in the same scope fails fast before the request is made).
+    A 403, a 5xx that carries ``Retry-After`` and the cooldown window itself all
+    take the same shape: stop, honour the named wait, and never retry into it.
+
+    ``headers`` defaults to the Onvista set; the daily backfill passes
+    ``YAHOO_HEADERS`` because that host is a different client (see YAHOO_*).
     """
 
+    request_headers = dict(headers) if headers is not None else {
+        "User-Agent": USER_AGENT,
+        "Referer": ONVISTA_REFERER,
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9,de;q=0.8",
+        "Accept-Encoding": "identity",
+        "Connection": "close",
+    }
     last_error: UpstreamError | None = None
     for attempt in range(2):
         _UPSTREAM_GATES.check(scope)
@@ -1400,17 +1540,8 @@ def fetch_json(url: str, scope: str) -> Any:
         # expiry would spend a whole fan-out (ten requests) probing an endpoint
         # that just answered 429 -- exactly the pattern that keeps a quota shut.
         _UPSTREAM_GATES.check(scope)
-        request = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": USER_AGENT,
-                "Referer": ONVISTA_REFERER,
-                "Accept": "application/json, text/plain, */*",
-                "Accept-Language": "en-US,en;q=0.9,de;q=0.8",
-                "Accept-Encoding": "identity",
-                "Connection": "close",
-            },
-        )
+        request = urllib.request.Request(url, headers=request_headers)
+
         try:
             with urllib.request.urlopen(request, timeout=UPSTREAM_TIMEOUT) as response:
                 status = getattr(response, "status", 200)
@@ -1533,6 +1664,131 @@ def fetch_anchors(instrument: Instrument) -> dict[str, Any]:
     return {"id": instrument.id, "points": points, "fetched_at": now_ms()}
 
 
+def daily_url(symbol: str) -> str:
+    """Yahoo's chart endpoint for one ticker, five years of daily closes.
+
+    ``^GSPC`` and ``BZ=F`` are quoted because the ticker carries ``^`` and ``=``
+    and the path segment must stay percent-encoded (``%5EGSPC``, ``BZ%3DF``).
+    """
+
+    quoted = urllib.parse.quote(symbol, safe="")
+    return (
+        f"{YAHOO_API}/{quoted}?range={DAILY_UPSTREAM_RANGE}"
+        f"&interval={DAILY_UPSTREAM_INTERVAL}"
+    )
+
+
+def parse_yahoo_series(payload: Any) -> tuple[list[list[float]], str]:
+    """``(points, currency)`` from a Yahoo ``v8/finance/chart`` response.
+
+    The shape is two parallel arrays (``timestamp`` in epoch seconds and
+    ``indicators.quote[0].close``), and a series that simply has no print for a
+    day -- a holiday, a halted instrument -- carries ``null`` in the close array
+    rather than skipping the timestamp.  Those gaps are dropped instead of being
+    carried as zeros, which would draw a crash to the floor.
+    """
+
+    if not isinstance(payload, dict):
+        raise UpstreamError("daily series payload is not an object")
+    chart = payload.get("chart")
+    if not isinstance(chart, dict):
+        raise UpstreamError("daily series payload has no chart block")
+    error = chart.get("error")
+    if error:
+        message = error.get("description") if isinstance(error, dict) else error
+        raise UpstreamError(f"daily series error: {message}")
+    results = chart.get("result")
+    if not isinstance(results, list) or not results:
+        raise UpstreamError("daily series payload has no result")
+    result = results[0]
+    if not isinstance(result, dict):
+        raise UpstreamError("daily series result is not an object")
+    stamps = result.get("timestamp")
+    indicators = result.get("indicators")
+    if (
+        not isinstance(stamps, list)
+        or not isinstance(indicators, dict)
+        or not isinstance(indicators.get("quote"), list)
+        or not indicators["quote"]
+        or not isinstance(indicators["quote"][0], dict)
+    ):
+        raise UpstreamError("daily series payload has no quote series")
+    closes = indicators["quote"][0].get("close")
+    if not isinstance(closes, list):
+        raise UpstreamError("daily series payload has no closes")
+    points: list[list[float]] = []
+    for stamp, close in zip(stamps, closes):
+        seconds = _as_float(stamp)
+        value = _as_float(close)
+        if seconds is None or value is None or value <= 0.0:
+            continue
+        points.append([int(seconds * 1000), value])
+    meta = result.get("meta")
+    currency = ""
+    if isinstance(meta, dict) and isinstance(meta.get("currency"), str):
+        currency = meta["currency"].strip().upper()
+    return normalise_points(points), currency
+
+
+def compose_daily(
+    points: Iterable[Iterable[float]],
+    *,
+    invert: bool = False,
+    reference: Iterable[Iterable[float]] | None = None,
+    tolerance_ms: int = DAILY_REFERENCE_TOLERANCE,
+) -> list[list[float]]:
+    """Turn one upstream series into the unit the card prints.
+
+    ``invert`` takes the reciprocal (EUR/USD -> USD/EUR) and ``reference``
+    divides by another series (gold in USD / USD-per-EUR = gold in EUR), pairing
+    each point with the temporally closest reference point within
+    ``tolerance_ms``.  A point without a usable rate is dropped rather than
+    divided by the nearest rate a month away.
+    """
+
+    source = normalise_points([list(point) for point in points])
+    if not source:
+        return []
+    if invert:
+        source = [[stamp, 1.0 / value] for stamp, value in source if value > 0.0]
+    if reference is None:
+        return source
+    rates = normalise_points([list(point) for point in reference])
+    if not rates:
+        return []
+    rate_stamps = [int(point[0]) for point in rates]
+    composed: list[list[float]] = []
+    for stamp, value in source:
+        index = bisect.bisect_left(rate_stamps, int(stamp))
+        candidates = [i for i in (index - 1, index) if 0 <= i < len(rate_stamps)]
+        if not candidates:
+            continue
+        best = min(candidates, key=lambda i: abs(rate_stamps[i] - int(stamp)))
+        if abs(rate_stamps[best] - int(stamp)) > tolerance_ms:
+            continue
+        rate = rates[best][1]
+        if rate <= 0.0:
+            continue
+        composed.append([int(stamp), value / rate])
+    return composed
+
+
+def fetch_daily_symbol(symbol: str) -> dict[str, Any]:
+    """One daily series from the daily backfill's upstream (see DAILY_*)."""
+
+    points, currency = parse_yahoo_series(
+        fetch_json(daily_url(symbol), "daily", headers=YAHOO_HEADERS)
+    )
+    if len(points) < 2:
+        raise UpstreamError(f"{symbol} has no usable daily closes")
+    return {
+        "symbol": symbol,
+        "points": points,
+        "currency": currency,
+        "fetched_at": now_ms(),
+    }
+
+
 class DiskCache:
     """Small JSON cache with atomic writes.
 
@@ -1630,9 +1886,11 @@ class HistoryStore:
         # Parsed file per instrument, keyed by (mtime_ns, size): a dashboard
         # build must not re-parse ten files nobody has appended to.
         self._loaded: dict[str, tuple[int, int, list[list[float]]]] = {}
-        # Same for the anchors, which are a document per instrument rather than
-        # an append-only log.
-        self._anchors: dict[str, tuple[int, int, list[list[float]]]] = {}
+        # Same for the anchors and the daily series, which are a document per
+        # instrument rather than an append-only log.  Keyed by (kind, item_id).
+        self._documents: dict[
+            tuple[str, str], tuple[int, int, list[list[float]], dict[str, Any]]
+        ] = {}
         self._stats: dict[str, Any] = {}
         # ``-inf``, never ``0.0``: the stamp is compared against
         # ``time.monotonic()``, which is the *host's* uptime (a container shares
@@ -1773,25 +2031,46 @@ class HistoryStore:
 
     # -- anchors ----------------------------------------------------------
 
-    def anchor_path(self, item_id: str) -> Path | None:
-        """Where one instrument's backfilled anchors live (``<id>.anchors.json``).
+    def document_path(self, item_id: str, kind: str) -> Path | None:
+        """Where one instrument's ``kind`` document lives (``<id>.<kind>.json``).
 
-        Beside the samples but a separate document: the anchors are a snapshot of
-        Onvista's dated prices, rewritten whenever they are refetched, not an
-        append-only log -- putting them in the ``.jsonl`` would mean inserting
-        out-of-order lines into a file whose whole design assumes monotonic appends.
+        A document is a snapshot that is rewritten whenever it is refetched, not
+        an append-only log -- putting one in the ``.jsonl`` would mean inserting
+        out-of-order lines into a file whose whole design assumes monotonic
+        appends.  Two kinds exist: the dated ``anchors`` and the ``daily``
+        backfilled series (see DAILY_*).
         """
 
-        if not ID_RE.match(item_id):
+        if kind not in DOCUMENT_KINDS or not ID_RE.match(item_id):
             return None
-        return self.directory / f"{item_id}.anchors.json"
+        return self.directory / f"{item_id}.{kind}.json"
 
-    def save_anchors(
-        self, item_id: str, points: Iterable[Iterable[float]], fetched_at: int
+    def anchor_path(self, item_id: str) -> Path | None:
+        """Where one instrument's backfilled anchors live (``<id>.anchors.json``)."""
+
+        return self.document_path(item_id, "anchors")
+
+    def daily_path(self, item_id: str) -> Path | None:
+        """Where one instrument's backfilled daily series lives."""
+
+        return self.document_path(item_id, "daily")
+
+    def save_document(
+        self,
+        item_id: str,
+        kind: str,
+        points: Iterable[Iterable[float]],
+        fetched_at: int,
+        extra: Mapping[str, Any] | None = None,
     ) -> bool:
-        """Atomically (re)write one instrument's anchors; False when it cannot."""
+        """Atomically (re)write one instrument's document; False when it cannot.
 
-        path = self.anchor_path(item_id)
+        ``extra`` is merged into the document next to ``fetched_at``/``points``;
+        the daily series stamps its ``source`` there so a config change cannot
+        blend two different quantities into one line.
+        """
+
+        path = self.document_path(item_id, kind)
         if not self.writable or path is None:
             return False
         cleaned: dict[int, float] = {}
@@ -1805,10 +2084,9 @@ class HistoryStore:
             return False
         document = json.dumps(
             {
+                **(dict(extra) if extra else {}),
                 "fetched_at": int(fetched_at),
-                "points": [
-                    [stamp, cleaned[stamp]] for stamp in sorted(cleaned)
-                ],
+                "points": [[stamp, cleaned[stamp]] for stamp in sorted(cleaned)],
             },
             separators=(",", ":"),
         )
@@ -1824,33 +2102,107 @@ class HistoryStore:
                     os.fsync(handle.fileno())
                 os.replace(temp_name, path)
             except OSError as exc:
-                LOG.warning("could not save anchors to %s: %s", path, exc)
+                LOG.warning("could not save %s to %s: %s", kind, path, exc)
                 if temp_name:
                     try:
                         os.unlink(temp_name)
                     except OSError:
                         pass
                 return False
-            self._anchors.pop(item_id, None)
+            self._documents.pop((kind, item_id), None)
             self._stats_at = float("-inf")
         return True
 
-    def _read_anchors(self, path: Path) -> tuple[int, list[list[float]]]:
-        """``(fetched_at_ms, points)`` of one anchor file; ``(0, [])`` if unusable."""
+    def save_anchors(
+        self, item_id: str, points: Iterable[Iterable[float]], fetched_at: int
+    ) -> bool:
+        """Atomically (re)write one instrument's anchors; False when it cannot."""
+
+        return self.save_document(item_id, "anchors", points, fetched_at)
+
+    def save_daily(
+        self,
+        item_id: str,
+        points: Iterable[Iterable[float]],
+        fetched_at: int,
+        source: str,
+    ) -> bool:
+        """Atomically (re)write one instrument's daily series."""
+
+        return self.save_document(
+            item_id, "daily", points, fetched_at, extra={"source": source}
+        )
+
+    def _read_document(
+        self, path: Path
+    ) -> tuple[int, list[list[float]], dict[str, Any]]:
+        """``(fetched_at_ms, points, meta)``; ``(0, [], {})`` if unusable."""
 
         try:
             document = json.loads(path.read_text(encoding="utf-8"))
         except FileNotFoundError:
-            return 0, []
+            return 0, [], {}
         except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
-            LOG.warning("ignoring anchors %s: %s", path, exc)
-            return 0, []
+            LOG.warning("ignoring %s: %s", path, exc)
+            return 0, [], {}
         if not isinstance(document, dict):
-            LOG.warning("ignoring anchors %s: top level is not an object", path)
-            return 0, []
-        return parse_time(document.get("fetched_at")) or 0, normalise_points(
-            document.get("points")
+            LOG.warning("ignoring %s: top level is not an object", path)
+            return 0, [], {}
+        meta = {key: value for key, value in document.items() if key != "points"}
+        return (
+            parse_time(document.get("fetched_at")) or 0,
+            normalise_points(document.get("points")),
+            meta,
         )
+
+    def _read_anchors(self, path: Path) -> tuple[int, list[list[float]]]:
+        """``(fetched_at_ms, points)`` of one anchor file; ``(0, [])`` if unusable."""
+
+        fetched_at, points, _meta = self._read_document(path)
+        return fetched_at, points
+
+    def load_document(
+        self,
+        item_id: str,
+        kind: str,
+        since_ms: int | None = None,
+        match: Mapping[str, Any] | None = None,
+    ) -> list[list[float]]:
+        """Stored points of one document, oldest first, filtered by window.
+
+        A missing file is the normal state before the first refetch, so this
+        returns an empty list instead of raising.  ``match`` requires those
+        document fields to have exactly those values (the daily series uses it
+        to refuse a series that was fetched for another symbol).
+        """
+
+        if not self.enabled:
+            return []
+        path = self.document_path(item_id, kind)
+        if path is None:
+            return []
+        try:
+            info = path.stat()
+        except OSError:
+            return []
+        key = (info.st_mtime_ns, info.st_size)
+        with self._lock:
+            cached = self._documents.get((kind, item_id))
+        if cached is None or cached[0] != key[0] or cached[1] != key[1]:
+            _fetched_at, points, meta = self._read_document(path)
+            with self._lock:
+                cached = self._documents[(kind, item_id)] = (
+                    key[0],
+                    key[1],
+                    points,
+                    meta,
+                )
+        points, meta = cached[2], cached[3]
+        if match and any(meta.get(name) != value for name, value in match.items()):
+            return []
+        if since_ms is None:
+            return [list(point) for point in points]
+        return [list(point) for point in points if point[0] >= since_ms]
 
     def load_anchors(
         self, item_id: str, since_ms: int | None = None
@@ -1862,26 +2214,21 @@ class HistoryStore:
         samples the service records itself.
         """
 
-        if not self.enabled:
-            return []
-        path = self.anchor_path(item_id)
-        if path is None:
-            return []
-        try:
-            info = path.stat()
-        except OSError:
-            return []
-        key = (info.st_mtime_ns, info.st_size)
-        with self._lock:
-            cached = self._anchors.get(item_id)
-        if cached is None or cached[0] != key[0] or cached[1] != key[1]:
-            _, points = self._read_anchors(path)
-            with self._lock:
-                cached = self._anchors[item_id] = (key[0], key[1], points)
-        points = cached[2]
-        if since_ms is None:
-            return [list(point) for point in points]
-        return [list(point) for point in points if point[0] >= since_ms]
+        return self.load_document(item_id, "anchors", since_ms)
+
+    def load_daily(
+        self, item_id: str, source: str, since_ms: int | None = None
+    ) -> list[list[float]]:
+        """Backfilled daily series for one instrument, oldest first.
+
+        ``source`` is the stamp the stored document was written for (see
+        DailySeries.key): a document fetched for another symbol is ignored, so
+        editing instruments.json cannot stitch two quantities into one line.
+        """
+
+        return self.load_document(
+            item_id, "daily", since_ms, match={"source": source}
+        )
 
     # -- housekeeping -----------------------------------------------------
 
@@ -1990,6 +2337,21 @@ class HistoryStore:
                 anchors_fetched_at is None or fetched_at < anchors_fetched_at
             ):
                 anchors_fetched_at = fetched_at
+        # The daily series backfill (DAILY_*): the only *dense* history the six
+        # markets instruments have, so this reports the same three things.
+        daily_instruments = 0
+        daily_points = 0
+        daily_fetched_at: int | None = None
+        for path in sorted(self.directory.glob("*.daily.json")):
+            fetched_at, points, _meta = self._read_document(path)
+            if len(points) < 2:
+                continue
+            daily_instruments += 1
+            daily_points += len(points)
+            if fetched_at and (
+                daily_fetched_at is None or fetched_at < daily_fetched_at
+            ):
+                daily_fetched_at = fetched_at
         return {
             "enabled": True,
             "writable": self.writable,
@@ -2002,6 +2364,9 @@ class HistoryStore:
             ),
             "anchor_instruments": anchor_instruments,
             "anchors_fetched_at": iso_utc(anchors_fetched_at),
+            "daily_instruments": daily_instruments,
+            "daily_points": daily_points,
+            "daily_fetched_at": iso_utc(daily_fetched_at),
         }
 
     def stats(self) -> dict[str, Any]:
@@ -2018,6 +2383,9 @@ class HistoryStore:
                 "compacted_at": None,
                 "anchor_instruments": 0,
                 "anchors_fetched_at": None,
+                "daily_instruments": 0,
+                "daily_points": 0,
+                "daily_fetched_at": None,
             }
         now = time.monotonic()
         with self._lock:
@@ -2120,6 +2488,11 @@ class MarketData:
         # daily thing, so this keeps the backfill off the request path.
         self._anchors_at = float("-inf")
         self._anchor_lock = threading.Lock()
+        # The daily series backfill (DAILY_*): same shape, own gate scope and its
+        # own lock so a slow Yahoo fan-out cannot block the anchor fan-out.
+        self._daily_at = float("-inf")
+        self._daily_lock = threading.Lock()
+        self._daily_error: str | None = None
         self.executor = ThreadPoolExecutor(
             max_workers=UPSTREAM_WORKERS, thread_name_prefix="onvista"
         )
@@ -2322,6 +2695,83 @@ class MarketData:
             return []
         return self.ledger.points(symbol, self._range_start_ms(range_key))
 
+    def _daily_points(self, item_id: str, range_key: str) -> list[list[float]]:
+        """The backfilled daily series for this instrument, if it has one."""
+
+        plan = self.config.instruments[item_id].daily
+        if plan is None:
+            return []
+        return self.history.load_daily(
+            item_id, plan.key(), self._range_start_ms(range_key)
+        )
+
+    def _refresh_daily(self) -> None:
+        """Backfill the daily series for the instruments the ledger does not cover.
+
+        This is what turns the markets tab into charts with history: Onvista's
+        ``*_history`` family is closed to anonymous callers, its anchors carry
+        about 14 dates a year and the samples recorded here start at the deploy
+        date, so a 1Y card was a straight stub (reported 2026-12-08).  One
+        request per distinct symbol per DAILY_TTL, five years of daily closes
+        each, then the same fan-out never runs again until the TTL expires.
+
+        Everything here is best-effort: a failure keeps the last stored series
+        (so a throttled or unreachable day still draws a line), and a read-only
+        state directory only means the cards fall back to the anchors and the
+        samples.  The error is kept for /api/healthz rather than raised.
+        """
+
+        if not DAILY_ENABLED or not self.history.writable:
+            return
+        instruments = [item for item in self.config.instruments.values() if item.daily]
+        if not instruments:
+            return
+        now = time.monotonic()
+        if now - self._daily_at < DAILY_TTL:
+            return
+        if not self._daily_lock.acquire(blocking=False):
+            return  # another load is already refetching the series
+        try:
+            # Stamped even on failure: the gate knows how long to wait, and
+            # re-probing a refused host on every dashboard load is the habit that
+            # turns one 429 into a sustained block.
+            self._daily_at = now
+            symbols: list[str] = []
+            for instrument in instruments:
+                for symbol in instrument.daily.symbols():  # type: ignore[union-attr]
+                    if symbol not in symbols:
+                        symbols.append(symbol)
+            tasks = {
+                symbol: (lambda wanted=symbol: fetch_daily_symbol(wanted))
+                for symbol in symbols
+            }
+            results, errors = self._run_tasks(tasks, "daily")
+            series = {
+                symbol: record.get("points") or [] for symbol, record in results.items()
+            }
+            for instrument in instruments:
+                plan = instrument.daily
+                if plan is None:  # pragma: no cover - filtered above
+                    continue
+                primary = series.get(plan.symbol)
+                if not primary:
+                    continue
+                points = compose_daily(
+                    primary,
+                    invert=plan.invert,
+                    reference=series.get(plan.divide_by) if plan.divide_by else None,
+                )
+                if len(points) < 2:
+                    continue
+                fetched_at = results.get(plan.symbol, {}).get("fetched_at") or now_ms()
+                self.history.save_daily(
+                    instrument.id, points, int(fetched_at), plan.key()
+                )
+            self._record_errors("daily", errors)
+            self._daily_error = errors[0]["message"] if errors else None
+        finally:
+            self._daily_lock.release()
+
     def _refresh_anchors(self) -> None:
         """Backfill the dated anchors from ``performance_values``, once per ANCHOR_TTL.
 
@@ -2469,6 +2919,9 @@ class MarketData:
         # Before the cards are built, so the first load after a restart already
         # has the backfill (once a day; the TTL keeps it off every other load).
         self._refresh_anchors()
+        # And the dense daily series (once per DAILY_TTL): this is what gives the
+        # markets tab a line instead of the smooth stub between two anchors.
+        self._refresh_daily()
         (
             quotes,
             series,
@@ -2482,6 +2935,7 @@ class MarketData:
         local_used = False
         anchors_used = False
         ledger_used = False
+        daily_used = False
         for item_id, instrument in self.config.instruments.items():
             quote = quotes.get(item_id) or {}
             history = series.get(item_id) or {}
@@ -2489,14 +2943,24 @@ class MarketData:
             samples = self._local_points(item_id, range_key)
             anchors = self._anchor_points(item_id, range_key)
             ledger_points = self._ledger_points(item_id, range_key)
-            # Upstream series first, then the dated anchors backfilled from
-            # performance_values, then the fund NAV history price-fetcher writes
-            # into prices.bean (denser than the anchors, so it wins a shared
-            # date), then the samples recorded here -- the value this service
-            # actually observed, so they win on any instant.  Onvista shut its
-            # chart endpoint to anonymous callers, so everything after the first
-            # step is what keeps a chart moving.
+            daily_points = self._daily_points(item_id, range_key)
+            if len(daily_points) >= 2 and anchors:
+                # The dense series already fills this window, so keep only the
+                # anchors that reach *further back*: an anchor dropped between
+                # daily closes (the 1W high/low ones are exactly that) would draw
+                # a zigzag the instrument never traded.
+                anchors = [
+                    point for point in anchors if point[0] < daily_points[0][0]
+                ]
+            # Upstream series first, then whatever dated points reach further back
+            # (performance_values anchors), then the dense daily series, then the
+            # fund NAV history price-fetcher writes into prices.bean (denser, so it
+            # wins a shared date), then the samples recorded here -- the value this
+            # service actually observed, so they win on any instant.  Onvista shut
+            # its chart endpoint to anonymous callers, so everything after the
+            # first step is what keeps a chart moving.
             points = merge_samples(upstream_points, anchors)
+            points = merge_samples(points, daily_points)
             points = merge_samples(points, ledger_points)
             points = merge_samples(points, samples)
             points = merge_quote(points, quote)
@@ -2505,6 +2969,7 @@ class MarketData:
                 samples=len(samples),
                 anchors=len(anchors),
                 ledger=len(ledger_points),
+                daily=len(daily_points),
                 stale=bool(history.get("stale")),
             )
             if "local" in points_source.split("+"):
@@ -2513,6 +2978,8 @@ class MarketData:
                 anchors_used = True
             if "ledger" in points_source.split("+"):
                 ledger_used = True
+            if "daily" in points_source.split("+"):
+                daily_used = True
             window = window_stats(points)
             chart_points = downsample(
                 points, RANGE_POINT_LIMITS.get(range_key, 600)
@@ -2586,16 +3053,19 @@ class MarketData:
                 "points": chart_points,
                 # "upstream" = Onvista's own series; "local" = the samples this
                 # service recorded itself; "ledger" = the daily NAV history
-                # price-fetcher writes into prices.bean; "anchors" = the dated
-                # prices backfilled from performance_values; any combination of
-                # the last three, in that order, is joined with "+" -- the normal
-                # state while the chart endpoint is closed; "none" = nothing yet.
+                # price-fetcher writes into prices.bean; "daily" = the daily
+                # series backfilled from the market data upstream; "anchors" =
+                # the dated prices backfilled from performance_values; any
+                # combination of those, in that order, is joined with "+" -- the
+                # normal state while the chart endpoint is closed; "none" =
+                # nothing yet.
                 "points_source": points_source,
                 "window": window,
                 "quote": quote_block,
-                "stale": series_stale
-                or quote_stale
-                or (last_value is None and not points),
+                # "stale" is about the numbers on the card, not about the chart:
+                # one closed history endpoint must not label every price as
+                # cached (it is live) -- ``series_stale`` carries that separately.
+                "stale": quote_stale or (last_value is None and not points),
                 "quote_stale": quote_stale,
                 "series_stale": series_stale,
                 "errors": item_errors,
@@ -2671,8 +3141,9 @@ class MarketData:
             # What the chart lines are drawn from.  Onvista closed its history
             # endpoint to anonymous callers, so the parts after "upstream" are the
             # normal state now: the samples this service recorded itself, the fund
-            # NAV history in the ledger next door (prices.bean), and the dated
-            # anchors backfilled from performance_values.
+            # NAV history in the ledger next door (prices.bean), the daily series
+            # backfilled from the market data upstream, and the dated anchors
+            # backfilled from performance_values.
             "history": {
                 **self.history.stats(),
                 "used": local_used,
@@ -2680,6 +3151,9 @@ class MarketData:
                 "anchors_enabled": ANCHORS_ENABLED,
                 "ledger_used": ledger_used,
                 "ledger": self.ledger.stats(),
+                "daily_used": daily_used,
+                "daily_enabled": DAILY_ENABLED,
+                "daily": self._daily_stats(),
             },
             "cache": {
                 "writable": self.cache.writable,
@@ -2698,6 +3172,30 @@ class MarketData:
     @staticmethod
     def _age_seconds(fetched_at: float) -> float | None:
         return round(max(0.0, time.time() - fetched_at), 1) if fetched_at else None
+
+    def _daily_stats(self) -> dict[str, Any]:
+        """What the daily backfill currently holds (DAILY_*).
+
+        ``sources`` maps instrument id to the stored series' stamp, so a card
+        whose document was fetched for another symbol (an edited config) is
+        visible instead of silently drawing nothing.
+        """
+
+        stats = self.history.stats()
+        sources = {
+            item.id: item.daily.key() for item in self.config.instruments.values() if item.daily
+        }
+        return {
+            "enabled": DAILY_ENABLED,
+            "writable": bool(stats.get("writable")),
+            "instruments": int(stats.get("daily_instruments") or 0),
+            "points": int(stats.get("daily_points") or 0),
+            "fetched_at": stats.get("daily_fetched_at"),
+            "expected": len(sources),
+            "sources": sources,
+            "error": self._daily_error,
+            "ttl_seconds": int(DAILY_TTL),
+        }
 
     def health(self) -> dict[str, Any]:
         with self._quote_lock:
@@ -2753,11 +3251,14 @@ class MarketData:
             # The recorded history is a data source now, not an extra: if this
             # says writable=false the charts have no source of their own left.
             # ``anchors_*`` covers the backfill from performance_values, ``ledger``
-            # the fund NAV series read from the price-fetcher's prices.bean.
+            # the fund NAV series read from the price-fetcher's prices.bean and
+            # ``daily`` the dense series backfilled from the market data upstream.
             "history": {
                 **self.history.stats(),
                 "anchors_enabled": ANCHORS_ENABLED,
                 "ledger": self.ledger.stats(),
+                "daily_enabled": DAILY_ENABLED,
+                "daily": self._daily_stats(),
             },
             "last_errors": [
                 {key: value for key, value in error.items() if not key.startswith("_")}
@@ -2773,6 +3274,7 @@ class MarketData:
             # The backfill first: it is what gives the very first dashboard a
             # chart instead of one point per instrument.
             self._refresh_anchors()
+            self._refresh_daily()
             self.get_quotes(False)
             self.get_series(DEFAULT_RANGE, False)
             LOG.info("initial data ready")
@@ -2798,6 +3300,7 @@ class MarketData:
             try:
                 self.get_quotes(False)
                 self._refresh_anchors()
+                self._refresh_daily()
                 self.history.maybe_compact()
             except Exception:
                 LOG.exception("sample loop failed")
