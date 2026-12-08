@@ -460,6 +460,32 @@ elif [ "$(stat -c %u -- "$MARKETS_STATE_DIR")" != "10001" ]; then
   echo "         Fix it with: sudo chown -R 10001:10001 $MARKETS_STATE_DIR" >&2
 fi
 
+# 5b. The one ledger file markets reads (see the volume in
+#     docker-compose.services.yml): price-fetcher's daily NAV series for the four
+#     portfolio funds. It is gitignored, so a fresh clone has none -- but a
+#     *missing* bind source is created by Docker as a root-owned directory, and
+#     price-fetcher could then never write prices.bean again (its rename over a
+#     directory fails) while the dashboard silently loses its densest history.
+MARKETS_LEDGER="bean_folder/prices.bean"
+if [ -d "$MARKETS_LEDGER" ]; then
+  echo "ERROR: $MARKETS_LEDGER is a directory, not the price file." >&2
+  echo "       Docker created it because the file was missing when the stack was" >&2
+  echo "       started; price-fetcher cannot write there and the fund charts lose" >&2
+  echo "       their history. Remove it and restart the price-fetcher:" >&2
+  echo "         sudo rmdir '$MARKETS_LEDGER' && ./start-homelab.sh" >&2
+  exit 1
+elif [ ! -e "$MARKETS_LEDGER" ]; then
+  if : >"$MARKETS_LEDGER" 2>/dev/null; then
+    echo "Created empty $MARKETS_LEDGER so Docker does not take its place with a" >&2
+    echo "directory; price-fetcher fills it on its next successful run. Until then" >&2
+    echo "the portfolio charts use Onvista's anchors and the recorded samples." >&2
+  else
+    echo "WARNING: $MARKETS_LEDGER does not exist and could not be created." >&2
+    echo "         The fund charts fall back to Onvista's anchors and the recorded" >&2
+    echo "         samples until price-fetcher writes the file." >&2
+  fi
+fi
+
 # 6. AdGuard Home writes adguard/conf/AdGuardHome.yaml and everything under
 #    adguard/work as the container user. docker-compose.home.yml runs it as uid
 #    1000 because AdGuard saves through renameio — temp file in the same

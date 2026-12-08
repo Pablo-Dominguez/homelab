@@ -56,6 +56,10 @@ services:
       # instead of the tmpfs cache -- and MARKETS_STATE_DIR from .env is the
       # *host* path, interpolated into the volume line only.
       - MARKETS_STATE_DIR=/state
+      # The fund NAV history price-fetcher already writes, read read-only (one
+      # file, see the volume below). Without it the four portfolio funds fall
+      # back to Onvista's anchors and the samples recorded here.
+      - MARKETS_LEDGER_FILE=/ledger/prices.bean
     volumes:
       # State outside the repo, on the data drive, like Immich's uploads and
       # Home Assistant's /config. The directory must exist and be owned by uid
@@ -63,6 +67,13 @@ services:
       # cannot create or write a root-owned one -- history recording would stay
       # off and /api/healthz would report history.writable=false.
       - ${MARKETS_STATE_DIR:-/mnt/disk1/markets}:/state
+      # Only the generated prices.bean, never all of ./bean_folder: the rest of
+      # that directory is the personal ledger (git-crypt protected) and the
+      # dashboard needs nothing from it. start-homelab.sh creates the file when
+      # it is missing, because Docker would otherwise create a root-owned
+      # *directory* in its place and price-fetcher could never write there again
+      # (its rename over a directory fails).
+      - ./bean_folder/prices.bean:/ledger/prices.bean:ro
     networks:
       - proxy # Only needs proxy to talk to Traefik
     deploy:

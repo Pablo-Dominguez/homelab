@@ -168,16 +168,23 @@
     return Math.round(hours / 24) + " d ago";
   }
 
-  /* The chart history this service records itself (HistoryStore in server.py).
-   * Onvista answers 429 to anonymous callers on its chart endpoint, so a card's
-   * line is built from the price samples written on every quote poll, backfilled
-   * with the dated anchors fetched from performance_values (still open).
+  /* The chart history this service records itself (HistoryStore in server.py),
+   * the fund NAV history the price-fetcher keeps in the ledger next door
+   * (prices.bean) and the dated anchors fetched from performance_values (still
+   * open).  Onvista answers 429 to anonymous callers on its chart endpoint, so a
+   * card's line is built from whichever of those three exist.
    * Payload block: {enabled, writable, directory, instruments, samples,
    * stored_since, compacted_at, anchor_instruments, anchors_fetched_at, used,
-   * anchors_used, anchors_enabled}. */
+   * anchors_used, anchors_enabled, ledger_used, ledger{available,...}}. */
   function historyInfo() {
     const payload = state.payload || {};
     return payload.history || {};
+  }
+
+  /* "a", "a and b", "a, b and c" -- the notes below list up to three sources. */
+  function listPhrases(parts) {
+    if (parts.length <= 1) return parts.join("");
+    return parts.slice(0, -1).join(", ") + " and " + parts[parts.length - 1];
   }
 
   function historySince() {
@@ -187,31 +194,37 @@
   }
 
   /* What the withdrawn-endpoint banner adds once there is a line to show: the
-   * charts are not empty, they just use the samples written here and/or the
-   * dated anchors backfilled from performance_values. */
+   * charts are not empty, they just use the samples written here, the fund NAV
+   * history read from the ledger and/or the dated anchors backfilled from
+   * performance_values. */
   function recordedNote() {
     const history = historyInfo();
     const since = historySince();
     const recorded = Number(history.instruments) > 0;
     const backfilled = history.anchors_used === true;
-    if (!recorded && !backfilled) return "";
-    const samples =
-      "the price samples this dashboard recorded itself" +
-      (since ? " since " + since : "");
-    if (recorded && backfilled) {
-      return (
-        " The charts are drawn from " +
-        samples +
-        ", backfilled with Onvista's dated price anchors (1W\u20261Y)."
+    const ledger = history.ledger_used === true;
+    if (!recorded && !backfilled && !ledger) return "";
+    const parts = [];
+    if (recorded) {
+      parts.push(
+        "the price samples this dashboard recorded itself" +
+          (since ? " since " + since : "")
       );
     }
-    if (recorded) {
-      return " The charts are drawn from " + samples + ".";
+    if (ledger) {
+      parts.push("the fund NAV history price-fetcher writes into prices.bean");
     }
-    return (
-      " The charts are drawn from Onvista's dated price anchors " +
-      "(1W\u20261Y) \u2014 nothing has been recorded here yet."
-    );
+    if (backfilled) {
+      parts.push("Onvista's dated price anchors (1W\u20261Y)");
+    }
+    if (!recorded && !ledger) {
+      return (
+        " The charts are drawn from " +
+        listPhrases(parts) +
+        " \u2014 nothing has been recorded here yet."
+      );
+    }
+    return " The charts are drawn from " + listPhrases(parts) + ".";
   }
 
   function setNotice(message, kind) {
@@ -591,35 +604,42 @@
       chips.append(chip);
     }
     const source = item.points_source || "";
-    if (source === "local" || source === "local+anchors" || source === "anchors") {
+    const sourceParts = source
+      .split("+")
+      .filter((part) => part && part !== "upstream" && part !== "none");
+    if (sourceParts.length) {
       // Not a warning: the upstream chart endpoint answers 429 to anonymous
-      // callers, so the line is drawn from the samples recorded on each poll
-      // and/or the dated anchors fetched from performance_values.
+      // callers, so the chip names the parts the line is really built from --
+      // the samples recorded on each poll, the fund NAV history in the ledger
+      // next door and/or the dated anchors fetched from performance_values.
       const since = historySince();
-      const backfilled =
-        "Onvista's dated price anchors (1W\u20261Y, from performance_values, " +
-        "which is still open)";
-      let text = "local history";
+      const labels = {
+        local: "local history",
+        ledger: "fund NAV ledger",
+        anchors: "anchors",
+      };
+      const details = {
+        local:
+          "the price samples this dashboard recorded itself" +
+          (since ? " since " + since : ""),
+        ledger:
+          "the daily NAV history price-fetcher writes into the fund ledger " +
+          "(prices.bean)",
+        anchors:
+          "Onvista's dated price anchors (1W\u20261Y, from performance_values, " +
+          "which is still open)",
+      };
+      const text = sourceParts.map((part) => labels[part] || part).join(" + ");
       let title =
         "The upstream chart endpoint is closed to anonymous clients, so this " +
-        "line is drawn from the price samples this dashboard recorded itself" +
-        (since ? " since " + since : "") +
+        "line is drawn from " +
+        listPhrases(sourceParts.map((part) => details[part] || part)) +
         ".";
-      if (source === "anchors") {
-        text = "anchors";
+      if (sourceParts.length === 1 && sourceParts[0] === "anchors") {
         title =
           "Nothing has been recorded here for this window yet, so the line is " +
           "built from " +
-          backfilled +
-          ".";
-      } else if (source === "local+anchors") {
-        text = "local history + anchors";
-        title =
-          "The upstream chart endpoint is closed to anonymous clients, so this " +
-          "line combines the price samples this dashboard recorded itself" +
-          (since ? " since " + since : "") +
-          " with " +
-          backfilled +
+          details.anchors +
           ".";
       }
       const chip = el("span", "chip chip-local", text);
@@ -662,20 +682,24 @@
     const points = Array.isArray(item.points) ? item.points : [];
     if (points.length < 2) {
       const history = historyInfo();
-      const backfilled = Number(history.anchor_instruments) > 0;
+      const backfilled =
+        Number(history.anchor_instruments) > 0 ||
+        (history.ledger && history.ledger.available === true);
       let text = "No chart data";
       let hint = "The upstream source returned no series for this window.";
       if (history.enabled === false) {
         hint = "Chart history recording is disabled (MARKETS_HISTORY_ENABLED=0).";
       } else if (history.writable) {
-        // The line is built from the samples this service records, so a fresh
-        // deployment legitimately has nothing to draw yet.
+        // The line is built from the samples this service records, the fund NAV
+        // history in the ledger next door and the anchors, so a fresh deployment
+        // legitimately has nothing to draw yet.
         text = backfilled
           ? "No line in this window"
           : "Recording history \u2014 no line yet";
         hint = backfilled
-          ? "Onvista's dated anchors have no point inside this window and the " +
-            "recorded series is still shorter; it grows with every price poll."
+          ? "Neither the dated anchors nor the fund ledger have a point inside " +
+            "this window, and the recorded series is still shorter; it grows " +
+            "with every price poll."
           : history.anchors_enabled === false
             ? "The anchor backfill is off (MARKETS_ANCHORS_ENABLED=0); the first " +
               "sample is written by the next successful price poll."

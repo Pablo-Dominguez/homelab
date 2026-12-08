@@ -106,6 +106,16 @@ HISTORY_ENABLED = _env_str("MARKETS_HISTORY_ENABLED", "1").strip().lower() not i
     "off",
 }
 HISTORY_MIN_INTERVAL = _env_float("MARKETS_HISTORY_MIN_INTERVAL", 240.0, 30.0)
+# The recorded line used to grow only while someone had the dashboard open, so a
+# week without a visit recorded nothing at all (measured 2026-12-07: one point per
+# visit, not per 4 min).  This timer drives the same quote poll a visitor would
+# have triggered -- ``get_quotes(False)`` answers from the snapshot until it
+# expires, so it fetches no more often than a always-open browser did (once per
+# ``QUOTE_TTL`` or the upstream's ``Cache-Control: max-age``, whichever is
+# longer); it only removes the "somebody must be watching" condition.  It is not
+# a quota-spending sampler: it never asks for a chart series and never bypasses a
+# gate.  ``MARKETS_SAMPLE_INTERVAL=0`` leaves the thread off.
+SAMPLE_INTERVAL = _env_float("MARKETS_SAMPLE_INTERVAL", 900.0, 0.0)
 # Compaction keeps 7 days at full resolution, four months hourly and everything
 # older daily: about 5k samples per instrument per year instead of 130k, so a
 # file that is appended to forever still stays in the tens of kilobytes.
@@ -153,6 +163,19 @@ ANCHOR_FIELDS = (
     ("dateM1High", "highPriceM1"),
     ("dateM1Low", "lowPriceM1"),
 )
+
+# The portfolio funds' daily NAV history already exists inside this stack: the
+# price-fetcher container writes ``bean_folder/prices.bean`` from Yahoo, one
+# ``DATE price SYMBOL VALUE EUR`` line per trading day per fund since 2026-03.
+# That is the only *dense* history available for them -- Onvista's ``*_history``
+# family is closed to anonymous callers, its ``performance_values`` anchors carry
+# about 14 dates a year, and the samples recorded here start at the deploy date --
+# so a 1Y fund chart was a straight stub while the ledger next door held ~190
+# points.  Only that one file is mounted, never the whole ``bean_folder``: the
+# rest of it is the personal ledger (git-crypt protected) and nothing here needs
+# it.  A missing, empty or unreadable file is not an error: the funds simply fall
+# back to the anchors and the recorded samples.
+LEDGER_FILE = Path(_env_str("MARKETS_LEDGER_FILE", "/ledger/prices.bean"))
 
 MAX_UPSTREAM_BYTES = _env_int("MARKETS_MAX_UPSTREAM_BYTES", 8 * 1024 * 1024, 1024)
 CACHE_RETRY_AFTER_FAILURE = 30
@@ -248,6 +271,8 @@ RANGES: dict[str, dict[str, Any]] = {
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 ENTITY_TYPE_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,31}$")
 ENTITY_VALUE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
+# A beancount commodity name as it appears in `price` directives (MSCIG, VEU, ...).
+LEDGER_SYMBOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
 
 
 class ConfigError(Exception):
@@ -269,6 +294,9 @@ class Instrument:
     name: str
     entity_type: str
     entity_value: str
+    # Beancount commodity whose daily series lives in the ledger next door (see
+    # LEDGER_FILE); empty for the instruments nobody keeps a price series for.
+    ledger_symbol: str = ""
     isin: str = ""
     badge: str = ""
     currency: str = ""
@@ -331,6 +359,13 @@ def load_config(path: Path) -> DashboardConfig:
         )
         if not ENTITY_VALUE_RE.match(entity_value):
             raise ConfigError(f"instruments.{key}.entity_value is not URL-safe")
+        ledger_symbol = _require_text(
+            entry.get("ledger", ""), f"instruments.{key}.ledger", allow_empty=True
+        )
+        if ledger_symbol and not LEDGER_SYMBOL_RE.match(ledger_symbol):
+            raise ConfigError(
+                f"instruments.{key}.ledger must be a beancount commodity name"
+            )
         decimals = entry.get("decimals", 2)
         if not isinstance(decimals, int) or isinstance(decimals, bool):
             raise ConfigError(f"instruments.{key}.decimals must be an integer")
@@ -344,6 +379,7 @@ def load_config(path: Path) -> DashboardConfig:
             ),
             entity_type=entity_type,
             entity_value=entity_value,
+            ledger_symbol=ledger_symbol,
             isin=_require_text(
                 entry.get("isin", ""), f"instruments.{key}.isin", allow_empty=True
             ),
@@ -515,6 +551,120 @@ def parse_anchors(payload: Any) -> list[list[float]]:
     return [[timestamp, picked[timestamp]] for timestamp in sorted(picked)]
 
 
+LEDGER_LINE_RE = re.compile(
+    r"^(?P<date>\d{4}-\d{2}-\d{2})\s+price\s+"
+    r"(?P<symbol>[A-Za-z0-9][A-Za-z0-9._-]{0,31})\s+"
+    r"(?P<value>[-+]?[0-9][0-9.]*(?:[eE][-+]?[0-9]+)?)\s*"
+    r"(?P<currency>[A-Z][A-Z0-9_]{0,11})?\s*$"
+)
+
+
+def parse_ledger_line(line: str) -> tuple[str, int, float] | None:
+    """``(symbol, epoch_ms, value)`` from one beancount ``price`` directive.
+
+    ``pricehist`` writes ``2026-12-04 price MSCIG 12.391 EUR`` -- one line per
+    trading day and commodity -- so the ledger next door already holds the funds'
+    daily NAV series.  The date is taken as midnight UTC: a NAV is published for a
+    day, not at an instant, and the cards only need it ordered against the other
+    points.  Anything unparseable, a commented line or a non-positive price is
+    skipped rather than raised on: this file is also a personal ledger, and one
+    odd directive must not blank a chart.
+    """
+
+    match = LEDGER_LINE_RE.match(line.strip())
+    if match is None:
+        return None
+    try:
+        day = datetime.strptime(match.group("date"), "%Y-%m-%d").replace(
+            tzinfo=timezone.utc
+        )
+    except ValueError:
+        return None
+    value = _as_float(match.group("value"))
+    if value is None or value <= 0.0:
+        return None
+    return match.group("symbol"), int(day.timestamp() * 1000), value
+
+
+class LedgerSeries:
+    """Read-only view of the price directives in ``LEDGER_FILE``.
+
+    One ``price`` line per trading day and commodity, so this is the densest
+    history the dashboard has for the portfolio funds while Onvista keeps its
+    chart endpoint shut.  The parse is cached on ``(mtime_ns, size)``: the file is
+    rewritten daily by price-fetcher, and every dashboard load asks for it.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._lock = threading.Lock()
+        self._key: tuple[int, int] | None = None
+        self._symbols: dict[str, list[list[float]]] = {}
+
+    def _load(self) -> dict[str, list[list[float]]]:
+        try:
+            info = self.path.stat()
+        except OSError:
+            with self._lock:
+                self._key = None
+                self._symbols = {}
+            return {}
+        if not info.st_size:
+            with self._lock:
+                self._key = None
+                self._symbols = {}
+            return {}
+        key = (info.st_mtime_ns, info.st_size)
+        with self._lock:
+            if self._key == key:
+                return self._symbols
+        table: dict[str, dict[int, float]] = {}
+        try:
+            with self.path.open("r", encoding="utf-8", errors="replace") as handle:
+                for line in handle:
+                    entry = parse_ledger_line(line)
+                    if entry is None:
+                        continue
+                    symbol, timestamp, value = entry
+                    table.setdefault(symbol, {})[timestamp] = value
+        except OSError as exc:
+            LOG.warning("could not read ledger %s: %s", self.path, exc)
+            return {}
+        symbols = {
+            symbol: [[stamp, values[stamp]] for stamp in sorted(values)]
+            for symbol, values in table.items()
+        }
+        with self._lock:
+            self._key = key
+            self._symbols = symbols
+        return symbols
+
+    def points(self, symbol: str, since_ms: int | None = None) -> list[list[float]]:
+        """Price directives for one commodity, oldest first."""
+
+        if not symbol:
+            return []
+        series = self._load().get(symbol, [])
+        if since_ms is None:
+            return [list(point) for point in series]
+        return [list(point) for point in series if point[0] >= since_ms]
+
+    def stats(self) -> dict[str, Any]:
+        """What the ledger contributes, for /api/healthz and the payload."""
+
+        symbols = self._load()
+        stamps = [point[0] for series in symbols.values() for point in series]
+        return {
+            "path": str(self.path),
+            "available": bool(symbols),
+            "symbols": sorted(symbols),
+            "instruments": len(symbols),
+            "points": len(stamps),
+            "stored_since": iso_utc(min(stamps)) if stamps else None,
+            "latest": iso_utc(max(stamps)) if stamps else None,
+        }
+
+
 def window_stats(points: Iterable[Iterable[float]]) -> dict[str, Any] | None:
     """First/last/absolute/percent change for a (possibly merged) series."""
 
@@ -592,29 +742,30 @@ def merge_samples(
 
 
 def chart_source(
-    *, upstream: int, samples: int, anchors: int, stale: bool
+    *, upstream: int, samples: int, anchors: int, stale: bool, ledger: int = 0
 ) -> str:
     """Name the inputs a card's line is actually drawn from.
 
     Onvista's own series wins whenever it is fresh -- it is denser and
-    authoritative.  Otherwise the line is the samples recorded here, the dated
-    anchors backfilled from ``performance_values``, or both, and the name says
-    which: a card must not call a backfilled line "local history", because that
-    is a different (and weaker) claim about where the numbers came from.
+    authoritative.  Otherwise the line is built from what this deployment does
+    have: the samples recorded here, the fund NAV history in the ledger next door
+    (``prices.bean``) and the dated anchors backfilled from
+    ``performance_values``.  The name lists exactly the parts that contributed,
+    because a card must not call a ledger backfill "local history": those are
+    different (and differently strong) claims about where the numbers came from.
     """
 
     if upstream >= 2 and not stale:
         return "upstream"
-    has_local = samples >= 2
-    # One anchor plus one sample already draws a line between two dated prices.
-    has_anchors = anchors >= 1 and anchors + samples >= 2
-    if has_local and has_anchors:
-        return "local+anchors"
-    if has_local:
-        return "local"
-    if has_anchors:
-        return "anchors"
-    return "none"
+    parts: list[str] = []
+    if samples >= 2:
+        parts.append("local")
+    if ledger >= 2:
+        parts.append("ledger")
+    # One anchor plus any other point already draws a line between two dates.
+    if anchors >= 1 and samples + ledger + anchors >= 2:
+        parts.append("anchors")
+    return "+".join(parts) if parts else "none"
 
 
 def quote_from_payload(payload: Any, instrument: Instrument) -> dict[str, Any]:
@@ -1930,6 +2081,7 @@ class MarketData:
         config: DashboardConfig,
         cache: DiskCache,
         history: "HistoryStore | None" = None,
+        ledger: "LedgerSeries | None" = None,
     ) -> None:
         self.config = config
         self.cache = cache
@@ -1939,6 +2091,12 @@ class MarketData:
         self.history = history if history is not None else HistoryStore(
             Path(STATE_DIR_ENV) if STATE_DIR_ENV else cache.directory
         )
+        # The fund NAV history price-fetcher already maintains (prices.bean), read
+        # read-only.  A path that does not exist is fine: those cards then fall
+        # back to the anchors and the samples recorded here.
+        self.ledger = ledger if ledger is not None else LedgerSeries(LEDGER_FILE)
+        # Stops the quote-poll timer on shutdown (see sample_loop).
+        self._sampler_stop = threading.Event()
         # Sentinel, not 0.0: see HistoryStore.__init__ -- with monotonic
         # (host uptime) a zeroed stamp means "just now" on a fresh boot and
         # the first sample of the process would be throttled away.
@@ -2141,6 +2299,14 @@ class MarketData:
 
         return self.history.load_anchors(item_id, self._range_start_ms(range_key))
 
+    def _ledger_points(self, item_id: str, range_key: str) -> list[list[float]]:
+        """The daily NAV series price-fetcher wrote for this instrument, if any."""
+
+        symbol = self.config.instruments[item_id].ledger_symbol
+        if not symbol:
+            return []
+        return self.ledger.points(symbol, self._range_start_ms(range_key))
+
     def _refresh_anchors(self) -> None:
         """Backfill the dated anchors from ``performance_values``, once per ANCHOR_TTL.
 
@@ -2300,30 +2466,38 @@ class MarketData:
         instruments: dict[str, Any] = {}
         local_used = False
         anchors_used = False
+        ledger_used = False
         for item_id, instrument in self.config.instruments.items():
             quote = quotes.get(item_id) or {}
             history = series.get(item_id) or {}
             upstream_points = self._normalise_points(history.get("points"))
             samples = self._local_points(item_id, range_key)
             anchors = self._anchor_points(item_id, range_key)
+            ledger_points = self._ledger_points(item_id, range_key)
             # Upstream series first, then the dated anchors backfilled from
-            # performance_values, then the samples recorded here (the value this
-            # service actually observed, so they win a shared instant).  Onvista
-            # shut its chart endpoint to anonymous callers, so the last two are
-            # what keep a chart moving once the upstream part stops arriving.
+            # performance_values, then the fund NAV history price-fetcher writes
+            # into prices.bean (denser than the anchors, so it wins a shared
+            # date), then the samples recorded here -- the value this service
+            # actually observed, so they win on any instant.  Onvista shut its
+            # chart endpoint to anonymous callers, so everything after the first
+            # step is what keeps a chart moving.
             points = merge_samples(upstream_points, anchors)
+            points = merge_samples(points, ledger_points)
             points = merge_samples(points, samples)
             points = merge_quote(points, quote)
             points_source = chart_source(
                 upstream=len(upstream_points),
                 samples=len(samples),
                 anchors=len(anchors),
+                ledger=len(ledger_points),
                 stale=bool(history.get("stale")),
             )
-            if points_source.startswith("local"):
+            if "local" in points_source.split("+"):
                 local_used = True
-            if "anchors" in points_source:
+            if "anchors" in points_source.split("+"):
                 anchors_used = True
+            if "ledger" in points_source.split("+"):
+                ledger_used = True
             window = window_stats(points)
             chart_points = downsample(
                 points, RANGE_POINT_LIMITS.get(range_key, 600)
@@ -2396,9 +2570,11 @@ class MarketData:
                 "as_of": as_of,
                 "points": chart_points,
                 # "upstream" = Onvista's own series; "local" = the samples this
-                # service recorded itself; "anchors" = the dated prices backfilled
-                # from performance_values; "local+anchors" = both (the normal state
-                # while the chart endpoint is closed); "none" = nothing to draw.
+                # service recorded itself; "ledger" = the daily NAV history
+                # price-fetcher writes into prices.bean; "anchors" = the dated
+                # prices backfilled from performance_values; any combination of
+                # the last three, in that order, is joined with "+" -- the normal
+                # state while the chart endpoint is closed; "none" = nothing yet.
                 "points_source": points_source,
                 "window": window,
                 "quote": quote_block,
@@ -2478,14 +2654,17 @@ class MarketData:
                 "errors": len(all_errors),
             },
             # What the chart lines are drawn from.  Onvista closed its history
-            # endpoint to anonymous callers, so "local" is the normal state now:
-            # the line comes from the samples this service recorded itself, plus
-            # the dated anchors backfilled from performance_values.
+            # endpoint to anonymous callers, so the parts after "upstream" are the
+            # normal state now: the samples this service recorded itself, the fund
+            # NAV history in the ledger next door (prices.bean), and the dated
+            # anchors backfilled from performance_values.
             "history": {
                 **self.history.stats(),
                 "used": local_used,
                 "anchors_used": anchors_used,
                 "anchors_enabled": ANCHORS_ENABLED,
+                "ledger_used": ledger_used,
+                "ledger": self.ledger.stats(),
             },
             "cache": {
                 "writable": self.cache.writable,
@@ -2558,10 +2737,12 @@ class MarketData:
             },
             # The recorded history is a data source now, not an extra: if this
             # says writable=false the charts have no source of their own left.
-            # ``anchors_*`` covers the backfill from performance_values.
+            # ``anchors_*`` covers the backfill from performance_values, ``ledger``
+            # the fund NAV series read from the price-fetcher's prices.bean.
             "history": {
                 **self.history.stats(),
                 "anchors_enabled": ANCHORS_ENABLED,
+                "ledger": self.ledger.stats(),
             },
             "last_errors": [
                 {key: value for key, value in error.items() if not key.startswith("_")}
@@ -2583,10 +2764,34 @@ class MarketData:
         except Exception:
             LOG.exception("initial data prefetch failed")
 
+    def sample_loop(self) -> None:
+        """Drive the quote poll so the recorded history does not need a visitor.
+
+        ``get_quotes(False)`` answers from the snapshot until it expires, so this
+        wakes up often but only reaches Onvista as often as a permanently open
+        dashboard would have -- the whole point is that a weekend with nobody
+        watching no longer records nothing.  A failure must never end the thread:
+        the next wake-up tries again.
+
+        The anchors are refreshed here too, so the daily backfill also happens on
+        a box nobody visits.
+        """
+
+        while True:
+            if self._sampler_stop.wait(SAMPLE_INTERVAL):
+                return
+            try:
+                self.get_quotes(False)
+                self._refresh_anchors()
+                self.history.maybe_compact()
+            except Exception:
+                LOG.exception("sample loop failed")
+
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
+        self._sampler_stop.set()
         self.executor.shutdown(wait=False, cancel_futures=True)
         self.join_pool.shutdown(wait=False, cancel_futures=True)
 
@@ -2991,9 +3196,15 @@ def main(argv: list[str] | None = None) -> int:
     threading.Thread(
         target=data.prefetch, name="markets-prefetch", daemon=True
     ).start()
+    # The quote-poll timer: without it a chart only grows while somebody has the
+    # dashboard open (see SAMPLE_INTERVAL).
+    if SAMPLE_INTERVAL > 0:
+        threading.Thread(
+            target=data.sample_loop, name="markets-sampler", daemon=True
+        ).start()
 
     LOG.info(
-        "%s %s listening on http://%s:%s (config=%s cache=%s state=%s)",
+        "%s %s listening on http://%s:%s (config=%s cache=%s state=%s ledger=%s)",
         SERVICE_NAME,
         VERSION,
         BIND_ADDRESS,
@@ -3001,6 +3212,7 @@ def main(argv: list[str] | None = None) -> int:
         CONFIG_PATH,
         CACHE_DIR,
         data.history.directory,
+        data.ledger.path,
     )
     try:
         server.serve_forever(poll_interval=0.5)

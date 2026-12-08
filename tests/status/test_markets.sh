@@ -132,6 +132,14 @@ assert isinstance(data['history']['anchor_instruments'], int), data.get('history
 assert data['history']['anchors_fetched_at'] is None or isinstance(
     data['history']['anchors_fetched_at'], str
 ), data.get('history')
+# The fund NAV series price-fetcher writes into bean_folder/prices.bean: the only
+# dense daily history the four portfolio funds have while Onvista keeps its chart
+# endpoint closed, so an unreadable/missing file is a failure worth reporting.
+ledger = data['history']['ledger']
+assert isinstance(ledger, dict), data.get('history')
+assert ledger['available'] is True, ledger
+assert set(ledger['symbols']) == {'EMIM', 'MSCIG', 'VEU', 'VSC'}, ledger
+assert isinstance(ledger['points'], int) and ledger['points'] > 0, ledger
 # A 403 closes a host-wide gate (the client is refused, not one endpoint), and
 # cache_max_age carries the TTL floor the upstream's Cache-Control asked for.
 assert data['upstream']['host']['status'] in (None, 403), data.get('upstream')
@@ -165,19 +173,42 @@ assert closed is False or data.get('upstream_retry_in_seconds', 0) > 3600, (
     closed,
     data.get('upstream_retry_in_seconds'),
 )
-# Every chart names its source: Onvista's series, the samples recorded here,
-# the dated anchors backfilled from performance_values, or nothing yet.  A local
-# line must be backed by the history block saying so.
+# Every chart names its source: Onvista's series, or the parts the line is built
+# from -- the samples recorded here, the fund NAV history in the ledger next door
+# and the dated anchors backfilled from performance_values -- or nothing yet.  A
+# named part must be backed by the history block saying so.
 history = data['history']
 assert history['enabled'] is True, history
 assert isinstance(history['used'], bool), history
 assert isinstance(history['anchors_used'], bool), history
+assert isinstance(history['ledger_used'], bool), history
 sources = {item.get('points_source') for item in data['instruments'].values()}
-assert sources <= {'upstream', 'local', 'local+anchors', 'anchors', 'none'}, sources
-assert 'local' not in sources or history['used'] is True, (sources, history)
-assert not (sources & {'anchors', 'local+anchors'}) or history[
+assert sources <= {
+    'upstream',
+    'none',
+    'local',
+    'ledger',
+    'anchors',
+    'local+ledger',
+    'local+anchors',
+    'ledger+anchors',
+    'local+ledger+anchors',
+}, sources
+
+
+def names(source, part):
+    return part in source.split('+')
+
+
+assert not any(names(source, 'local') for source in sources) or history[
+    'used'
+] is True, (sources, history)
+assert not any(names(source, 'anchors') for source in sources) or history[
     'anchor_instruments'
 ] > 0, (sources, history)
+assert not any(names(source, 'ledger') for source in sources) or history[
+    'ledger_used'
+] is True, (sources, history)
 print('blocks', blocks, 'sources', ','.join(sorted(sources)))
 " 2>/dev/null)"
     case "$probe_dashboard" in
