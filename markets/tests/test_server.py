@@ -575,6 +575,92 @@ check("jitter never exceeds the cap", capped_jitter.block() == 240.0)
 plain_gate = server.RateLimitGate(60.0, 240.0, rng=lambda: 1.0)
 check("no jitter keeps the exact pause", plain_gate.block() == 60.0)
 
+# An endpoint that answers 429 to *every* anonymous caller is not "busy": once the
+# streak reaches CLOSED_AFTER_BLOCKS the gate stops bumping into the ordinary cap
+# and switches to a long window (a week by default).  Probing a closed endpoint
+# every 4 h cannot reopen it, and Onvista's simple_chart_history has answered that
+# 429 since 2026-12-04 -- still on 2026-12-08, from three networks, for every
+# entity type -- while quote/performance_values stayed on 200.
+closing = server.RateLimitGate(
+    900.0, 14400.0, rng=lambda: 1.0, closed_after=3, closed_cooldown=604800.0
+)
+
+
+def expire(gate: server.RateLimitGate) -> None:
+    """Move the cooldown into the past instead of sleeping through it.
+
+    A shifted ``time.monotonic`` (host uptime) rather than a zeroed sentinel: on a
+    machine up for less than the window a ``0.0`` would read as "a moment ago".
+    """
+
+    gate._until = time.monotonic() - 1.0
+
+
+first_pause = closing.block()
+expire(closing)
+second_pause = closing.block()
+check(
+    "a repeated 429 doubles the pause before it counts as closed",
+    (first_pause, second_pause) == (900.0, 1800.0) and closing.closed is False,
+    (first_pause, second_pause, closing.state()),
+)
+expire(closing)
+third_pause = closing.block()
+check(
+    "the third 429 in a row switches to the long window",
+    third_pause == 604800.0 and closing.closed is True,
+    (third_pause, closing.state()),
+)
+check(
+    "the long window beats the ordinary cap and says so",
+    third_pause > server.RATE_LIMIT_MAX_COOLDOWN
+    and closing.state()["closed_cooldown_seconds"] == 604800.0
+    and closing.state()["closed"] is True,
+    closing.state(),
+)
+closed_text = server.cooldown_message(third_pause, 429, closed=True)
+check(
+    "a closed gate promises a probe, not a retry",
+    "closed" in closed_text and "retrying in" not in closed_text,
+    closed_text,
+)
+check(
+    "a week reads as days, not as 168.0h",
+    "7.0d" in closed_text,
+    closed_text,
+)
+closing.note_success()
+check(
+    "a real answer reopens the endpoint and restarts the streak",
+    closing.closed is False and closing.state()["consecutive_blocks"] == 0,
+    closing.state(),
+)
+check(
+    "the closed window can never undercut the ordinary cap",
+    server.RateLimitGate(
+        900.0, 14400.0, closed_after=1, closed_cooldown=60.0
+    ).block()
+    == 14400.0,
+)
+check(
+    "the escalation is on by default and longer than the cap",
+    server.CLOSED_AFTER_BLOCKS == 3
+    and server.CLOSED_COOLDOWN >= server.RATE_LIMIT_MAX_COOLDOWN,
+    (server.CLOSED_AFTER_BLOCKS, server.CLOSED_COOLDOWN),
+)
+scoped_closed = server.UpstreamGates(
+    ("quotes", "series"), 900.0, 14400.0, closed_after=1, closed_cooldown=604800.0
+)
+scoped_closed.block("series")
+check(
+    "the closed pause is per scope, and the host gate never escalates",
+    scoped_closed.closed() is True
+    and scoped_closed.state()["closed"] is True
+    and scoped_closed.state()["scopes"]["quotes"]["closed"] is False
+    and scoped_closed.state()["host"]["closed"] is False,
+    scoped_closed.state(),
+)
+
 # The recovery slowdown: a reopened quota is not an invitation to refill the
 # fan-out, so the first requests after a block are spaced wider apart.
 paced = server.UpstreamGates(
@@ -1185,6 +1271,15 @@ with tempfile.TemporaryDirectory() as tmp:
     server._UPSTREAM_GATES.block("series", 600.0)
     try:
         payload, status = data.dashboard("1w")
+        # Escalate that same gate to its long window.  The payload must then say
+        # the endpoint is *closed* instead of promising a 4 h retry, and the
+        # snapshot TTL is stretched to the same week so nothing re-probes between
+        # the probes that cost a request each.
+        for _ in range(server.CLOSED_AFTER_BLOCKS):
+            expire(server._UPSTREAM_GATES.gate("series"))
+            server._UPSTREAM_GATES.block("series")
+        closed_payload, closed_status = data.dashboard("1w")
+        closed_health = data.health()
     finally:
         server.fetch_history = fake_fetch_history
         server._UPSTREAM_GATES.reset()
@@ -1228,6 +1323,24 @@ with tempfile.TemporaryDirectory() as tmp:
         "the closed endpoint is still reported as rate-limited",
         payload["rate_limited"] is True and payload["rate_limited_scopes"] == ["series"],
         (payload["rate_limited"], payload["rate_limited_scopes"]),
+    )
+    check(
+        "a closed endpoint is reported as closed, not as a 4 h retry",
+        closed_status == 200
+        and closed_payload["rate_limited_closed"] is True
+        and closed_payload["upstream_retry_in_seconds"] > 86400,
+        (
+            closed_status,
+            closed_payload.get("rate_limited_closed"),
+            closed_payload.get("upstream_retry_in_seconds"),
+        ),
+    )
+    check(
+        "healthz marks the closed scope, and the charts still answer",
+        closed_health["upstream"]["closed"] is True
+        and closed_health["upstream"]["scopes"]["series"]["closed"] is True
+        and closed_payload["instruments"]["world"]["points_source"] == "local+anchors",
+        (closed_health["upstream"], closed_payload["instruments"]["world"]["points_source"]),
     )
     check(
         "healthz reports the recording too",

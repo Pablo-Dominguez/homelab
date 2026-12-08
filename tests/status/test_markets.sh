@@ -108,6 +108,11 @@ assert isinstance(data['upstream']['rate_limited'], bool), data.get('upstream')
 scope = data['upstream']['scopes']['series']
 assert scope['status'] in (None, 403, 429, 500, 502, 503, 504), scope
 assert isinstance(scope['consecutive_blocks'], int), scope
+# Once the streak says the endpoint is closed (not busy) the pause switches to
+# days; `closed` is what the banner keys on, so the two must agree.
+assert isinstance(scope['closed'], bool), scope
+assert isinstance(data['upstream']['closed'], bool), data.get('upstream')
+assert scope['closed'] is True or scope['closed_cooldown_seconds'] == 0, scope
 # retry_in_seconds is rounded to 0.1 s, so a gate in its last 50 ms reports
 # rate_limited=True with 0.0: assert the direction that carries meaning, not
 # an exact round-trip.
@@ -152,6 +157,14 @@ data = json.load(urllib.request.urlopen('http://127.0.0.1:8080/api/dashboard?ran
 blocks = data.get('rate_limited_blocks')
 assert isinstance(blocks, int), blocks
 assert blocks == 0 or data.get('rate_limited') is True, (blocks, data.get('rate_limited'))
+# rate_limited_closed is the gate's own verdict: the pause it is honouring is the
+# long "endpoint is closed" window, not a transient cooldown.
+closed = data.get('rate_limited_closed')
+assert isinstance(closed, bool), closed
+assert closed is False or data.get('upstream_retry_in_seconds', 0) > 3600, (
+    closed,
+    data.get('upstream_retry_in_seconds'),
+)
 # Every chart names its source: Onvista's series, the samples recorded here,
 # the dated anchors backfilled from performance_values, or nothing yet.  A local
 # line must be backed by the history block saying so.

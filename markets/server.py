@@ -185,6 +185,23 @@ RATE_LIMIT_MAX_COOLDOWN = max(
 # lockstep.  It is only ever added: a random *shortening* would undercut the
 # floor above.
 RATE_LIMIT_JITTER = _env_float("MARKETS_RATE_LIMIT_JITTER", 0.1, 0.0)
+# A 429 that survives `CLOSED_AFTER_BLOCKS` cooldowns in a row is not a busy
+# endpoint, it is a *closed* one: Onvista answers its `simple_chart_history`
+# family with that 429 to every anonymous caller -- same body for a browser UA,
+# for every entity type and every range, and from three independent networks
+# (including `r.jina.ai`, i.e. not this egress) on 2026-12-06 and again on
+# 2026-12-08, while `quote` and `performance_values` keep answering 200.  Waiting
+# cannot lift that, so probing every 4 h only spends requests and log lines on an
+# endpoint that will not answer.  Past the streak the gate switches to this long
+# window instead: one probe a week is the cheapest schedule that still notices the
+# day the vendor reopens the endpoint, and everything else (price cards, the
+# recorded samples, the anchor backfill) keeps running through the other scopes.
+# `MARKETS_CLOSED_AFTER_BLOCKS=0` disables the escalation.
+CLOSED_AFTER_BLOCKS = _env_int("MARKETS_CLOSED_AFTER_BLOCKS", 3, 0)
+CLOSED_COOLDOWN = max(
+    RATE_LIMIT_MAX_COOLDOWN,
+    _env_float("MARKETS_CLOSED_COOLDOWN", 7 * 86400.0, 0.0),
+)
 # An HTTP 403 is not "this endpoint is busy" (that is the 429) but "this client
 # is refused", so it stops every endpoint for an hour instead of one for 15 min.
 FORBIDDEN_COOLDOWN = max(
@@ -705,17 +722,19 @@ _RATE_LIMITER = RateLimiter(UPSTREAM_MIN_INTERVAL)
 
 
 def _format_duration(seconds: float) -> str:
-    """Compact human form for a cooldown (``45s``, ``13m``, ``1.2h``)."""
+    """Compact human form for a cooldown (``45s``, ``13m``, ``1.2h``, ``7.0d``)."""
 
     seconds = max(0.0, seconds)
     if seconds < 60:
         return f"{seconds:.0f}s"
     if seconds < 3600:
         return f"{seconds / 60.0:.0f}m"
-    return f"{seconds / 3600.0:.1f}h"
+    if seconds < 86400:
+        return f"{seconds / 3600.0:.1f}h"
+    return f"{seconds / 86400.0:.1f}d"
 
 
-def cooldown_message(remaining: float, status: int = 429) -> str:
+def cooldown_message(remaining: float, status: int = 429, *, closed: bool = False) -> str:
     """The error text for a closed gate (kept in one place, for the UI)."""
 
     if status == HTTPStatus.FORBIDDEN:
@@ -724,6 +743,14 @@ def cooldown_message(remaining: float, status: int = 429) -> str:
         reason = "upstream rate limit"
     else:
         reason = "upstream asked us to wait"
+    if closed:
+        # Do not promise a retry that cannot succeed: the endpoint answered 429 to
+        # every anonymous client, so the next probe is a courtesy check, not an
+        # attempt that is expected to work.
+        return (
+            f"HTTP {int(status)} ({reason}; endpoint looks closed to anonymous "
+            f"clients, next probe in {_format_duration(remaining)})"
+        )
     return f"HTTP {int(status)} ({reason}; retrying in {_format_duration(remaining)})"
 
 
@@ -742,6 +769,11 @@ class RateLimitGate:
     gate also remembers when the first success after a block arrived, so the
     caller can keep spacing requests wider for a while (``recovered_within``)
     instead of resuming the full fan-out the instant the window opens.
+
+    Past ``closed_after`` blocks in a row the gate stops treating the endpoint as
+    busy and switches to ``closed_cooldown`` (a week by default) instead of the
+    ordinary cap: an endpoint that answers 429 to everybody stays that way until
+    the vendor reopens it, and probing every few hours cannot change it.
     """
 
     def __init__(
@@ -751,15 +783,24 @@ class RateLimitGate:
         jitter: float = 0.0,
         rng: Callable[[], float] | None = None,
         status: int = int(HTTPStatus.TOO_MANY_REQUESTS),
+        *,
+        closed_after: int = 0,
+        closed_cooldown: float = 0.0,
     ) -> None:
         self.cooldown = max(0.0, cooldown)
         self.max_cooldown = max(self.cooldown, max_cooldown)
         self.jitter = min(1.0, max(0.0, jitter))
         self.status = int(status)
+        self.closed_after = max(0, int(closed_after))
+        # Never shorter than the ordinary cap: this is the long pause for an
+        # endpoint that is not coming back on its own, so a smaller configured
+        # value must not turn it into a *shorter* wait than the transient one.
+        self.closed_cooldown = max(self.max_cooldown, float(closed_cooldown))
         self._rng = rng or random.random
         self._lock = threading.Lock()
         self._until = 0.0
         self._streak = 0
+        self._closed = False
         self._recovered_at = 0.0
 
     def remaining(self) -> float:
@@ -768,25 +809,41 @@ class RateLimitGate:
         with self._lock:
             return max(0.0, self._until - time.monotonic())
 
+    @property
+    def closed(self) -> bool:
+        """True while the pause in force is the long "endpoint is closed" one."""
+
+        with self._lock:
+            return self._closed and self._until > time.monotonic()
+
     def state(self) -> dict[str, Any]:
         """Snapshot for /api/healthz (no internals that cannot be shown)."""
 
         remaining = self.remaining()
         with self._lock:
             streak = self._streak
+            closed = self._closed and self._until > time.monotonic()
         return {
             "status": self.status,
             "rate_limited": remaining > 0,
             "retry_in_seconds": round(remaining, 1),
             "cooldown_seconds": self.cooldown,
             "consecutive_blocks": streak,
+            # A closed endpoint is not a throttle: the UI words it "cannot be
+            # cleared from here" and the retry window is measured in days.
+            "closed": closed,
+            "closed_cooldown_seconds": (
+                self.closed_cooldown if closed else 0.0
+            ),
         }
 
     @staticmethod
-    def message(remaining: float) -> str:
+    def message(remaining: float, closed: bool = False) -> str:
         """The error text for a closed 429 gate (kept in one place, for the UI)."""
 
-        return cooldown_message(remaining, int(HTTPStatus.TOO_MANY_REQUESTS))
+        return cooldown_message(
+            remaining, int(HTTPStatus.TOO_MANY_REQUESTS), closed=closed
+        )
 
     def check(self) -> None:
         """Fail fast while cooling down; costs no upstream request."""
@@ -794,7 +851,8 @@ class RateLimitGate:
         remaining = self.remaining()
         if remaining > 0:
             raise UpstreamError(
-                cooldown_message(remaining, self.status), self.status
+                cooldown_message(remaining, self.status, closed=self.closed),
+                self.status,
             )
 
     def block(self, retry_after: float | None = None) -> float:
@@ -812,14 +870,23 @@ class RateLimitGate:
                 return 0.0
             base = max(self.cooldown, max(0.0, float(retry_after or 0.0)))
             self._streak += 1
-            delay = base * (2 ** (self._streak - 1))
-            if self.jitter:
-                delay *= 1.0 + self.jitter * self._rng()
-            delay = min(delay, self.max_cooldown)
+            factor = 1.0 + self.jitter * self._rng() if self.jitter else 1.0
+            # Exponential while it still looks transient, then the long window:
+            # growing into the cap forever is what kept probing a closed endpoint
+            # six times a day.
+            self._closed = bool(
+                self.closed_after and self._streak >= self.closed_after
+            )
+            if self._closed:
+                delay = self.closed_cooldown * factor
+            else:
+                delay = min(base * (2 ** (self._streak - 1)) * factor, self.max_cooldown)
             self._until = now + delay
+            closed = self._closed
         LOG.warning(
-            "upstream %s; pausing upstream requests for %s",
+            "upstream %s; %spausing upstream requests for %s",
             self.label,
+            "endpoint looks closed, " if closed else "",
             _format_duration(delay),
         )
         return delay
@@ -842,6 +909,9 @@ class RateLimitGate:
                 # refilling the fan-out.
                 self._recovered_at = time.monotonic()
             self._streak = 0
+            # A response also proves a "closed" endpoint was reopened, so the long
+            # window is over: the next 429 starts the streak from scratch.
+            self._closed = False
 
     def recovered_within(self, seconds: float) -> bool:
         """True while the first success after a block is less than ``seconds`` old."""
@@ -858,6 +928,7 @@ class RateLimitGate:
         with self._lock:
             self._until = 0.0
             self._streak = 0
+            self._closed = False
             self._recovered_at = 0.0
 
 
@@ -887,11 +958,23 @@ class UpstreamGates:
         forbidden_max_cooldown: float | None = None,
         slowdown: float = 1.0,
         recovery: float = 0.0,
+        closed_after: int = 0,
+        closed_cooldown: float = 0.0,
     ) -> None:
         self._gates = {
-            scope: RateLimitGate(cooldown, max_cooldown, jitter, rng)
+            scope: RateLimitGate(
+                cooldown,
+                max_cooldown,
+                jitter,
+                rng,
+                closed_after=closed_after,
+                closed_cooldown=closed_cooldown,
+            )
             for scope in scopes
         }
+        # The host gate deliberately keeps the ordinary cap: a 403 is "this client
+        # is refused" and a week of silence after a WAF hiccup would be worse than
+        # the extra probe. Only the per-scope gates escalate to "closed".
         self._host = RateLimitGate(
             cooldown if forbidden_cooldown is None else forbidden_cooldown,
             max_cooldown if forbidden_max_cooldown is None else forbidden_max_cooldown,
@@ -958,6 +1041,11 @@ class UpstreamGates:
             return int(HTTPStatus.TOO_MANY_REQUESTS)
         return None
 
+    def closed(self) -> bool:
+        """True while at least one scope sits in its long "endpoint is closed" pause."""
+
+        return self._host.closed or any(gate.closed for gate in self._gates.values())
+
     def pause_blocks(self) -> int:
         """How many consecutive blocks back the current pause (0 = open).
 
@@ -998,6 +1086,9 @@ class UpstreamGates:
         remaining = self.max_remaining()
         return {
             "rate_limited": remaining > 0,
+            # "closed" = the pause is the long one (the endpoint answers 429 to
+            # everybody), which the UI must not word as "next attempt in N min".
+            "closed": self.closed(),
             "retry_in_seconds": round(remaining, 1),
             "scopes": {
                 scope: gate.state() for scope, gate in self._gates.items()
@@ -1021,6 +1112,8 @@ _UPSTREAM_GATES = UpstreamGates(
     forbidden_max_cooldown=FORBIDDEN_MAX_COOLDOWN,
     slowdown=RATE_LIMIT_SLOWDOWN,
     recovery=RATE_LIMIT_RECOVERY,
+    closed_after=CLOSED_AFTER_BLOCKS,
+    closed_cooldown=CLOSED_COOLDOWN,
 )
 
 
@@ -2372,6 +2465,9 @@ class MarketData:
             # 1 block = a busy endpoint; several in a row = an endpoint that is
             # closed to this client, which the UI words differently.
             "rate_limited_blocks": _UPSTREAM_GATES.pause_blocks(),
+            # The gate already switched to its long (days) window, so the banner
+            # must stop promising a retry that cannot succeed.
+            "rate_limited_closed": _UPSTREAM_GATES.closed(),
             "upstream_retry_in_seconds": upstream_retry_in,
             "stale": stale_count > 0,
             "errors": all_errors,
@@ -2784,6 +2880,13 @@ Environment:
                               (default: 900, raised to the 900 s minimum)
   MARKETS_RATE_LIMIT_MAX_COOLDOWN  cap for repeated 429s, in seconds (default: 14400)
   MARKETS_RATE_LIMIT_JITTER   extra random fraction on each cooldown (default: 0.1)
+  MARKETS_CLOSED_AFTER_BLOCKS how many consecutive 429 cooldowns mean "this
+                              endpoint is closed, not busy"; past it the pause
+                              becomes MARKETS_CLOSED_COOLDOWN, 0 disables
+                              (default: 3)
+  MARKETS_CLOSED_COOLDOWN     the long pause for a closed endpoint, in seconds,
+                              never shorter than the cap above (default: 604800,
+                              i.e. one probe a week)
   MARKETS_FORBIDDEN_COOLDOWN  pause for every endpoint after an HTTP 403
                               (default: 3600)
   MARKETS_FORBIDDEN_MAX_COOLDOWN  cap for repeated 403s, in seconds (default: 28800)

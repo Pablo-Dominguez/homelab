@@ -474,38 +474,48 @@
       const what =
         scopes.length === 1 && labels[scopes[0]] ? labels[scopes[0]] : "requests";
       const forbidden = Number(payload.rate_limited_status) === 403;
-      const wait = Math.max(
+      const waitMin = Math.max(
         1,
         Math.round((Number(payload.upstream_retry_in_seconds) || 0) / 60)
       );
+      // A closed endpoint waits in days, and "next attempt in 10080 min" reads
+      // like a bug: name the unit the gate actually chose.
+      const waitDays = Math.round(waitMin / 1440);
+      const wait =
+        waitMin >= 1440
+          ? waitDays + (waitDays === 1 ? " day" : " days")
+          : waitMin + " min";
       // A 429 that survives cooldown after cooldown is not a busy endpoint. An
       // endpoint closed to anonymous clients (Onvista's history API did that on
       // 2026-12-04) keeps answering 429 until the vendor reopens it, so "next
       // attempt in N min" would promise a recovery that never comes. Only the
       // series scope can sit in that state while the price cards keep working.
       const blocks = Number(payload.rate_limited_blocks) || 0;
+      // rate_limited_closed is the gate's own verdict (it has switched to the long
+      // window); blocks >= 3 is the same conclusion derived from the streak, kept
+      // for a payload from an older build.
       const withdrawn =
-        !forbidden && blocks >= 3 && scopes.length === 1 && scopes[0] === "series";
+        !forbidden &&
+        (payload.rate_limited_closed === true ||
+          (blocks >= 3 && scopes.length === 1 && scopes[0] === "series"));
       let message;
       if (withdrawn) {
         message =
-          "The upstream source has answered HTTP 429 for " +
+          "The upstream source answers HTTP 429 for " +
           what +
-          " " +
+          " to every anonymous client (" +
           blocks +
-          " times in a row, so it is closed rather than busy \u2014 this " +
-          "cannot be cleared from this dashboard. Price cards keep " +
-          "updating; the next probe is in about " +
+          " times in a row), so the endpoint is closed rather than busy " +
+          "\u2014 this cannot be cleared from this dashboard. Price cards and " +
+          "the recorded history keep updating; the next probe is in about " +
           wait +
-          " min.";
+          ".";
       } else {
         message =
           (forbidden
             ? "The upstream source is refusing this client (HTTP 403)"
             : "The upstream source is rate-limiting " + what + " (HTTP 429)") +
-          " \u2014 cached values are shown. Next attempt in about " +
-          wait +
-          " min.";
+          " \u2014 cached values are shown. Next attempt in about " + wait + ".";
       }
       if (withdrawn) message += recordedNote();
       setNotice(message, "warn");
