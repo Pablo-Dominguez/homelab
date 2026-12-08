@@ -34,7 +34,7 @@ This report consolidates findings from a comprehensive security audit of the hom
 The `scan-vulnerabilities.sh` script exists but has never been executed. A first scan is needed to:
 
 - Establish a baseline of known vulnerabilities across all 17 images
-- Populate `SECURITY_CVE_TRACKER.md` with actual CVE data
+- Populate `docs/SECURITY_CVE_TRACKER.md` with actual CVE data
 - Identify images needing immediate patching
 
 **To run:** `./audit/cve-scan.sh --update-db`

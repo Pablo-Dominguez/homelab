@@ -1,0 +1,13 @@
+# Dynamic configuration served by Traefik's file provider (mounted read-only at
+# /etc/traefik/dynamic). This is where the TLS 1.2 floor lives, because:
+#   * Traefik v3 has no static `tls` node, so `--tls.options.default.minVersion`
+#     on `command` aborts startup with "failed to decode configuration from
+#     flags: field not found, node: tls" (80/443 never bind);
+#   * the Docker label decoder only accepts `traefik.tls.stores.default`, not
+#     `traefik.tls.options.*` (pkg/config/label/label.go).
+# The `default` options apply to every router that does not name its own TLS
+# options, so this file raises the floor for the whole stack.
+tls:
+  options:
+    default:
+      minVersion: VersionTLS12

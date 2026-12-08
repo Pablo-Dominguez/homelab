@@ -4,6 +4,15 @@
 # ============================================================
 set -o pipefail
 
+# --- Guard: a library, not a program ---------------------------------------
+# Executing this file defines helpers, prints a run-mode line and exits 0,
+# which reads like a passing test. Every test_*.sh sources it.
+if [ -n "${BASH_VERSION:-}" ] && [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    echo "ERROR: tests/status/_helpers.sh is a library, not a program — it must be sourced." >&2
+    echo "       Run the suite instead: bash tests/status/run_all.sh [--service NAME] [-v]" >&2
+    exit 2
+fi
+
 # --- Color output ---
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -56,25 +65,34 @@ else
 fi
 
 # --- Auto-detect if Docker needs sudo ---
+# SUDO_DOCKER=1 forces `sudo docker`; SUDO_DOCKER=0 disables it and never
+# prompts (the warning below tells the user to set it, so it has to actually
+# work: before, 0 fell through to this detection and still ended in `sudo`).
 if [ "${SUDO_DOCKER:-}" = "1" ] || [ "${SUDO_DOCKER:-}" = "true" ]; then
     # User explicitly requested sudo
     _USE_SUDO=true
+elif [ "${SUDO_DOCKER:-}" = "0" ] || [ "${SUDO_DOCKER:-}" = "false" ]; then
+    # Explicitly disabled: docker checks fail instead of blocking on a password
+    _USE_SUDO=false
 elif ! docker ps --format '{{.Names}}' > /dev/null 2>&1; then
     # Plain docker failed. Try sudo non-interactively first.
     if sudo -n docker ps --format '{{.Names}}' > /dev/null 2>&1; then
         _USE_SUDO=true
     else
         # sudo -n also failed — fall back to sudo anyway (may prompt for password)
-        # User can silence by setting SUDO_DOCKER=1 or configuring NOPASSWD
+        # User can silence by setting SUDO_DOCKER=0 or configuring NOPASSWD
         echo -e "${YELLOW}[WARN]${NC} Docker needs sudo but 'sudo -n' failed (no cached credentials)."
         echo -e "${YELLOW}[WARN]${NC}   Using 'sudo docker' — may prompt for password. Set SUDO_DOCKER=0 to skip."
         _USE_SUDO=true
     fi
 fi
 
-# Default DOMAIN fallback — use HOMELAB_HOST if available
-if [ -n "$HOMELAB_HOST" ] && [ "${DOMAIN}" = "localhost" ] || [ -z "${DOMAIN:-}" ]; then
-    DOMAIN="${DOMAIN:-$HOMELAB_HOST}"
+# Default DOMAIN fallback — use HOMELAB_HOST when DOMAIN is unset, empty or
+# still left at the template default "localhost". Written as one condition on
+# purpose: an `A && B || C` chain also fires C when A or B is false for an
+# unrelated reason, and reads as if it were optional.
+if [ -z "${DOMAIN:-}" ] || { [ -n "${HOMELAB_HOST:-}" ] && [ "$DOMAIN" = "localhost" ]; }; then
+    DOMAIN="${HOMELAB_HOST:-localhost}"
 fi
 DOMAIN="${DOMAIN:-localhost}"
 LOCAL_DNS_IP="${LOCAL_DNS_IP:-192.168.1.100}"
@@ -83,6 +101,20 @@ STREMIO_DOMAIN="${STREMIO_DOMAIN:-stremio.${DOMAIN}}"
 STREAMING_DOMAIN="${STREAMING_DOMAIN:-streaming.${DOMAIN}}"
 STREMIO_JACKETT_DOMAIN="${STREMIO_JACKETT_DOMAIN:-comet.${DOMAIN}}"
 FAVA_DOMAIN="${FAVA_DOMAIN:-fava.${DOMAIN}}"
+# markets is routed on <name>.$STREAMING_DOMAIN (compose default for
+# MARKETS_DOMAIN) rather than <name>.$DOMAIN: AdGuard only rewrites
+# *.<STREAMING_DOMAIN> to this host, so the same default must exist here or the
+# test would probe a name that hairpins to the WAN IP.
+MARKETS_DOMAIN="${MARKETS_DOMAIN:-markets.${STREAMING_DOMAIN}}"
+# homeassistant follows the same rule (compose default:
+# homeassistant.<STREAMING_DOMAIN>) — on the ${DOMAIN} apex it would hairpin to
+# the WAN IP and the router's ipallowlist would answer 403.
+HOMEASSISTANT_DOMAIN="${HOMEASSISTANT_DOMAIN:-homeassistant.${STREAMING_DOMAIN}}"
+# The admin UIs (adguard/portainer/komga/wg) are routed as <name>.$ADMIN_DOMAIN,
+# and the compose files default that to $STREAMING_DOMAIN. AdGuard rewrites only
+# *.<STREAMING_DOMAIN> to this host: <name>.${DOMAIN} resolves to the WAN IP from
+# the LAN, hairpins, and is answered 403 by the router's ipallowlist.
+ADMIN_DOMAIN="${ADMIN_DOMAIN:-$STREAMING_DOMAIN}"
 
 # ============================================================
 # Docker command wrapper (supports sudo, remote SSH, and DOCKER_HOST)
@@ -101,9 +133,9 @@ docker_cmd() {
 # Logging
 # ============================================================
 log_info()  { echo -e "${BLUE}[INFO]${NC}  $*"; }
-log_pass()  { echo -e "${GREEN}[PASS]${NC}  $*"; ((PASS_COUNT++)); }
-log_fail()  { echo -e "${RED}[FAIL]${NC}  $*"; ((FAIL_COUNT++)); }
-log_skip()  { echo -e "${YELLOW}[SKIP]${NC} $*"; ((SKIP_COUNT++)); }
+log_pass()  { echo -e "${GREEN}[PASS]${NC}  $*"; PASS_COUNT=$((PASS_COUNT + 1)); }
+log_fail()  { echo -e "${RED}[FAIL]${NC}  $*"; FAIL_COUNT=$((FAIL_COUNT + 1)); }
+log_skip()  { echo -e "${YELLOW}[SKIP]${NC} $*"; SKIP_COUNT=$((SKIP_COUNT + 1)); }
 log_header() {
     echo ""
     echo -e "${BLUE}============================================================${NC}"
@@ -138,27 +170,42 @@ check_container_running() {
 }
 
 # check_container_healthy <container_name>
+# "starting" is a race with `up`, not a broken deploy: Docker has not produced
+# its first health verdict yet (default interval 30s; markets' is 60s with a
+# 20s start period). Poll for up to HEALTH_WAIT_SECONDS (default 90) before
+# failing, so running the suite right after a deploy does not report a healthy
+# container as a failure. An unhealthy verdict still fails immediately.
 check_container_healthy() {
     local name="$1"
     if [ "$SKIP_DOCKER_CHECKS" = "1" ] || [ "$SKIP_CONTAINER_CHECKS" = "1" ]; then
         log_skip "Container '$name' health — container checks disabled"
         return 0
     fi
-    local health
+    local health waited=0 limit="${HEALTH_WAIT_SECONDS:-90}"
     health=$(docker_cmd inspect -f '{{.State.Health.Status}}' "$name" 2>/dev/null)
-    if [ "$health" = "healthy" ]; then
-        log_pass "Container '$name' health check: healthy"
-        return 0
-    elif [ "$health" = "starting" ]; then
-        log_fail "Container '$name' health check: still starting"
-        return 1
-    elif [ -z "$health" ]; then
-        log_skip "Container '$name' has no health check configured"
-        return 0
-    else
-        log_fail "Container '$name' health check: $health"
-        return 1
-    fi
+    while [ "$health" = "starting" ] && [ "$waited" -lt "$limit" ]; do
+        sleep 5
+        waited=$((waited + 5))
+        health=$(docker_cmd inspect -f '{{.State.Health.Status}}' "$name" 2>/dev/null)
+    done
+    case "$health" in
+        healthy)
+            if [ "$waited" -gt 0 ]; then
+                log_pass "Container '$name' health check: healthy (first verdict after ${waited}s)"
+            else
+                log_pass "Container '$name' health check: healthy"
+            fi
+            return 0 ;;
+        starting)
+            log_fail "Container '$name' health check: still starting after ${limit}s"
+            return 1 ;;
+        "")
+            log_skip "Container '$name' has no health check configured"
+            return 0 ;;
+        *)
+            log_fail "Container '$name' health check: $health"
+            return 1 ;;
+    esac
 }
 
 # docker_exec <container> <command...>
@@ -257,6 +304,38 @@ check_http_unauthorized() {
     fi
 }
 
+# check_router <hostname> <expected_status> [path]
+# Verifies a Traefik router the way a LAN browser reaches it: the hostname is
+# pinned to $HOST_IP with --resolve, so SNI and Host stay correct (the
+# certificate is validated too — no -k) and the request arrives from a LAN
+# address. Going through public DNS instead is answered 403 by the router's
+# ipallowlist: hairpin NAT makes the LAN client look like the WAN IP, which is
+# correct behaviour but indistinguishable from a broken allowlist here.
+check_router() {
+    local host="$1"
+    local expected="${2:-200}"
+    local path="${3:-/}"
+    local status
+    status=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 \
+        --resolve "${host}:443:${HOST_IP}" "https://${host}${path}" 2>/dev/null)
+    if [ "$status" = "$expected" ]; then
+        log_pass "$host → $status via $HOST_IP (expected $expected)"
+        return 0
+    elif [ "$expected" = "200" ] && echo "$status" | grep -qE "^(${REDIRECT_CODES})$"; then
+        log_pass "$host → $status redirect via $HOST_IP (reachable — OK)"
+        return 0
+    elif [ "$status" = "000" ] && ! $ENV_LOADED; then
+        log_skip "$host → unreachable via $HOST_IP (.env not loaded)"
+        return 0
+    elif [ "$status" = "403" ]; then
+        log_fail "$host → 403 via $HOST_IP — the router's ipallowlist is rejecting a LAN client"
+        return 1
+    else
+        log_fail "$host → $status via $HOST_IP (expected $expected)"
+        return 1
+    fi
+}
+
 # check_http_redirect_to_https <http_url>
 check_http_redirect_to_https() {
     local url="$1"
@@ -274,6 +353,16 @@ check_http_redirect_to_https() {
     fi
 }
 
+# _tls_issuer_cn — reads the "issuer=..." line from `openssl x509 -issuer` and
+# prints the issuer CN (or the whole DN when it has none).
+# OpenSSL 3 prints distinguished names RFC 2253 style ("CN=YR2"), OpenSSL 1.x
+# printed "CN = YR2". Parsing only the spaced form left the DN's first RDN, so
+# every Let's Encrypt certificate read as "C=US" and check_tls_cert failed on
+# fava/traefik/markets alike (found 2026-11-24).
+_tls_issuer_cn() {
+    sed -E 's/^issuer=//; s/.*CN[[:space:]]*=[[:space:]]*//; s/[,/].*//'
+}
+
 # check_tls_cert <hostname> [port]
 check_tls_cert() {
     local host="$1"
@@ -285,8 +374,25 @@ check_tls_cert() {
         return 0
     fi
 
-    local cert_info
-    cert_info=$(echo | openssl s_client -servername "$host" -connect "${host}:${port}" 2>/dev/null | openssl x509 -noout -issuer -enddate 2>/dev/null)
+    # A hostname that just gained a router gets its certificate from ACME
+    # asynchronously (DuckDNS + HTTP-01: seconds, or minutes when a validation
+    # has to be retried). Until then Traefik completes the handshake with its
+    # own self-signed default certificate, so poll for up to TLS_WAIT_SECONDS
+    # (default 60) before calling the issuer wrong — otherwise the first run
+    # after a deploy always reports a failure for a brand-new hostname.
+    local cert_info issuer enddate attempts=0
+    local max_attempts=$(( ${TLS_WAIT_SECONDS:-60} / 5 ))
+    while :; do
+        cert_info=$(echo | openssl s_client -servername "$host" -connect "${host}:${port}" 2>/dev/null | openssl x509 -noout -issuer -enddate 2>/dev/null)
+        issuer=$(echo "$cert_info" | grep 'issuer=' | _tls_issuer_cn)
+        if echo "$issuer" | grep -qi 'Let.s Encrypt\|R3\|E1\|E5\|E6\|YR1\|YR2\|YR3\|YR4'; then
+            break
+        fi
+        [ "$attempts" -ge "$max_attempts" ] && break
+        attempts=$((attempts + 1))
+        sleep 5
+    done
+
     if [ -z "$cert_info" ]; then
         if ! $ENV_LOADED; then
             log_skip "TLS cert for $host:$port — cannot verify (.env not loaded)"
@@ -296,8 +402,8 @@ check_tls_cert() {
         return 1
     fi
 
-    local issuer enddate end_epoch now_epoch days_left
-    issuer=$(echo "$cert_info" | grep 'issuer=' | sed 's/.*CN = //' | sed 's/,.*//')
+    local end_epoch now_epoch days_left
+    issuer=$(echo "$cert_info" | grep 'issuer=' | _tls_issuer_cn)
     enddate=$(echo "$cert_info" | grep 'notAfter=' | sed 's/notAfter=//')
 
     # Check issuer
@@ -427,6 +533,26 @@ check_port_udp() {
     else
         log_fail "UDP port $host:$port is NOT reachable"
         return 1
+    fi
+}
+
+# check_port_closed <host> <port>
+# Asserts a TCP port does NOT accept connections — used for services that used
+# to be host-published and are now only reachable through Traefik.
+check_port_closed() {
+    local host="$1"
+    local port="$2"
+    if ! command -v nc >/dev/null 2>&1; then
+        # Never report a false "closed": without nc this assertion is unproven.
+        log_skip "Port $host:$port — nc not installed, cannot verify it is closed"
+        return 0
+    fi
+    if nc -z -w3 "$host" "$port" 2>/dev/null; then
+        log_fail "Port $host:$port is OPEN — it should not be published"
+        return 1
+    else
+        log_pass "Port $host:$port is closed (not published)"
+        return 0
     fi
 }
 
@@ -641,6 +767,27 @@ check_network_mode() {
     fi
 }
 
+# check_container_user <container> <expected_user>
+# adguardhome must run as uid 1000: AdGuard rewrites its config with renameio
+# (temp file + rename, mode 0600), so as root every save left
+# adguard/conf/AdGuardHome.yaml root:root 0600 and `git add` failed for user.
+check_container_user() {
+    local container="$1"
+    local expected="$2"
+    if [ "$SKIP_CONTAINER_CHECKS" = "1" ] || [ "$SKIP_DOCKER_CHECKS" = "1" ]; then
+        log_skip "User of '$container' — Docker checks disabled"
+        return 0
+    fi
+    local user
+    user=$(docker_cmd inspect -f '{{.Config.User}}' "$container" 2>/dev/null)
+    if [ "$user" = "$expected" ]; then
+        log_pass "Container '$container' runs as '$user'"
+        return 0
+    fi
+    log_fail "Container '$container' runs as '${user:-root (empty)}' — expected '$expected' (config rewrites would be root-owned)"
+    return 1
+}
+
 # check_no_traefik_labels <container>
 check_no_traefik_labels() {
     local container="$1"
@@ -657,6 +804,71 @@ check_no_traefik_labels() {
         log_pass "$container has no Traefik labels — LAN-only (correct)"
         return 0
     fi
+}
+
+# check_routed_through_traefik <container>
+check_routed_through_traefik() {
+    local container="$1"
+    if [ "$SKIP_CONTAINER_CHECKS" = "1" ] || [ "$SKIP_DOCKER_CHECKS" = "1" ]; then
+        log_skip "Traefik routing of '$container' — Docker checks disabled"
+        return 0
+    fi
+    local labels
+    labels=$(docker_cmd inspect "$container" --format '{{json .Config.Labels}}' 2>/dev/null)
+    if [ -z "$labels" ]; then
+        log_skip "Traefik labels of '$container' — container not accessible"
+        return 0
+    fi
+    if echo "$labels" | grep -q 'traefik.enable.*true'; then
+        log_pass "'$container' is routed through Traefik (traefik.enable=true)"
+        return 0
+    fi
+    log_fail "'$container' has no Traefik labels — it is neither proxied nor intentionally LAN-only"
+    return 1
+}
+
+# check_no_published_ports <container> [allowed_host_port...]
+# Reads HostConfig.PortBindings. Services moved behind Traefik must publish
+# nothing; a few keep one port that Traefik cannot proxy (AdGuard 53, wg-easy
+# 51820/udp) and pass it here as the allowed exception.
+check_no_published_ports() {
+    local container="$1"
+    shift
+    local allowed=("$@")
+    if [ "$SKIP_DOCKER_CHECKS" = "1" ]; then
+        log_skip "Published ports of '$container' — Docker checks disabled"
+        return 0
+    fi
+    local bindings
+    bindings=$(docker_cmd inspect "$container" --format '{{json .HostConfig.PortBindings}}' 2>/dev/null)
+    if [ -z "$bindings" ]; then
+        log_skip "Published ports of '$container' — container not accessible"
+        return 0
+    fi
+    if ! command -v jq >/dev/null 2>&1; then
+        log_skip "Published ports of '$container' — jq not installed, cannot parse the bindings"
+        return 0
+    fi
+    local hosts
+    hosts=$(echo "$bindings" | jq -r 'to_entries[]? | select(.value != null) | .value[]? | .HostPort' 2>/dev/null | sort -u)
+    if [ -z "$hosts" ]; then
+        log_pass "'$container' publishes no host ports"
+        return 0
+    fi
+    local unexpected="" p a ok
+    for p in $hosts; do
+        ok=0
+        for a in "${allowed[@]}"; do
+            [ "$p" = "$a" ] && ok=1
+        done
+        [ "$ok" = "0" ] && unexpected="$unexpected $p"
+    done
+    if [ -n "$unexpected" ]; then
+        log_fail "'$container' still publishes host port(s):$unexpected — route them through Traefik"
+        return 1
+    fi
+    log_pass "'$container' publishes only the expected host port(s): $(echo $hosts | tr '\n' ' ')"
+    return 0
 }
 
 # ============================================================

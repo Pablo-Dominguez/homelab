@@ -4,6 +4,12 @@
 
 _Last updated: 2026-08-02_
 
+> **Diagrams:** [`docs/INFRASTRUCTURE.md`](docs/INFRASTRUCTURE.md) holds the Mermaid
+> topology, network-membership, routing/middleware and data-flow diagrams, derived
+> from the nine split compose files. This file explains the reasoning and the
+> security boundaries behind them; where the two disagree, `AGENTS.md` and the
+> compose files win.
+
 ---
 
 ## Network Topology
@@ -197,6 +203,7 @@ Comet addon (port 3000)
 | **Homepage** | `ghcr.io/gethomepage/homepage:latest` | `homepage` | LAN only | `3005:3000` | Service dashboard with widgets and bookmarks |
 | **Portainer** | `portainer/portainer-ce:latest` | `portainer` | LAN only | `9000:9000` | Docker container management UI |
 | **Doku** | `amerkurev/doku:latest` | `doku` | LAN only | `9090:9090` | Docker disk usage analyzer |
+| **Baobab** | custom (`./baobab/Dockerfile`) | `baobab-web` | Public (Traefik, restricted) | `:5800` (internal) | GNOME Disk Usage Analyzer web GUI over the host paths mounted read-only under `/storage` |
 
 #### LAN-Only Services (No Traefik Labels)
 
@@ -245,11 +252,36 @@ fava-local-only → auth → sec-headers → crowdsec
 
 ---
 
-### Layer 7: Disabled / Pending
+### Layer 7: Home Automation (`docker-compose.homeassistant.yml`)
 
-| Service | Status | Reason |
-|---------|--------|--------|
-| **baobab-web** | Commented out | Pending Traefik auth labels + scoped volume mount (see SECURITY.md C4) |
+| Service | Image | Container | Exposure | Ports | Purpose |
+|---------|-------|-----------|----------|-------|---------|
+| **Home Assistant** | `ghcr.io/home-assistant/home-assistant:2026.11.3` (pinned) | `homeassistant` | LAN + WireGuard only (Traefik, own login) | `:8123` (internal) | Home automation hub: dashboards, automations, integrations |
+
+#### Home Assistant Access Control
+
+```
+homeassistant-local-only → crowdsec → ratelimit-gui → sec-headers
+```
+
+| Layer | Configuration | Effect |
+|-------|---------------|--------|
+| `homeassistant-local-only` (IP allowlist) | `127.0.0.1/32,192.168.0.0/16,10.8.0.0/24,172.16.0.0/12` | LAN, WireGuard and Docker only; a WAN-sourced request is answered `403` |
+| *(no `auth`)* | — | HA's own login is the control. The iOS/Android companion apps cannot answer an HTTP basic-auth challenge, so an `auth` middleware breaks them while a browser still works (same rule as Nextcloud, Komga and Stremio's API router) |
+| `ratelimit-gui` | `average=150`, `burst=300` | Sized for a cold frontend load — dozens of JS chunks in a burst, then the `/api/websocket` upgrade. The shared `ratelimit` (`average=20`) would answer that handshake `429`, exactly as it did for baobab's noVNC handshake (T6) |
+| `sec-headers` | Security headers | HSTS, nosniff, `frameDeny`, `permissionsPolicy` without geolocation/microphone/camera |
+
+- **State**: `${HOMEASSISTANT_CONFIG_DIR:-/mnt/disk1/homeassistant}` → `/config`, on the data drive and **outside the repo** — the image runs as root, and `.storage/` holds the owner account and its tokens. `./start-homelab.sh` preflights the path like the Immich ones **and** its owner: the container is root with `cap_drop: ALL`, so it has no `CAP_DAC_OVERRIDE` and needs a root-owned directory (a `user`-owned one gives `PermissionError: /config/.ha_run.lock` + restart loop — the 2026-11-28 first deploy).
+- **Hardening**: `cap_drop: ALL` + `cap_add: NET_RAW` (ICMP-based integrations need raw sockets), `security_opt: no-new-privileges`, memory `1G`. Not privileged and not `network_mode: host`, unlike upstream's compose example. **No `init: true`**: the image is s6-overlay based and its PID-1 shim aborts with `s6-overlay-suexec: fatal: can only run as pid 1` (exit 100, restart loop) when tini owns PID 1 — verified 2026-11-28. `tests/status/test_homeassistant.sh` asserts both (no docker-init, and `Path` is the image's own `/init`).
+- **Healthcheck**: the image ships none; the compose probe reads `/manifest.json` with `python3` (the image has no reliable curl/wget) and `start_period: 120s` covers the first boot.
+- **Reverse-proxy config**: HA 2026.11 keeps its HTTP settings in `/config/.storage/http` — the `http:` YAML block is imported **once** and then ignored, and a staged config is a five-minute trial that auto-reverts. `./start-homelab.sh` writes the `stable` slot (`use_x_forwarded_for: true`, `trusted_proxies: [172.16.0.0/12]`), which is mandatory: Traefik sends `X-Forwarded-For`, and without it HA answers **every** proxied request with `400: Bad Request`. `tests/status/test_homeassistant.sh` asserts the store, not the YAML.
+- **Manual follow-ups**: `devices:` + `group_add` for a Zigbee/Z-Wave USB stick; change the HTTP settings through Settings → System → Network, never in `configuration.yaml`. See AGENTS.md.
+
+---
+
+### Layer 8: Disabled / Pending
+
+None. `baobab-web` was enabled behind Traefik on `${BAOBAB_DOMAIN}` — see Layer 5 and SECURITY.md C4/C5.
 
 ---
 
@@ -283,6 +315,8 @@ fava-local-only → auth → sec-headers → crowdsec
        ├── ${STREAMING_DOMAIN} → gluetun → stremio-server:11470
        ├── ${STREMIO_JACKETT_DOMAIN} → comet:3000
        ├── ${FAVA_DOMAIN} → fava:5000
+       ├── ${HOMEASSISTANT_DOMAIN} → homeassistant:8123
+       ├── ${BAOBAB_DOMAIN} → baobab-web:5800
        └── *.${DOMAIN} → (varies per service)
 ```
 
@@ -310,11 +344,20 @@ fava-local-only → auth → sec-headers → crowdsec
 | `/var/run/docker.sock` | `/var/run/docker.sock` | portainer | RW | Direct Docker API (⚠️ bypasses proxy) |
 | `/var/run/docker.sock` | `/var/run/docker.sock` | doku | RO | Docker disk usage analysis |
 | `/var/lib/docker` | `/hostroot/var/lib/docker` | doku | RO | Docker data for disk usage calc |
+| `./baobab/config` | `/config` | baobab-web | RW | GUI window/config state of the disk analyzer |
+| `/home/user/{Videos,Documents,Downloads,Pictures,Music,Public,Desktop,Calibre Library,snap,.cache,.vscode,.vscode-server}` | `/storage/home/*` | baobab-web | RO | Curated home trees analysed by baobab; C4: the credential dirs (`.ssh`, `.gnupg`, `.pki`, `.docker`, `.config`, `.local`) and history files are not mounted |
+| `/mnt/disk1` | `/storage/disk1` | baobab-web | RO | Data drive analysed by baobab |
+| `/mnt/disk2` | `/storage/disk2` | baobab-web | RO | Data drive analysed by baobab |
+| `/var/log` | `/storage/log` | baobab-web | RO | Log directory analysed by baobab |
 | `/dev/dri` | `/dev/dri` | stremio | RW | AMD GPU for transcoding |
 | `/dev/kfd` | `/dev/kfd` | stremio | RW | AMD GPU compute |
 | `/dev/net/tun` | `/dev/net/tun` | gluetun | RW | VPN tunnel device |
 | `./bean_folder` | `/app/data` | fava | RW | Beancount ledger files |
 | `./portainer/data` | `/data` | portainer | RW | Portainer state |
+| `${IMMICH_UPLOAD_LOCATION:-/mnt/disk1/immich}` | `/usr/src/app/upload` | immich-server | RW | Immich upload root on the `sda1` data drive (`/mnt/disk1`). Immich creates `library/`, `upload/`, `thumbs/`, `encoded-video/`, `profile/`, `backups/` inside it |
+| `/mnt/disk1/external_libraries` | `/mnt/external` | immich-server | RO | Pre-existing photo collections indexed in place as Immich External Libraries |
+| `${HOMEASSISTANT_CONFIG_DIR:-/mnt/disk1/homeassistant}` | `/config` | homeassistant | RW | Full HA state on the data drive and outside the repo: `configuration.yaml`, `.storage/` (owner account + tokens), recorder DB, `custom_components/`, `www/`. The image runs as root, hence not under the checkout — and the directory must be root-owned, because `cap_drop: ALL` removes `CAP_DAC_OVERRIDE` |
+| `/etc/localtime` | `/etc/localtime` | homeassistant | RO | Host timezone file, so recorder timestamps match `TZ` |
 
 ---
 
@@ -379,8 +422,11 @@ See [SECURITY.md](SECURITY.md) for the full security audit. Key open items:
 3. `docker-compose.proxy.yml` — Starts socket-proxy, Traefik, CrowdSec
 4. `docker-compose.vpn.yml` — Starts DuckDNS, WireGuard, Gluetun
 5. `docker-compose.media.yml` — Starts Stremio (depends on Gluetun healthy), FlareSolverr, Jackett, Comet, Komga
-6. `docker-compose.home.yml` — Starts AdGuard, Homepage, Portainer, Doku
+6. `docker-compose.home.yml` — Starts AdGuard, Homepage, Portainer, Doku, Baobab
 7. `docker-compose.services.yml` — Starts Price Fetcher, then Fava (depends on Price Fetcher)
+8. `docker-compose.immich.yml` — Starts Immich (Postgres/Redis on the internal `backend-immich`)
+9. `docker-compose.nextcloud.yml` — Starts Nextcloud (Postgres/Redis on the internal `backend-nextcloud`)
+10. `docker-compose.homeassistant.yml` — Starts Home Assistant (state on `${HOMEASSISTANT_CONFIG_DIR}`)
 
 Full start: `bash start-homelab.sh` — also generates `docker-compose.full.yml` as a merged backup.
 

@@ -38,14 +38,14 @@ run_test() {
 
   if [ -x "$SCRIPT_DIR/$script" ]; then
     if bash "$SCRIPT_DIR/$script" $extra_args; then
-      ((PASS++))
+      PASS=$((PASS + 1))
       green "  ✅ $name — PASSED"
     else
-      ((FAIL++))
+      FAIL=$((FAIL + 1))
       red "  ❌ $name — FAILED (exit code: $?)"
     fi
   else
-    ((SKIP++))
+    SKIP=$((SKIP + 1))
     echo "  ⏭️  $script not found or not executable — SKIPPED"
   fi
 }

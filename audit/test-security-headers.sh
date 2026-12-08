@@ -24,9 +24,10 @@ echo "  $(date)"
 echo "=============================================="
 echo ""
 
+# The WhoAmI test backend is gone (network-segmentation pass), so the
+# dashboard is the generic endpoint for header checks.
 ENDPOINTS=(
   "https://${TARGET_DOMAIN}/dashboard/"
-  "https://${TARGET_DOMAIN}/whoami"
 )
 
 # Add service-specific endpoints if domains are configured
@@ -51,7 +52,7 @@ FAIL=0
 TOTAL=0
 
 for url in "${ENDPOINTS[@]}"; do
-  ((TOTAL++))
+  TOTAL=$((TOTAL + 1))
   echo "--- $url ---"
 
   # Fetch headers
@@ -66,10 +67,10 @@ for url in "${ENDPOINTS[@]}"; do
   if [[ "$url" == http://* ]]; then
     if echo "$headers" | grep -qi "Location: https://"; then
       green "  ✅ HTTP→HTTPS redirect active"
-      ((PASS++))
+      PASS=$((PASS + 1))
     else
       red "  ❌ No HTTP→HTTPS redirect!"
-      ((FAIL++))
+      FAIL=$((FAIL + 1))
     fi
     echo ""
     continue
@@ -79,20 +80,20 @@ for url in "${ENDPOINTS[@]}"; do
   frame_opts=$(echo "$headers" | grep -i "X-Frame-Options:" | tr -d '\r' || echo "")
   if echo "$frame_opts" | grep -qi "DENY\|SAMEORIGIN"; then
     green "  ✅ X-Frame-Options: $(echo "$frame_opts" | awk '{print $2}')"
-    ((PASS++))
+    PASS=$((PASS + 1))
   else
     red "  ❌ X-Frame-Options missing or misconfigured"
-    ((FAIL++))
+    FAIL=$((FAIL + 1))
   fi
 
   # Check X-Content-Type-Options
   content_opts=$(echo "$headers" | grep -i "X-Content-Type-Options:" | tr -d '\r' || echo "")
   if echo "$content_opts" | grep -qi "nosniff"; then
     green "  ✅ X-Content-Type-Options: nosniff"
-    ((PASS++))
+    PASS=$((PASS + 1))
   else
     red "  ❌ X-Content-Type-Options missing"
-    ((FAIL++))
+    FAIL=$((FAIL + 1))
   fi
 
   # Check HSTS
@@ -101,14 +102,14 @@ for url in "${ENDPOINTS[@]}"; do
     max_age=$(echo "$hsts" | grep -oP 'max-age=\d+' | cut -d= -f2)
     if [ -n "$max_age" ] && [ "$max_age" -ge 31536000 ]; then
       green "  ✅ HSTS: max-age=$max_age (≥ 1 year)"
-      ((PASS++))
+      PASS=$((PASS + 1))
     else
       yellow "  ⚠️  HSTS present but max-age=${max_age:-unknown} (< 1 year)"
-      ((PASS++))
+      PASS=$((PASS + 1))
     fi
   else
     red "  ❌ HSTS missing"
-    ((FAIL++))
+    FAIL=$((FAIL + 1))
   fi
 
   # Check for Server header (info leak)
@@ -118,14 +119,14 @@ for url in "${ENDPOINTS[@]}"; do
     yellow "     Consider removing to reduce information leakage"
   else
     green "  ✅ No Server header (good)"
-    ((PASS++))
+    PASS=$((PASS + 1))
   fi
 
   # Check X-XSS-Protection (optional but good)
   xss=$(echo "$headers" | grep -i "X-XSS-Protection:" | tr -d '\r' || echo "")
   if [ -n "$xss" ]; then
     green "  ✅ X-XSS-Protection present"
-    ((PASS++))
+    PASS=$((PASS + 1))
   fi
 
   echo ""

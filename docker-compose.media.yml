@@ -77,14 +77,28 @@ services:
       - TZ=Etc/UTC
     volumes:
       - ./jackett-data:/config
+    # Comet asks Jackett for its indexer list at startup and only retries every
+    # INDEXER_MANAGER_UPDATE_INTERVAL (900s by default). Jackett needs ~6s to
+    # bind :9117 after start, so without this healthcheck Comet can win the race,
+    # get ECONNREFUSED and scrape nothing until the next refresh.
+    healthcheck:
+      test: ["CMD-SHELL", "/usr/bin/wget -q -O /dev/null http://127.0.0.1:9117/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
     restart: unless-stopped
 
   comet:
     image: g0ldyy/comet:latest
     container_name: comet
     restart: unless-stopped
+    # Isolated from the shared proxy_network. Comet is the only internet-facing
+    # service with no Traefik IP allowlist, and it only needs Traefik (its
+    # router) and gluetun (Jackett on :9117). comet-net is defined in
+    # docker-compose.base.yml.
     networks:
-      - proxy
+      - comet-net
     environment:
       - FASTAPI_HOST=0.0.0.0
       - FASTAPI_PORT=3000
@@ -92,15 +106,32 @@ services:
       - INDEXER_MANAGER_TYPE=jackett  # or 'prowlarr'
       - INDEXER_MANAGER_URL=http://gluetun:9117
       - INDEXER_MANAGER_API_KEY=${INDEXER_MANAGER_API_KEY}
-      - INDEXER_MANAGER_INDEXERS=["1337x", "torrentgalaxyclone", "yts", "mejortorrent", "divxtotal"]
+      - INDEXER_MANAGER_INDEXERS=[] # "1337x", "torrentgalaxyclone", "yts", "mejortorrent", "divxtotal"
+      # Refresh the Jackett indexer list more often than the 900s default so a
+      # missed startup refresh self-heals within minutes instead of 15.
+      - INDEXER_MANAGER_UPDATE_INTERVAL=300
+      # Comet-native protection for the addon. Stremio clients cannot send
+      # HTTP basic auth, so the Traefik router below deliberately has no `auth`
+      # middleware: PUBLIC_API_TOKEN mounts the Stremio API under /s/<token>/…
+      # and CONFIGURE_PAGE_PASSWORD puts a login in front of /configure.
+      - CONFIGURE_PAGE_PASSWORD=${CONFIGURE_PAGE_PASSWORD:?Comet configure password not set}
+      - PUBLIC_API_TOKEN=${PUBLIC_API_TOKEN:?Comet public API token not set}
     volumes:
       - ./comet-data:/app/data
+    # Do not start Comet until Jackett actually answers on :9117 (see the
+    # jackett healthcheck above); otherwise Comet caches an empty indexer list.
+    depends_on:
+      jackett:
+        condition: service_healthy
     labels:
       - "traefik.enable=true"
       - "traefik.http.routers.comet.rule=Host(`${STREMIO_JACKETT_DOMAIN:?Domain not set}`)"
       - "traefik.http.routers.comet.entrypoints=websecure"
       - "traefik.http.routers.comet.tls.certresolver=letsencrypt"
-      - "traefik.http.routers.comet.middlewares=crowdsec,ratelimit,sec-headers,auth"
+      # No `auth` here on purpose: Stremio addon fetches cannot send HTTP basic
+      # auth. Comet itself enforces PUBLIC_API_TOKEN (/s/<token>) and the
+      # /configure password; Traefik keeps CrowdSec, rate limiting and headers.
+      - "traefik.http.routers.comet.middlewares=crowdsec,ratelimit,sec-headers"
       - "traefik.http.services.comet.loadbalancer.server.port=3000"
 
   komga:
@@ -109,11 +140,35 @@ services:
     restart: unless-stopped
     networks:
       - proxy
-    ports:
-      - "8081:25600" # local LAN only
+    # No published port: the web UI/API is routed by Traefik at
+    # https://komga.${ADMIN_DOMAIN} (25600 inside the container, formerly 8081:25600).
     environment:
       - SPRING_PROFILES_ACTIVE=prod
-      - KOMGA_SERVER_BASE_URL=http://${LOCAL_DNS_IP}:8081
+      # Absolute URLs (OPDS feeds, share links, cover URLs) must use the
+      # proxied HTTPS origin now that the LAN port is gone.
+      - KOMGA_SERVER_BASE_URL=https://komga.${DOMAIN:?Domain not set}
+      # Honour Traefik's X-Forwarded-Proto/-Host instead of the container-side
+      # HTTP hop, otherwise redirects come back as http://komga:25600/...
+      - KOMGA_SERVER_FORWARD_HEADERS_STRATEGY=NATIVE
     volumes:
       - ./komga/books:/books
       - ./komga/config:/config
+    labels:
+      - traefik.enable=true
+      # <name>.${ADMIN_DOMAIN} (defaults to ${STREAMING_DOMAIN}) — the only
+      # DuckDNS name whose wildcard AdGuard rewrites; ${DOMAIN} subdomains
+      # resolve to the WAN IP from the LAN and the allowlist answers 403.
+      - traefik.http.routers.komga.rule=Host(`komga.${ADMIN_DOMAIN:-${STREAMING_DOMAIN:?Streaming domain not set}}`)
+      - traefik.http.routers.komga.entrypoints=websecure
+      - traefik.http.routers.komga.tls=true
+      - traefik.http.routers.komga.tls.certresolver=letsencrypt
+      - traefik.http.services.komga.loadbalancer.server.port=25600
+      - traefik.http.middlewares.komga-local-only.ipallowlist.sourcerange=127.0.0.1/32,192.168.0.0/16,10.8.0.0/24,172.16.0.0/12
+      # Deliberately NO `auth` middleware, even though the other admin UIs keep
+      # it: Komga is consumed by OPDS/mobile reader clients and its REST API
+      # uses its own login, which cannot survive an extra HTTP basic-auth
+      # challenge (the client sends its Komga credentials, gets a 401 from
+      # Traefik and never reaches the app). Same rule as Nextcloud; the LAN +
+      # WireGuard allowlist and CrowdSec are the outer controls, Komga's own
+      # login is the authentication.
+      - traefik.http.routers.komga.middlewares=komga-local-only,crowdsec,ratelimit,sec-headers

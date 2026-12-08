@@ -1,0 +1,137 @@
+services:
+  # 14. Home Assistant — home automation hub.
+  # Access: https://homeassistant.${STREAMING_DOMAIN} (labels only, no published
+  #         port, LAN + WireGuard only). State lives on the data drive, never in
+  #         the repo. No `auth` middleware — see the note on the router below.
+  homeassistant:
+    container_name: homeassistant
+    # Pinned to the release `stable` resolves to today, not to `stable` itself
+    # (verified on ghcr 2026-11-28: `stable` and `2026.11.3` share the amd64
+    # digest sha256:fbbd521b…). Home Assistant ships breaking changes every
+    # month and does not support downgrades, so an unattended `stable` jump can
+    # break automations on an ordinary restart. Bump the tag deliberately, read
+    # the release notes first, then run ./start-homelab.sh.
+    image: ghcr.io/home-assistant/home-assistant:2026.11.3
+    restart: unless-stopped
+    # Do NOT set `init: true` here. The official image is built on s6-overlay and
+    # its PID-1 shim refuses to run anywhere else:
+    #   s6-overlay-suexec: fatal: can only run as pid 1
+    # so with tini as PID 1 the container exits 100 and restart-loops forever
+    # (verified 2026-11-28, 11 restarts). s6 supervises every process it starts,
+    # which is what docker-init would otherwise provide. If a stray zombie ever
+    # shows up, fix the integration that leaks it — do not re-add `init:`.
+    environment:
+      # The onboarding wizard asks for the time zone and stores it in
+      # .storage/core.config, but everything logged before that — and every
+      # automation offset — follows the container clock. Defaults to this host's
+      # zone; set TZ in .env only if the host ever moves.
+      - TZ=${TZ:-Europe/Madrid}
+    volumes:
+      # The whole Home Assistant state: configuration.yaml, .storage/ (the
+      # owner account, refresh/long-lived tokens, entity and device registry),
+      # the recorder SQLite database, custom_components and www.
+      # Deliberately OUTSIDE the repo, on the data drive. The image runs as
+      # root, and a root-written ./homeassistant/ inside the checkout is exactly
+      # what once made `git add` fail on the file git-crypt had to encrypt (see
+      # the adguardhome note in docker-compose.home.yml). Being outside the
+      # checkout also means the auth store and the database can never be
+      # committed, so they need neither a .gitignore entry nor git-crypt.
+      # ./start-homelab.sh preflights this path like the Immich upload root: it
+      # must exist and sit on the mounted drive, otherwise Docker would create
+      # it on the root filesystem after an unmounted backup. It must also be
+      # owned by root: cap_drop below removes CAP_DAC_OVERRIDE, so a directory
+      # owned by user kills HA's first write with
+      #   PermissionError: [Errno 13] Permission denied: '/config/.ha_run.lock'
+      # and the container restart-loops (first deploy, 2026-11-28). Override the
+      # path with HOMEASSISTANT_CONFIG_DIR in .env.
+      - ${HOMEASSISTANT_CONFIG_DIR:-/mnt/disk1/homeassistant}:/config
+      # Read-only host clock, so the recorder's timestamps stay aligned even if
+      # the TZ default above is overridden.
+      - /etc/localtime:/etc/localtime:ro
+    networks:
+      - proxy
+    # Upstream's compose example uses `privileged: true` + `network_mode: host`
+    # and mounts /run/dbus; none of that is used here. Everything is reached
+    # through Traefik on proxy_network, and NET_RAW is the single capability
+    # granted because the ping/network integrations (presence detection) open
+    # raw ICMP sockets and fail with EPERM without it. If a later integration
+    # needs another capability — NET_ADMIN for nmap-based device trackers,
+    # SYS_ADMIN plus /run/dbus for Bluetooth — add it deliberately and say why;
+    # do not switch to privileged.
+    security_opt:
+      - no-new-privileges=true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_RAW
+    # Zigbee/Z-Wave radio sticks are the one thing that legitimately needs a host
+    # device. Keep this commented out until such a stick exists: the node *and*
+    # the host group that owns it are both required, otherwise HA sees the
+    # device and cannot open it (`OSError: [Errno 13] Permission denied`).
+    # devices:
+    #   - /dev/ttyACM0:/dev/ttyACM0
+    # group_add:
+    #   - "20"              # dialout on Debian/Ubuntu
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+    # The image ships no HEALTHCHECK (confirmed in its OCI config). python3 is
+    # the one interpreter a Home Assistant image is guaranteed to have — it is
+    # the application — so the probe needs no curl/wget, and http.client does
+    # not raise on 4xx: an answer of any kind below 500 means the web server is
+    # up, while a refused connection or a 5xx does not. start_period covers the
+    # first boot, which creates/hashes .storage and runs the recorder schema.
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import http.client;c=http.client.HTTPConnection('127.0.0.1',8123,timeout=5);c.request('GET','/manifest.json');r=c.getresponse();raise SystemExit(0 if r.status<500 else 1)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+    labels:
+      - traefik.enable=true
+      # Hostname = homeassistant.<STREAMING_DOMAIN> unless HOMEASSISTANT_DOMAIN
+      # is set: a nested default, so no .env entry and no DNS record are
+      # needed — AdGuard rewrites *.<STREAMING_DOMAIN> to this host and DuckDNS
+      # answers every subname with the WAN IP, so the certificate comes from the
+      # existing letsencrypt resolver. It must not be a subdomain of ${DOMAIN}:
+      # only that bare apex is rewritten, so a LAN client would get the WAN IP,
+      # hairpin, and be rejected by the allowlist below with 403 (the
+      # 2026-11-22 outage).
+      - traefik.http.routers.homeassistant.rule=Host(`${HOMEASSISTANT_DOMAIN:-homeassistant.${STREAMING_DOMAIN:?Streaming domain not set}}`)
+      - traefik.http.routers.homeassistant.entrypoints=websecure
+      - traefik.http.routers.homeassistant.tls=true
+      - traefik.http.routers.homeassistant.tls.certresolver=letsencrypt
+      # HA's web UI/API listens on 8123; the WebSocket the frontend opens lives
+      # on /api/websocket of the same port, so no separate router is needed.
+      - traefik.http.services.homeassistant.loadbalancer.server.port=8123
+      - traefik.http.middlewares.homeassistant-local-only.ipallowlist.sourcerange=127.0.0.1/32,192.168.0.0/16,10.8.0.0/24,172.16.0.0/12
+      # NO `auth` middleware, for the same reason Nextcloud, Komga and Stremio's
+      # API router do not carry one: the Home Assistant companion apps (Android
+      # and iOS) cannot answer an HTTP basic-auth challenge, so `auth` in front
+      # of this router makes the app fail to log in at all — a browser would
+      # still work and hide the breakage. HA's own auth is the control here (an
+      # owner account plus refresh tokens in .storage/auth); the LAN/WireGuard
+      # allowlist, CrowdSec, the rate limit and the fact that nothing is
+      # host-published are the perimeter. Do not add `auth` back.
+      # `ratelimit-gui`, not the shared `ratelimit`: a cold frontend load pulls
+      # dozens of JS chunks in a burst and then upgrades /api/websocket, the
+      # same shape that made the shared 20/s bucket answer baobab's noVNC
+      # handshake with 429 (SECURITY.md T6).
+      - traefik.http.routers.homeassistant.middlewares=homeassistant-local-only,crowdsec,ratelimit-gui,sec-headers
+      # Two sec-headers consequences worth knowing before debugging "the button
+      # does nothing": its permissionsPolicy drops geolocation/microphone/camera
+      # for the page (browser Assist voice input needs the microphone), and
+      # frameDeny forbids framing HA inside another page (dashboard-in-dashboard
+      # via an iframe card). Both are browser-only; if either ever matters, give
+      # this router a dedicated headers middleware instead of sec-headers.
+      #
+      # For the HA side: Traefik always sends X-Forwarded-For, and HA answers
+      # every request carrying it with "400: Bad Request" unless the proxy is
+      # trusted, so this is required, not a logging nicety. Since 2026.11 the
+      # setting lives in /config/.storage/http — the YAML `http:` block is
+      # imported once and then ignored, and a staged config is a five-minute
+      # trial — so ./start-homelab.sh writes the stable slot with
+      #   use_x_forwarded_for: true
+      #   trusted_proxies: [172.16.0.0/12]
+      # and tests/status/test_homeassistant.sh asserts it.

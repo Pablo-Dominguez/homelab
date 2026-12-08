@@ -45,7 +45,9 @@ if docker inspect portainer &>/dev/null 2>&1; then
     echo "⚠️  HIGH: Portainer mounts /var/run/docker.sock directly (RW)"
     echo "    → Bypasses socket-proxy entirely"
     echo "    → Grants full Docker API access (= root on host)"
-    echo "    → Mitigation: Ensure port 9000 is firewalled to LAN only (UFW/iptables)"
+    echo "    → Mitigation: port 9000 is NOT published any more; the UI is a"
+    echo "      Traefik router (https://portainer.<DOMAIN>) behind the LAN/WireGuard"
+    echo "      ipallowlist + basic auth + CrowdSec. Never re-add 9000:9000."
     echo "    → Long-term: Evaluate routing through socket-proxy (may break Portainer features)"
   fi
 fi
@@ -62,6 +64,7 @@ fi
 
 echo ""
 echo "=== Recommendations ==="
-echo "1. Add UFW rule: ufw deny from any to any port 9000 (keep LAN access)"
+echo "1. Portainer: no host port any more — keep its Traefik router behind the"
+echo "   ipallowlist + auth chain, and treat Portainer logins as root on this host"
 echo "2. Add UFW rule: ufw deny from any to any port 9090"
 echo "3. Consider adding docker-socket network to portainer (mitigated, not eliminated)"

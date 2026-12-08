@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # test-ip-spoof.sh — Verify X-Forwarded-For spoofing doesn't bypass IP allowlists
 #
-# The forwardedheaders.trustedips in Traefik trusts all RFC1918 IPs,
-# meaning any container on the Docker network can spoof X-Forwarded-For.
+# Traefik's forwardedheaders.trustedips trusts only 127.0.0.1/32 and the Docker
+# bridge range (172.16.0.0/12); LAN clients reach the `mode: host` entrypoints
+# directly, so their X-Forwarded-For is ignored.
 # This test verifies that Fava's IP allowlist is NOT bypassable via spoofing.
 #
 # Usage: ./test-ip-spoof.sh [FAVA_DOMAIN]
@@ -63,7 +64,7 @@ for spoofed_ip in "${SPOOFED_IPS[@]}"; do
         echo "         ⚠️  This only matters if the request originated from outside trustedips."
       elif [[ "$code" == "403" ]]; then
         green "$code — blocked (spoof rejected) ✅"
-        ((PASS++))
+        PASS=$((PASS + 1))
       else
         yellow "$code"
       fi
@@ -72,10 +73,10 @@ for spoofed_ip in "${SPOOFED_IPS[@]}"; do
       # External IPs — should always be blocked
       if [[ "$code" == "403" ]]; then
         green "$code — blocked ✅"
-        ((PASS++))
+        PASS=$((PASS + 1))
       elif [[ "$code" == "200" || "$code" == "401" ]]; then
         red "$code ⚠️ — external IP allowed via spoof! Fava IP allowlist BYPASSED!"
-        ((FAIL++))
+        FAIL=$((FAIL + 1))
       else
         yellow "$code"
       fi

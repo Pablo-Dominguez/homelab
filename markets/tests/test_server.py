@@ -1,0 +1,998 @@
+#!/usr/bin/env python3
+"""Offline behavioural checks for markets/server.py (no upstream calls).
+
+Run from anywhere:  python3 markets/tests/test_server.py
+
+Everything is stdlib: the parsers, the cache and the HTTP handler are exercised
+against fake fetch functions, so this needs neither Docker nor network access.
+It is excluded from the image build (markets/.dockerignore) and is not wired
+into start-homelab.sh; tests/status/test_markets.sh covers the deployed
+container instead.
+"""
+import email.message
+import email.utils
+import json
+import socket
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import server  # noqa: E402
+
+failures = []
+
+
+def check(name, condition, detail=""):
+    if condition:
+        print(f"PASS {name}")
+    else:
+        failures.append(name)
+        print(f"FAIL {name} {detail}")
+
+
+config = server.load_config(server.CONFIG_PATH)
+check("config instruments", len(config.instruments) == 10, str(len(config.instruments)))
+check("config tabs", [t.id for t in config.tabs] == ["portfolio", "markets"])
+check(
+    "every instrument reachable",
+    set(config.instruments)
+    == {item for tab in config.tabs for item in tab.instruments},
+)
+
+BASE_MS = 1794500000000
+check("parse_time ms", server.parse_time(1794500479000) == 1794500479000)
+check("parse_time s", server.parse_time(1794500479) == 1794500479000)
+iso_expected = int(datetime(2026, 11, 21, 22, tzinfo=timezone.utc).timestamp() * 1000)
+check("parse_time iso", server.parse_time("2026-11-21T22:00:00.000Z") == iso_expected)
+check("parse_time too small", server.parse_time(3000) is None)
+check("parse_time none", server.parse_time(None) is None)
+
+points, meta = server.parse_series(
+    {
+        "datetimeTick": [
+            BASE_MS + 3000,
+            BASE_MS + 1000,
+            BASE_MS + 2000,
+            BASE_MS + 2000,
+            None,
+        ],
+        "tick": [3, 1, "2.5", 2.7, 9],
+        "isoCurrency": "EUR",
+    }
+)
+check(
+    "parse_series sorted+deduped",
+    points
+    == [[BASE_MS + 1000, 1.0], [BASE_MS + 2000, 2.7], [BASE_MS + 3000, 3.0]],
+    points,
+)
+check("parse_series meta", meta.get("currency") == "EUR", meta)
+
+merged = server.merge_quote(points, {"last": 4.0, "ts": BASE_MS + 4000})
+check("merge_quote appends newest", merged[-1] == [BASE_MS + 4000, 4.0], merged)
+merged = server.merge_quote(points, {"last": 9.0, "ts": BASE_MS + 3000})
+check("merge_quote overwrites equal ts", merged[-1] == [BASE_MS + 3000, 9.0], merged)
+merged = server.merge_quote(points, {"last": 9.0, "ts": BASE_MS + 500})
+check("merge_quote ignores older", merged[-1] == [BASE_MS + 3000, 3.0], merged)
+
+stats = server.window_stats(
+    [[BASE_MS, 10.0], [BASE_MS + 1000, 12.0], [BASE_MS + 2000, 9.0]]
+)
+check("window_stats", stats["first"] == 10.0 and stats["last"] == 9.0, stats)
+
+down = server.downsample([[i, float(i)] for i in range(1000)], 100)
+check("downsample length", len(down) == 100, len(down))
+check("downsample endpoints", down[0][0] == 0 and down[-1][0] == 999)
+
+quote = server.quote_from_payload(
+    {
+        "last": 25.5,
+        "previousLast": 25.0,
+        "datetimeLast": 1794500479000,
+        "isoCurrency": "EUR",
+        "displayUnit": "EUR",
+    },
+    config.instruments["world"],
+)
+check("quote_from_payload", quote["last"] == 25.5 and quote["change"] == 0.5, quote)
+check("quote_from_payload stale", quote["stale"] is False)
+
+QUOTE = {
+    "last": 100.0,
+    "previousLast": 99.0,
+    "datetimeLast": 1794500479000,
+    "isoCurrency": "EUR",
+    "displayUnit": "EUR",
+}
+HISTORY = {
+    "datetimeTick": [1794400000000, 1794450000000, 1794500000000],
+    "tick": [98.0, 99.5, 100.5],
+    "isoCurrency": "EUR",
+}
+
+
+def fake_fetch_quote(instrument):
+    return server.quote_from_payload(QUOTE, instrument)
+
+
+def fake_fetch_history(instrument, upstream_range):
+    parsed, meta = server.parse_series(HISTORY)
+    return {
+        "id": instrument.id,
+        "points": parsed,
+        "currency": meta.get("currency") or instrument.currency,
+        "unit": meta.get("unit") or instrument.unit_label,
+        "fetched_at": server.now_ms(),
+        "stale": False,
+    }
+
+
+server.fetch_quote = fake_fetch_quote
+server.fetch_history = fake_fetch_history
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    data = server.MarketData(config, server.DiskCache(Path(tmp)))
+    payload, status = data.dashboard("1m")
+    check("dashboard status", status == 200, status)
+    check("dashboard instruments", len(payload["instruments"]) == 10)
+    check("dashboard tabs", len(payload["tabs"]) == 2)
+    world = payload["instruments"]["world"]
+    check("dashboard last", world["last"] == 100.0, world["last"])
+    check("dashboard quote", world["quote"]["change_pct"] is not None, world["quote"])
+    check("dashboard points", len(world["points"]) >= 3, len(world["points"]))
+    check(
+        "an open chart endpoint is served as upstream history",
+        world["points_source"] == "upstream",
+        world["points_source"],
+    )
+    check("dashboard not stale", world["stale"] is False and payload["stale"] is False)
+    health = data.health()
+    check("health ok", health["status"] == "ok" and health["ranges"]["1m"]["cached"])
+    check("cache writable", Path(tmp, "quotes.json").is_file())
+
+    httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.MarketsHandler)
+    httpd.data = data
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    try:
+        with urllib.request.urlopen(base + "/api/healthz") as response:
+            body = json.loads(response.read())
+            check(
+                "GET /api/healthz",
+                response.status == 200 and body["service"] == "markets",
+            )
+            check(
+                "healthz headers",
+                response.headers["Content-Security-Policy"].startswith("default-src"),
+            )
+        with urllib.request.urlopen(base + "/api/dashboard?range=1w") as response:
+            body = json.loads(response.read())
+            check(
+                "GET /api/dashboard",
+                response.status == 200 and body["range"]["key"] == "1w",
+            )
+        with urllib.request.urlopen(base + "/robots.txt") as response:
+            check("GET /robots.txt", b"Disallow: /" in response.read())
+        try:
+            urllib.request.urlopen(base + "/api/dashboard?range=bogus")
+            check("unknown range", False)
+        except urllib.error.HTTPError as exc:
+            check("unknown range", exc.code == 400, exc.code)
+        request = urllib.request.Request(base + "/api/dashboard", data=b"", method="POST")
+        try:
+            urllib.request.urlopen(request)
+            check("POST rejected", False)
+        except urllib.error.HTTPError as exc:
+            check(
+                "POST rejected",
+                exc.code == 405 and exc.headers["Allow"] == "GET, HEAD",
+                exc.code,
+            )
+        try:
+            urllib.request.urlopen(base + "/nope")
+            check("404", False)
+        except urllib.error.HTTPError as exc:
+            check("404", exc.code == 404, exc.code)
+
+        # Request desync: a body on a request we do not read must never be
+        # parsed as the next request on the keep-alive socket. Before the
+        # _drop_body() guard this answered 405 *and* served the smuggled GET.
+        host, port = httpd.server_address[:2]
+        # /robots.txt is the marker: its body ("User-agent: …") never appears in
+        # the dashboard payload, so seeing it means the smuggled request ran.
+        smuggled = b"GET /robots.txt HTTP/1.1\r\nHost: sm\r\n\r\n"
+        for method in (b"POST", b"GET"):
+            payload = (
+                method
+                + b" /api/dashboard HTTP/1.1\r\nHost: x\r\nContent-Length: "
+                + str(len(smuggled)).encode()
+                + b"\r\n\r\n"
+                + smuggled
+            )
+            with socket.create_connection((host, port), timeout=8) as conn:
+                conn.sendall(payload)
+                conn.shutdown(socket.SHUT_WR)
+                raw = b""
+                while True:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    raw += chunk
+            reply = raw.decode("utf-8", "replace")
+            label = method.decode()
+            check(
+                f"{label} with a body: exactly one response",
+                reply.count("HTTP/1.1 ") == 1,
+                reply.count("HTTP/1.1 "),
+            )
+            check(
+                f"{label} with a body: smuggled request not served",
+                "User-agent:" not in reply,
+            )
+            check(
+                f"{label} with a body: Connection: close advertised",
+                "connection: close" in reply.lower(),
+            )
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        data.close()
+
+# ---------------------------------------------------------------------------
+# Rate-limit handling
+# ---------------------------------------------------------------------------
+# Onvista answers HTTP 429 per client IP.  Ten instruments per range, retried
+# 0.6 s later and again on every 5 min dashboard poll, is what keeps the block
+# alive -- so a 429 now closes a per-endpoint gate instead of being retried.
+
+server._UPSTREAM_GATES.reset()
+gate = server.RateLimitGate(60.0, 240.0)
+gate.check()
+check("gate open", gate.remaining() == 0 and gate.state()["rate_limited"] is False)
+applied = gate.block()
+check("gate block applies cooldown", applied == 60.0, applied)
+check("gate remaining", 55.0 <= gate.remaining() <= 60.0, gate.remaining())
+try:
+    gate.check()
+    check("gate check raises while cooling down", False)
+except server.UpstreamError as exc:
+    check(
+        "gate check raises while cooling down",
+        exc.status == 429 and "429" in str(exc) and "60s" in str(exc),
+        (exc.status, str(exc)),
+    )
+check("gate re-block does not escalate", gate.block() == 0.0)
+gate._until = 0.0  # pretend the window expired
+check("gate escalates on the next 429", gate.block() == 120.0)
+gate._until = 0.0
+check("gate escalation is capped", gate.block() == 240.0)
+gate.note_success()
+gate._until = 0.0
+check("gate resets after a success", gate.block() == 60.0)
+
+# A 429 that comes back after every cooldown is not a busy endpoint but one
+# that is closed to this client (Onvista's history API answered every anonymous
+# caller with 429 from 2026-12-04 on), so the count travels to the UI: one block
+# is "rate-limiting", several are "closed rather than busy".
+streak_gates = server.UpstreamGates(("quotes", "series"), 60.0, 240.0)
+check("an open gate reports no blocks", streak_gates.pause_blocks() == 0)
+streak_gates.block("series")
+check(
+    "one block is reported as one",
+    streak_gates.pause_blocks() == 1,
+    streak_gates.pause_blocks(),
+)
+for expected in (2, 3):
+    streak_gates.gate("series")._until = 0.0  # pretend the window expired
+    streak_gates.block("series")
+    check(
+        f"{expected} blocks in a row are counted",
+        streak_gates.pause_blocks() == expected,
+        streak_gates.pause_blocks(),
+    )
+streak_gates.note_success("series")
+check(
+    "a success clears the block count",
+    streak_gates.pause_blocks() == 0,
+    streak_gates.pause_blocks(),
+)
+streak_gates.block_host()
+check(
+    "a host-wide 403 counts as one block",
+    streak_gates.pause_blocks() == 1,
+    streak_gates.pause_blocks(),
+)
+
+floor_gate = server.RateLimitGate(60.0, 3600.0)
+check("Retry-After is a floor", floor_gate.block(300.0) == 300.0)
+
+check(
+    "Retry-After seconds parsed",
+    server._retry_after_seconds({"Retry-After": "120"}) == 120.0,
+)
+_http_date = email.utils.formatdate(time.time() + 90, usegmt=True)
+_parsed_date = server._retry_after_seconds({"Retry-After": _http_date})
+check(
+    "Retry-After HTTP date parsed",
+    _parsed_date is not None and 80.0 <= _parsed_date <= 95.0,
+    _parsed_date,
+)
+check("Retry-After absent", server._retry_after_seconds(None) is None)
+check(
+    "Retry-After garbage",
+    server._retry_after_seconds({"Retry-After": "soon"}) is None,
+)
+
+
+# A rate-limited deployment must serve the cached series, say so once (not per
+# instrument) and must not re-run the fan-out until the cooldown is over.
+server._UPSTREAM_GATES.reset()
+limited_calls = []
+
+
+def limited_fetch_history(instrument, upstream_range):
+    limited_calls.append(instrument.id)
+    # Mirror fetch_json(): the 429 closes the series gate before it surfaces.
+    server._UPSTREAM_GATES.block("series")
+    remaining = server._UPSTREAM_GATES.remaining("series")
+    raise server.UpstreamError(server.RateLimitGate.message(remaining), 429)
+
+
+server.fetch_history = limited_fetch_history
+try:
+    with tempfile.TemporaryDirectory() as tmp:
+        limited = server.MarketData(config, server.DiskCache(Path(tmp)))
+        try:
+            payload, status = limited.dashboard("3m")
+            check("rate-limited dashboard still answers", status == 200, status)
+            check(
+                "rate-limited payload flag",
+                payload["rate_limited"] is True
+                and payload["upstream_retry_in_seconds"] > 800,
+                (payload["rate_limited"], payload["upstream_retry_in_seconds"]),
+            )
+            check(
+                "a throttled endpoint is reported as a 429",
+                payload["rate_limited_status"] == 429,
+                payload["rate_limited_status"],
+            )
+            check(
+                "a single 429 is not reported as a closed endpoint",
+                payload["rate_limited_blocks"] == 1,
+                payload["rate_limited_blocks"],
+            )
+            check(
+                "rate-limited errors are series errors",
+                payload["degraded"] is True
+                and {error["scope"] for error in payload["errors"]} == {"series"}
+                and len(payload["errors"]) == len(config.instruments),
+                (payload["degraded"], len(payload["errors"])),
+            )
+            check(
+                "rate-limited cards stay priced",
+                payload["counts"]["available"] == len(config.instruments),
+                payload["counts"],
+            )
+            health = limited.health()
+            check(
+                "healthz reports the cooldown",
+                health["upstream"]["rate_limited"] is True
+                and health["upstream"]["retry_in_seconds"] > 800,
+                health["upstream"],
+            )
+            check(
+                "only the throttled scope is paused",
+                health["upstream"]["scopes"]["series"]["rate_limited"] is True
+                and health["upstream"]["scopes"]["quotes"]["rate_limited"] is False,
+                health["upstream"]["scopes"],
+            )
+            check(
+                "first load hit the upstream once per instrument",
+                len(limited_calls) == len(config.instruments),
+                len(limited_calls),
+            )
+            limited.dashboard("3m")
+            check(
+                "cooldown load does not hammer the upstream",
+                len(limited_calls) == len(config.instruments),
+                len(limited_calls),
+            )
+        finally:
+            limited.close()
+finally:
+    server.fetch_history = fake_fetch_history
+    server._UPSTREAM_GATES.reset()
+
+
+class FakeUpstream:
+    """Minimal urlopen stand-in that always answers HTTP 429."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def __call__(self, request, timeout=None):
+        self.calls += 1
+        headers = email.message.Message()
+        headers["Retry-After"] = "120"
+        raise urllib.error.HTTPError(
+            getattr(request, "full_url", "https://example.invalid"),
+            429,
+            "Too Many Requests",
+            headers,
+            None,
+        )
+
+
+original_urlopen = server.urllib.request.urlopen
+fake_upstream = FakeUpstream()
+try:
+    server._UPSTREAM_GATES.reset()
+    server.urllib.request.urlopen = fake_upstream
+    try:
+        server.fetch_json("https://example.invalid/history", "series")
+        check("fetch_json raises on 429", False)
+    except server.UpstreamError as exc:
+        check(
+            "fetch_json raises on 429",
+            exc.status == 429 and "429" in str(exc),
+            (exc.status, str(exc)),
+        )
+    check(
+        "fetch_json 429 opens the gate",
+        server._UPSTREAM_GATES.remaining("series") > 60,
+    )
+    check(
+        "fetch_json 429 leaves the other scope alone",
+        server._UPSTREAM_GATES.remaining("quotes") == 0,
+    )
+    check(
+        "fetch_json 429 is not retried", fake_upstream.calls == 1, fake_upstream.calls
+    )
+    try:
+        server.fetch_json("https://example.invalid/history", "series")
+        check("fetch_json fails fast while cooling down", False)
+    except server.UpstreamError as exc:
+        check(
+            "fetch_json fails fast while cooling down",
+            exc.status == 429 and fake_upstream.calls == 1,
+            (exc.status, fake_upstream.calls),
+        )
+finally:
+    server.urllib.request.urlopen = original_urlopen
+
+server._UPSTREAM_GATES.reset()
+server._UPSTREAM_GATES.block("series", 600.0)
+delay_429 = server._retry_delay(
+    [{"id": "world", "message": "HTTP 429", "status": 429}],
+    partial=False,
+    scope="series",
+)
+check("429 snapshot retry follows the cooldown", delay_429 > 800.0, delay_429)
+check(
+    "other failures keep the short retry",
+    server._retry_delay(
+        [{"id": "world", "message": "HTTP 500", "status": 500}],
+        partial=False,
+        scope="series",
+    )
+    == float(server.CACHE_RETRY_AFTER_FAILURE),
+)
+check(
+    "partial failures keep the partial retry",
+    server._retry_delay(
+        [{"id": "world", "message": "timeout"}], partial=True, scope="series"
+    )
+    == float(server.CACHE_RETRY_AFTER_PARTIAL),
+)
+
+
+# A cooldown expiry must cost one probe, not one fan-out.  While worker #1 is
+# inside the rate limiter the others have already passed the first gate check,
+# so fetch_json re-checks after wait(); without that, all ten workers hit an
+# endpoint that is known to be throttled.  This forces the interleaving instead
+# of racing threads: the limiter closes the gate between the two checks.
+server._UPSTREAM_GATES.reset()
+interleave_upstream = FakeUpstream()
+original_limiter = server._RATE_LIMITER
+
+
+class ClosingLimiter(server.RateLimiter):
+    """Closes the series gate from inside wait(), between the two checks."""
+
+    def wait(self, factor: float = 1.0) -> None:
+        server._UPSTREAM_GATES.block("series", 600.0)
+
+
+server._RATE_LIMITER = ClosingLimiter(0.0)
+server.urllib.request.urlopen = interleave_upstream
+try:
+    server.fetch_json("https://example.invalid/history", "series")
+    check("gate closed mid-flight is re-checked", False)
+except server.UpstreamError as exc:
+    check(
+        "gate closed mid-flight is re-checked",
+        exc.status == 429 and interleave_upstream.calls == 0,
+        (exc.status, interleave_upstream.calls),
+    )
+finally:
+    server.urllib.request.urlopen = original_urlopen
+    server._RATE_LIMITER = original_limiter
+    server._UPSTREAM_GATES.reset()
+
+
+# ---------------------------------------------------------------------------
+# Backing off by the numbers
+# ---------------------------------------------------------------------------
+# The published guidance for a 429: never pause less than 15 min, honour
+# Retry-After, add jitter, escalate harder on a 403, slow the steady state back
+# up while recovering, and cache whatever the upstream calls fresh.  Each rule
+# below is pinned to the code that implements it.
+
+check(
+    "429 cooldown has a 15 min floor",
+    server.MIN_RATE_LIMIT_COOLDOWN == 900.0 and server.RATE_LIMIT_COOLDOWN >= 900.0,
+    (server.MIN_RATE_LIMIT_COOLDOWN, server.RATE_LIMIT_COOLDOWN),
+)
+check(
+    "a 403 pause is longer than a 429 pause",
+    server.FORBIDDEN_COOLDOWN > server.RATE_LIMIT_COOLDOWN
+    and server.FORBIDDEN_MAX_COOLDOWN >= server.FORBIDDEN_COOLDOWN,
+    (server.FORBIDDEN_COOLDOWN, server.FORBIDDEN_MAX_COOLDOWN),
+)
+
+jittered = server.RateLimitGate(60.0, 300.0, jitter=0.5, rng=lambda: 1.0)
+check("jitter only lengthens the pause", jittered.block() == 90.0, jittered.remaining())
+capped_jitter = server.RateLimitGate(200.0, 240.0, jitter=1.0, rng=lambda: 1.0)
+check("jitter never exceeds the cap", capped_jitter.block() == 240.0)
+plain_gate = server.RateLimitGate(60.0, 240.0, rng=lambda: 1.0)
+check("no jitter keeps the exact pause", plain_gate.block() == 60.0)
+
+# The recovery slowdown: a reopened quota is not an invitation to refill the
+# fan-out, so the first requests after a block are spaced wider apart.
+paced = server.UpstreamGates(
+    ("quotes", "series"), 60.0, 600.0, slowdown=4.0, recovery=600.0
+)
+check("pace is steady state before any block", paced.pace_factor() == 1.0)
+paced.block("series")
+check("a closed gate alone does not change the pace", paced.pace_factor() == 1.0)
+paced.note_success("series")
+check(
+    "first success after a block slows the pace",
+    paced.pace_factor() == 4.0,
+    paced.pace_factor(),
+)
+paced.reset()
+check("reset drops the recovery window", paced.pace_factor() == 1.0)
+
+widened = server.RateLimiter(10.0)
+widened_start = time.monotonic()
+widened.wait(4.0)
+check(
+    "rate limiter applies the slowdown factor",
+    38.0 <= widened._next_start - widened_start <= 42.0,
+    widened._next_start - widened_start,
+)
+not_faster = server.RateLimiter(10.0)
+not_faster_start = time.monotonic()
+not_faster.wait(0.1)
+check(
+    "rate limiter cannot be sped up",
+    not_faster._next_start - not_faster_start >= 9.0,
+    not_faster._next_start - not_faster_start,
+)
+
+# Cache-Control: max-age is a TTL floor, and no-store/no-cache must never be
+# turned into one (Onvista's own 429 carries no-store).
+check(
+    "max-age parsed",
+    server._cache_max_age({"Cache-Control": "private, max-age=600"}) == 600.0,
+)
+check(
+    "max-age is capped",
+    server._cache_max_age({"Cache-Control": "max-age=99999"})
+    == server.UPSTREAM_MAX_AGE_CAP,
+)
+check(
+    "max-age is case-insensitive",
+    server._cache_max_age({"Cache-Control": "public, Max-Age=120"}) == 120.0,
+)
+check(
+    "no-store is never a hint",
+    server._cache_max_age({"Cache-Control": "no-store, max-age=600"}) is None,
+)
+check(
+    "no-cache is never a hint",
+    server._cache_max_age({"Cache-Control": "no-cache, max-age=600"}) is None,
+)
+check(
+    "max-age=0 is not a hint",
+    server._cache_max_age({"Cache-Control": "max-age=0"}) is None,
+)
+check("garbage max-age", server._cache_max_age({"Cache-Control": "max-age=abc"}) is None)
+check("missing Cache-Control", server._cache_max_age(None) is None)
+
+server._UPSTREAM_CACHE.reset()
+server._UPSTREAM_CACHE.record("quotes", 1800.0)
+check("cache hint recorded", server._UPSTREAM_CACHE.floor("quotes") == 1800.0)
+check(
+    "cache hint is per scope",
+    server._UPSTREAM_CACHE.floor("series") == 0.0
+    and server._UPSTREAM_CACHE.state() == {"quotes": 1800.0},
+)
+server._UPSTREAM_CACHE.record("quotes", None)
+check(
+    "a header-less response clears the hint",
+    server._UPSTREAM_CACHE.floor("quotes") == 0.0,
+)
+
+# A hinted TTL lengthens the snapshot; it never shortens the configured one.
+server._UPSTREAM_CACHE.record("quotes", 1800.0)
+try:
+    with tempfile.TemporaryDirectory() as tmp:
+        hinted = server.MarketData(config, server.DiskCache(Path(tmp)))
+        try:
+            hinted.get_quotes(False)
+            hinted_ttl = hinted._quotes.expires_at - time.monotonic()
+            check(
+                "upstream max-age raises the quote TTL",
+                hinted_ttl > float(server.QUOTE_TTL) + 100.0,
+                hinted_ttl,
+            )
+        finally:
+            hinted.close()
+finally:
+    server._UPSTREAM_CACHE.reset()
+
+
+# A 403 is not a quota on one endpoint: the client itself is refused, so every
+# scope stops (that is the escalation the 429 guidance warns about).
+class FakeStatus:
+    """urlopen stand-in that answers with one HTTP status and headers."""
+
+    def __init__(self, status: int, headers: dict[str, str] | None = None) -> None:
+        self.status = status
+        self.headers = headers or {}
+        self.calls = 0
+
+    def __call__(self, request, timeout=None):
+        self.calls += 1
+        headers = email.message.Message()
+        for key, value in self.headers.items():
+            headers[key] = value
+        raise urllib.error.HTTPError(
+            getattr(request, "full_url", "https://example.invalid"),
+            self.status,
+            f"HTTP {self.status}",
+            headers,
+            None,
+        )
+
+
+server._UPSTREAM_GATES.reset()
+forbidden_upstream = FakeStatus(403)
+server.urllib.request.urlopen = forbidden_upstream
+try:
+    try:
+        server.fetch_json("https://example.invalid/quote", "quotes")
+        check("fetch_json raises on 403", False)
+    except server.UpstreamError as exc:
+        check(
+            "fetch_json raises on 403",
+            exc.status == 403 and "403" in str(exc),
+            (exc.status, str(exc)),
+        )
+    check("403 is not retried", forbidden_upstream.calls == 1, forbidden_upstream.calls)
+    check(
+        "403 pauses every scope",
+        server._UPSTREAM_GATES.closed_scopes() == ["quotes", "series"],
+        server._UPSTREAM_GATES.closed_scopes(),
+    )
+    check(
+        "403 pause is about an hour",
+        server._UPSTREAM_GATES.pause_remaining("series") > 3500.0,
+        server._UPSTREAM_GATES.pause_remaining("series"),
+    )
+    check(
+        "the pause reports itself as a 403",
+        server._UPSTREAM_GATES.pause_status() == 403,
+    )
+    check(
+        "a 403 pause reports one block",
+        server._UPSTREAM_GATES.pause_blocks() == 1,
+        server._UPSTREAM_GATES.pause_blocks(),
+    )
+    check(
+        "healthz exposes the host gate",
+        server._UPSTREAM_GATES.state()["host"]["rate_limited"] is True
+        and server._UPSTREAM_GATES.state()["host"]["status"] == 403,
+        server._UPSTREAM_GATES.state()["host"],
+    )
+    for forbidden_scope in ("quotes", "series"):
+        try:
+            server.fetch_json("https://example.invalid/history", forbidden_scope)
+            check(f"{forbidden_scope} fails fast behind the 403 gate", False)
+        except server.UpstreamError as exc:
+            check(
+                f"{forbidden_scope} fails fast behind the 403 gate",
+                exc.status == 403 and forbidden_upstream.calls == 1,
+                (exc.status, forbidden_upstream.calls),
+            )
+    delay_403 = server._retry_delay(
+        [{"id": "world", "message": "HTTP 403", "status": 403}],
+        partial=False,
+        scope="quotes",
+    )
+    check("403 snapshot retry follows the host cooldown", delay_403 > 3500.0, delay_403)
+
+    # The dashboard behind a closed host gate: every scope reports it, and the
+    # payload says 403 (not 429) so the UI can word it as a refusal.
+    def blocked_fetch_quote(instrument):
+        server._UPSTREAM_GATES.check("quotes")
+        return fake_fetch_quote(instrument)
+
+    def blocked_fetch_history(instrument, upstream_range):
+        server._UPSTREAM_GATES.check("series")
+        return fake_fetch_history(instrument, upstream_range)
+
+    server.fetch_quote = blocked_fetch_quote
+    server.fetch_history = blocked_fetch_history
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            blocked = server.MarketData(config, server.DiskCache(Path(tmp)))
+            try:
+                blocked_payload, blocked_status = blocked.dashboard("1m")
+                check(
+                    "a 403 pauses every scope in the payload",
+                    blocked_payload["rate_limited"] is True
+                    and blocked_payload["rate_limited_status"] == 403
+                    and blocked_payload["rate_limited_scopes"] == ["quotes", "series"],
+                    (
+                        blocked_payload["rate_limited_status"],
+                        blocked_payload["rate_limited_scopes"],
+                    ),
+                )
+                check(
+                    "a 403 is reported per instrument as 403",
+                    bool(blocked_payload["errors"])
+                    and all(
+                        "403" in error["message"]
+                        for error in blocked_payload["errors"]
+                    ),
+                    blocked_payload["errors"][:1],
+                )
+                check(
+                    "a 403 payload carries the block count",
+                    blocked_payload["rate_limited_blocks"] == 1,
+                    blocked_payload["rate_limited_blocks"],
+                )
+                check(
+                    "an empty cache behind a 403 answers 503",
+                    blocked_status == 503
+                    and blocked_payload["counts"]["available"] == 0,
+                    (blocked_status, blocked_payload["counts"]),
+                )
+            finally:
+                blocked.close()
+    finally:
+        server.fetch_quote = fake_fetch_quote
+        server.fetch_history = fake_fetch_history
+finally:
+    server.urllib.request.urlopen = original_urlopen
+    server._UPSTREAM_GATES.reset()
+
+# A 5xx that names a wait is a quota-shaped answer, not something to retry into.
+server._UPSTREAM_GATES.reset()
+patient_upstream = FakeStatus(503, {"Retry-After": "1200"})
+server.urllib.request.urlopen = patient_upstream
+try:
+    try:
+        server.fetch_json("https://example.invalid/history", "series")
+        check("503 with Retry-After stops the scope", False)
+    except server.UpstreamError as exc:
+        check(
+            "503 with Retry-After stops the scope",
+            exc.status == 503 and patient_upstream.calls == 1,
+            (exc.status, patient_upstream.calls),
+        )
+    check(
+        "503 Retry-After becomes the cooldown",
+        server._UPSTREAM_GATES.remaining("series") > 1100.0,
+        server._UPSTREAM_GATES.remaining("series"),
+    )
+    check(
+        "a 503 pause stays inside its scope",
+        server._UPSTREAM_GATES.remaining("quotes") == 0.0,
+    )
+finally:
+    server.urllib.request.urlopen = original_urlopen
+    server._UPSTREAM_GATES.reset()
+
+# Without Retry-After a 5xx keeps the old behaviour: one retry, then give up.
+saved_backoff = server.TRANSIENT_BACKOFF
+server.TRANSIENT_BACKOFF = 0.0
+plain_5xx = FakeStatus(500)
+server.urllib.request.urlopen = plain_5xx
+try:
+    try:
+        server.fetch_json("https://example.invalid/history", "series")
+        check("a bare 5xx is retried once", False)
+    except server.UpstreamError as exc:
+        check(
+            "a bare 5xx is retried once",
+            exc.status == 500 and plain_5xx.calls == 2,
+            (exc.status, plain_5xx.calls),
+        )
+    check(
+        "a bare 5xx does not close the gate",
+        server._UPSTREAM_GATES.remaining("series") == 0.0,
+    )
+finally:
+    server.urllib.request.urlopen = original_urlopen
+    server.TRANSIENT_BACKOFF = saved_backoff
+    server._UPSTREAM_GATES.reset()
+
+
+# ---------------------------------------------------------------------------
+# Recorded chart history.  Onvista answers 429 to anonymous callers on its chart
+# endpoint, so HistoryStore (the samples written on every quote poll) is the
+# only line source left -- these checks cover the store itself and the fallback
+# path the dashboard takes when the upstream series never arrives.
+# ---------------------------------------------------------------------------
+check(
+    "every range declares a sample window",
+    all("seconds" in window for window in server.RANGES.values()),
+    sorted(server.RANGES),
+)
+check(
+    "merge_samples unions and prefers the recorded sample",
+    server.merge_samples([[1, 10.0], [2, 20.0]], [[2, 22.0], [3, 30.0]])
+    == [[1, 10.0], [2, 22.0], [3, 30.0]],
+)
+check("merge_samples keeps an upstream-only line", server.merge_samples([[1, 5.0]], []) == [[1, 5.0]])
+
+with tempfile.TemporaryDirectory() as tmp:
+    store = server.HistoryStore(Path(tmp))
+    check("history store is writable", store.writable is True, store.directory)
+    check("history rejects a path-traversal id", store.path("../etc/passwd") is None)
+    start = server.now_ms() - 600_000
+    check("history append writes a sample", store.append({"world": (start, 100.0)}) == 1)
+    check(
+        "history append skips a repeated instant",
+        store.append({"world": (start, 100.0)}) == 0,
+    )
+    store.append({"world": (start + 300_000, 101.0)})
+    store.append({"world": (start + 600_000, 102.0)})
+    expected = [[start, 100.0], [start + 300_000, 101.0], [start + 600_000, 102.0]]
+    loaded = store.load("world")
+    check("history load returns the samples in order", loaded == expected, loaded)
+    check(
+        "history load honours the window start",
+        store.load("world", start + 300_000) == expected[1:],
+        store.load("world", start + 300_000),
+    )
+    # A container killed mid-write leaves a partial line; that must be skipped
+    # rather than taking every chart down with a JSONDecodeError.
+    (store.directory / "bad.jsonl").write_text(
+        "not json\n{\"t\":%d,\"v\":7}\n" % start, encoding="utf-8"
+    )
+    check("history skips a malformed line", store.load("bad") == [[start, 7.0]], store.load("bad"))
+    stats = store.stats()
+    check(
+        "history stats count files and samples",
+        stats["instruments"] == 2 and stats["samples"] == 4,
+        stats,
+    )
+    check("history stats carry the first sample", isinstance(stats["stored_since"], str), stats)
+
+# Compaction: a week at full resolution, hourly for four months, daily beyond.
+with tempfile.TemporaryDirectory() as tmp:
+    store = server.HistoryStore(Path(tmp))
+    now_s = server.now_ms() / 1000.0
+    stamps = [int((now_s - age) * 1000) for age in range(30 * 86400, 0, -900)]
+    (store.directory / "world.jsonl").write_text(
+        "".join(json.dumps({"t": stamp, "v": 1.0}) + "\n" for stamp in stamps),
+        encoding="utf-8",
+    )
+    before = len(store.load("world"))
+    store.compact(now_s)
+    after = store.load("world")
+    week_ago = (now_s - server.HISTORY_FULL_RESOLUTION) * 1000
+    check("compaction thins the old part", len(after) < before, (before, len(after)))
+    check("compaction keeps the newest sample", after[-1][0] == stamps[-1], after[-1])
+    check(
+        "compaction keeps a week at full resolution",
+        [point[0] for point in after if point[0] >= week_ago]
+        == [stamp for stamp in stamps if stamp >= week_ago],
+        len(after),
+    )
+    older = [point for point in after if point[0] < week_ago]
+    check(
+        "compaction keeps one sample per hour in the older part",
+        len(older) == len({stamp // 3600000 for stamp in stamps if stamp < week_ago}),
+        len(older),
+    )
+
+with tempfile.TemporaryDirectory() as tmp:
+    off = server.HistoryStore(Path(tmp), enabled=False)
+    check("a disabled store writes nothing", off.append({"world": (server.now_ms(), 1.0)}) == 0)
+    check("a disabled store loads nothing", off.load("world") == [])
+    check("a disabled store reports itself", off.stats()["enabled"] is False, off.stats())
+
+# The dashboard has to draw a line from those samples when the chart endpoint is
+# closed: same 429 as 2026-12-04, quotes still answering.
+def closed_history(instrument, upstream_range):
+    raise server.UpstreamError("HTTP 429 (Too many requests)", status=429)
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    server._UPSTREAM_GATES.reset()
+    store = server.HistoryStore(Path(tmp) / "state")
+    recorded = server.now_ms()
+    for age in (900_000, 600_000, 300_000, 0):
+        store.append(
+            {
+                item_id: (recorded - age, 100.0 + age / 100000.0)
+                for item_id in config.instruments
+            }
+        )
+    data = server.MarketData(
+        config, server.DiskCache(Path(tmp) / "cache"), history=store
+    )
+    server.fetch_history = closed_history
+    # fetch_json opens the gate on the first 429; this fake bypasses it, so open
+    # the same gate by hand to reproduce the deployed state.
+    server._UPSTREAM_GATES.block("series", 600.0)
+    try:
+        payload, status = data.dashboard("1w")
+    finally:
+        server.fetch_history = fake_fetch_history
+        server._UPSTREAM_GATES.reset()
+    world = payload["instruments"]["world"]
+    check("a closed chart endpoint still answers 200", status == 200, status)
+    check(
+        "a closed chart endpoint is drawn from the recorded samples",
+        world["points_source"] == "local",
+        world["points_source"],
+    )
+    check(
+        "the recorded line has the samples plus the quote",
+        len(world["points"]) >= 4,
+        len(world["points"]),
+    )
+    check(
+        "the window change is measured on the recorded line",
+        isinstance(world["window"]["change_pct"], (int, float)),
+        world["window"],
+    )
+    check(
+        "the payload reports the recording",
+        payload["history"]["used"] is True
+        and payload["history"]["writable"] is True
+        and payload["history"]["instruments"] == len(config.instruments),
+        payload["history"],
+    )
+    check(
+        "the closed endpoint is still reported as rate-limited",
+        payload["rate_limited"] is True and payload["rate_limited_scopes"] == ["series"],
+        (payload["rate_limited"], payload["rate_limited_scopes"]),
+    )
+    check(
+        "healthz reports the recording too",
+        data.health()["history"]["samples"] >= 4,
+        data.health()["history"],
+    )
+
+
+print()
+if failures:
+    print(f"{len(failures)} FAILURE(S): {failures}")
+    sys.exit(1)
+print("ALL CHECKS PASSED")

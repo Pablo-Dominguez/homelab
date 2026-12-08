@@ -1,0 +1,6 @@
+# stremio builds with `build: .` (repo root) and its Dockerfile only runs
+# apk/RUN instructions — it never COPYs from the build context. Deny the whole
+# context so .env, git-crypt blobs, data dirs and runtime state are never sent
+# to the Docker daemon. The Dockerfile itself is exempt so the build works.
+*
+!Dockerfile

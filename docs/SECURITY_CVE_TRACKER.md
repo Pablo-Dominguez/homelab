@@ -92,7 +92,7 @@ This workflow applies whenever a scan (or manual review) surfaces a HIGH or CRIT
 Add a **cron** entry (run weekly, e.g., Sunday 02:00):
 
 ```cron
-0 2 * * 0 cd /home/user/Documents/projects/homelab && ./scan-vulnerabilities.sh >> /var/log/scan-vulnerabilities.log 2>&1
+0 2 * * 0 cd /home/user/Documents/homelab && ./scan-vulnerabilities.sh >> /var/log/scan-vulnerabilities.log 2>&1
 ```
 
 The script only does the scan and report generation — it does **not** auto-apply changes; the operator reviews the diff and applies the workflow above.

@@ -64,26 +64,31 @@ if [[ -z "$STEP" || "$STEP" == "portainer" ]]; then
   echo "  Status: Portainer mounts /var/run/docker.sock directly (RW)"
   echo "  Risk:   Full Docker API = root on host"
   echo ""
-  echo "  Manual steps required (cannot be automated safely):"
-  echo "  1. Ensure UFW blocks port 9000 from WAN:"
-  echo "     sudo ufw deny 9000/tcp"
-  echo "     sudo ufw allow from 192.168.0.0/16 to any port 9000 proto tcp"
-  echo "  2. Evaluate socket-proxy routing (may break Portainer features)"
-  echo "  3. Ensure Portainer has strong admin password and 2FA if available"
+  echo "  In place (mitigations, 2026-11-22):"
+  echo "    [x] Port 9000 is no longer published — the UI is a Traefik router at"
+  echo "        https://portainer.<DOMAIN> behind portainer-local-only + auth + crowdsec"
+  echo "    [x] 2FA / strong admin password still expected at the Portainer level"
+  echo ""
+  echo "  Still open (cannot be removed without breaking Portainer):"
+  echo "    - Portainer has no way to work through the read-limited socket-proxy,"
+  echo "      so the raw socket mount stays. Anyone who logs in to Portainer is"
+  echo "      root-equivalent on this host — treat its credentials accordingly."
+  echo "    - Keep the dashboard unreachable from the WAN: the Traefik allowlist"
+  echo "      covers that, so do not re-add a \"9000:9000\" port mapping."
   echo ""
 fi
 
 # --- B.2: Gluetun host ports ---
 if [[ -z "$STEP" || "$STEP" == "gluetun-ports" ]]; then
   echo "--- B.2: Gluetun Host Ports (N1, High) ---"
-  echo "  Status: Ports 11470, 9117, 8080 published on host via gluetun"
+  echo "  Status: Ports 11470, 9117 published on host via gluetun"
   echo "  Risk:   Bypass Traefik auth chain"
   echo ""
   action "Add iptables rules to restrict gluetun ports to LAN"
   if confirm "Restrict gluetun ports to LAN via iptables?"; then
     echo "  Run the following as root:"
-    echo "  iptables -A INPUT -i eth0 -p tcp -m multiport --dports 11470,9117,8080 -j DROP"
-    echo "  iptables -A INPUT -s 192.168.0.0/16 -p tcp -m multiport --dports 11470,9117,8080 -j ACCEPT"
+    echo "  iptables -A INPUT -i eth0 -p tcp -m multiport --dports 11470,9117 -j DROP"
+    echo "  iptables -A INPUT -s 192.168.0.0/16 -p tcp -m multiport --dports 11470,9117 -j ACCEPT"
     echo "  (Adjust eth0 to your WAN interface)"
   fi
   echo ""
@@ -91,25 +96,16 @@ fi
 
 # --- B.3: Remove unused ports ---
 if [[ -z "$STEP" || "$STEP" == "unused-ports" ]]; then
-  echo "--- B.3: Remove Unused Admin Ports (N3, N4, Medium) ---"
+  echo "--- B.3: Remove Unused Admin Ports (N3, N4, N6, Medium) — FIXED 2026-11-22 ---"
   echo ""
-  echo "  N3: wg-easy admin UI on port 51821"
-  echo "  N4: AdGuard setup wizard on port 3001"
+  echo "  [x] N3 wg-easy: 51821 no longer published  → https://wg.<DOMAIN>"
+  echo "  [x] N4 AdGuard setup wizard 3001: never published (re-add 3001:3000/tcp"
+  echo "      temporarily only while re-running the wizard)"
+  echo "  [x] N6 Portainer 9000, Komga 8081, AdGuard dashboard 3002: unpublished,"
+  echo "      now Traefik routers with local-only ipallowlist + auth chain"
   echo ""
-  echo "  These can be removed if initial setup is complete."
-  echo "  To remove from docker-compose.vpn.yml (wg-easy):"
-  echo "    Change: - \"51821:51821/tcp\""
-  echo "    To:     # - \"51821:51821/tcp\"  # Admin UI (disabled, use only when needed)"
-  echo ""
-  echo "  To remove from docker-compose.home.yml (AdGuard):"
-  echo "    Change: - \"3001:3000/tcp\""
-  echo "    To:     # - \"3001:3000/tcp\"  # Setup wizard (disabled, setup complete)"
-  action "Comment out port 51821 (wg-easy) and 3001 (AdGuard)"
-  if confirm "Remove these port mappings?"; then
-    if ! $DRY_RUN; then
-      echo "  Please manually edit the compose files (see instructions above)"
-    fi
-  fi
+  echo "  Verify with: cd audit && ./scan-internal-ports.sh"
+  echo "  (it asserts all six ports above are CLOSED on the host)"
   echo ""
 fi
 
@@ -163,14 +159,20 @@ fi
 
 # --- B.7: Price fetcher non-root ---
 if [[ -z "$STEP" || "$STEP" == "price-fetcher" ]]; then
-  echo "--- B.7: Price Fetcher Run as Non-Root (H1, Medium) ---"
-  echo "  Status: price-fetcher runs as root in python:3.11-slim"
-  echo "  Fix:    Add user: \"1000:1000\" and remove chown from command"
+  echo "--- B.7: Price Fetcher Run as Non-Root (H1, Medium) — FIXED 2026-11-22 ---"
+  echo "  Status: price-fetcher runs as uid 1000 (user: \"1000:1000\")"
   echo ""
-  echo "  In docker-compose.services.yml, add:"
-  echo "    user: \"1000:1000\""
-  echo "  And remove '&& chown -R 1000:1000 /app/data/prices.bean' from command"
-  action "Add user directive + remove chown from price-fetcher"
+  echo "  [x] docker-compose.services.yml sets user: \"1000:1000\""
+  echo "  [x] pip installs with --user into HOME=/tmp/price-fetcher (the image's"
+  echo "      /root is unreadable for uid 1000), so the script is called by its"
+  echo "      absolute path: /tmp/price-fetcher/.local/bin/pricehist"
+  echo "  [x] The loop lives in price-fetcher/fetch-prices.sh (bind-mounted"
+  echo "      read-only at /opt/price-fetcher), not in an inline sh -c: a bare"
+  echo "      'pricehist ... > prices.bean' truncated the ledger before the fetch,"
+  echo "      so one upstream 429 left an empty (gitignored) prices.bean. The"
+  echo "      script fetches into a temp file and renames it over prices.bean"
+  echo "      only when every symbol came back."
+  echo "  [x] The chown 1000:1000 step is gone — the process already runs as user"
   echo ""
 fi
 
@@ -186,15 +188,15 @@ if [[ -z "$STEP" || "$STEP" == "pin-tags" ]]; then
   echo ""
 fi
 
-# --- B.9: Baobab re-enable checklist ---
+# --- B.9: Baobab access controls (C4/C5) ---
 if [[ -z "$STEP" || "$STEP" == "baobab" ]]; then
-  echo "--- B.9: Baobab Re-enable Checklist (C5, Pending) ---"
-  echo "  Status: Service commented out in docker-compose.home.yml"
-  echo "  Before re-enabling:"
-  echo "    [ ] Add Traefik labels with auth + crowdsec + sec-headers middlewares"
-  echo "    [ ] Change volume source from /home/user/ to /home/user/Documents/homelab"
-  echo "    [ ] Remove direct ports: mapping (access only via Traefik)"
-  echo "    [ ] Consider ipallowlist middleware"
+  echo "--- B.9: Baobab Access Controls (C4/C5) ---"
+  echo "  Status: Enabled behind Traefik on baobab.\${DOMAIN} (no published port)"
+  echo "  In place:"
+  echo "    [x] Traefik labels: auth + crowdsec + ratelimit-gui + sec-headers + baobab-local-only ipallowlist"
+  echo "    [x] No direct ports: mapping (access only via Traefik)"
+  echo "    [x] WEB_FILE_MANAGER=0 / WEB_TERMINAL=0 set (no-ops in baseimage-gui 4.x, which has no launcher)"
+  echo "    [x] C4 closed: curated read-only home mounts (/storage/home/*); .ssh/.gnupg/.pki/.docker/.config/.local not mounted"
   echo ""
 fi
 

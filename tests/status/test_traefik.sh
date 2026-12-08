@@ -39,7 +39,10 @@ if ! $log_checked; then
     log_skip "Traefik access log not on local disk (remote mode)"
 fi
 
-check_https "https://${DOMAIN}/whoami" "401"
+# The whoami test route was removed with the network-segmentation pass, so no
+# router matches it any more: it must answer 404 (anything else would mean an
+# unauthenticated test backend is still on the edge).
+check_https "https://${DOMAIN}/whoami" "404"
 
 log_info "Testing rate limiting (60 rapid requests)..."
 rate_limited=false

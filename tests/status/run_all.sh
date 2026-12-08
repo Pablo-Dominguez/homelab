@@ -3,21 +3,52 @@
 # Homelab Test Orchestrator — Runs all service tests
 # ============================================================
 # Usage:
-#   bash run_all.sh                         # Run all tests
-#   HOMELAB_HOST=192.168.1.100 bash run_all.sh  # Remote mode
-#   bash run_all.sh --service traefik       # Run only Traefik tests
-#   bash run_all.sh --verbose               # Verbose output
-#   bash run_all.sh -v                      # Same
-#   bash run_all.sh --service fava -v       # Verbose, single service
+#   bash run_all.sh                          # Run all tests
+#   HOMELAB_HOST=192.168.1.100 bash run_all.sh   # Remote mode
+#   bash run_all.sh --service traefik        # Run only Traefik tests
+#   bash run_all.sh --verbose                # Verbose output
+#   bash run_all.sh -v                       # Same
+#   bash run_all.sh --service fava -v        # Verbose, single service
+#   bash run_all.sh --help                   # This text
 #
 # Remote mode (laptop on same LAN):
 #   HOMELAB_HOST=192.168.1.100 bash run_all.sh
 #   → Docker checks are skipped, file checks are skipped,
 #     but network-based checks (HTTP, DNS, ports) still work.
+#
+# Exit status: 0 = every executed test passed, 1 = at least one failed,
+# 2 = bad usage (unknown flag or unknown --service name).
 # ============================================================
 set -o pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# --- Parse arguments (before anything that touches Docker or sudo) ---
+# `--help` and a bad flag must not run _config.sh: detection probes the Docker
+# daemon and, on a host where only root can reach it, can prompt for a password
+# before the user asked for a single test.
+VERBOSE_FLAG=""
+SINGLE_SERVICE=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -v|--verbose) VERBOSE_FLAG="--verbose" ;;
+        --service)
+            # An empty name used to mean "run everything" (the filter compares
+            # against "" and never matches), so a missing value looked like a
+            # successful full run.
+            SINGLE_SERVICE="${2:-}"
+            if [ -z "$SINGLE_SERVICE" ]; then
+                echo "ERROR: --service needs a service name (try --help)." >&2
+                exit 2
+            fi
+            shift ;;
+        -h|--help)
+            awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "${BASH_SOURCE[0]}"
+            exit 0 ;;
+        *) echo "Unknown argument: $1 (try --help)" >&2; exit 2 ;;
+    esac
+    shift
+done
 
 # Source config and run detection
 if [ -f "$SCRIPT_DIR/_config.sh" ]; then
@@ -48,18 +79,6 @@ CYAN='\033[0;36m'
 BOLD='\033[1m'
 NC='\033[0m'
 
-# --- Parse arguments ---
-VERBOSE_FLAG=""
-SINGLE_SERVICE=""
-while [[ $# -gt 0 ]]; do
-    case "$1" in
-        -v|--verbose) VERBOSE_FLAG="--verbose" ;;
-        --service) SINGLE_SERVICE="$2"; shift ;;
-        *) echo "Unknown argument: $1"; exit 1 ;;
-    esac
-    shift
-done
-
 # --- Define all tests in order ---
 # Order: infrastructure first, then VPN, then media, then home/services
 ALL_TESTS=(
@@ -78,9 +97,32 @@ ALL_TESTS=(
     "homepage:Homepage Dashboard"
     "portainer:Portainer"
     "doku:Doku"
+    "homeassistant:Home Assistant"
     "fava:Fava Ledger"
+    "markets:Markets Dashboard"
     "price_fetcher:Price Fetcher"
 )
+
+# Fail fast on a typo instead of silently skipping every test: the loop below
+# filters by exact name, so an unknown name produced an empty run that exited 0.
+if [ -n "$SINGLE_SERVICE" ]; then
+    _service_known=false
+    for _entry in "${ALL_TESTS[@]}"; do
+        if [ "${_entry%%:*}" = "$SINGLE_SERVICE" ]; then
+            _service_known=true
+            break
+        fi
+    done
+    if [ "$_service_known" != "true" ]; then
+        echo "ERROR: unknown service '$SINGLE_SERVICE' (try --help)." >&2
+        echo "Known services: $(printf '%s\n' "${ALL_TESTS[@]}" | cut -d: -f1 | paste -sd' ' -)" >&2
+        exit 2
+    fi
+fi
+
+# Flags handed to each test script (empty when --verbose is absent).
+TEST_ARGS=()
+[ -n "$VERBOSE_FLAG" ] && TEST_ARGS+=("$VERBOSE_FLAG")
 
 # --- Run tests ---
 declare -A RESULTS
@@ -132,7 +174,7 @@ for entry in "${ALL_TESTS[@]}"; do
     echo -e "${BOLD}${BLUE}┌─ ${TEST_LABEL} ──────────────────────────────────────────┐${NC}"
 
     TEST_START=$(date +%s)
-    bash "$TEST_FILE" $VERBOSE_FLAG
+    bash "$TEST_FILE" "${TEST_ARGS[@]}"
     EXIT_CODE=$?
     TEST_END=$(date +%s)
     DURATION=$((TEST_END - TEST_START))

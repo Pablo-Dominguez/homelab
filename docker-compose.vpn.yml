@@ -9,8 +9,17 @@ services:
       TOKEN: "${DUCKDNS_TOKEN:?DuckDNS token not set}"     # Get this from duckdns.org
   # 8. Wireguard
   wg-easy:
-    image: ghcr.io/wg-easy/wg-easy
+    # Pinned to v14 on purpose (SECURITY.md W2/H2). `latest` resolves to the
+    # same digest as `:14` today (sha256:5f26407f…), but v15 is already
+    # published as 15/15.x and would change this stack three ways: every WG_*
+    # variable below is gone in favour of a setup wizard, the reference compose
+    # adds /lib/modules + SYS_MODULE (exactly what W1 removed), and client
+    # state moves to a new on-disk format inside ./wireguard. Read the v15
+    # migration guide before ever bumping this tag.
+    image: ghcr.io/wg-easy/wg-easy:14
     container_name: wg-easy
+    networks:
+      - proxy
     environment:
       # ⚠️ IMPORTANT: This must be your PUBLIC domain so the VPN knows where to connect
       WG_HOST: "${DOMAIN:?Domain not set}"
@@ -18,18 +27,65 @@ services:
       WG_PORT: 51820
       WG_DEFAULT_ADDRESS: "10.8.0.x"
       WG_DEFAULT_DNS: "${LOCAL_DNS_IP}"
+      # Traefik is now the only peer the UI sees, so security events in the
+      # wg-easy log would all carry the Docker gateway's IP. Trusting
+      # X-Forwarded-For from the Docker ranges only mirrors Traefik's own
+      # forwardedheaders.trustedips (SECURITY.md T2); ignored by versions that
+      # do not know the variable.
+      TRUSTED_PROXIES: "172.16.0.0/12"
     volumes:
       - ./wireguard:/etc/wireguard
+    # 51821 (the admin UI) is no longer published: it is routed by Traefik at
+    # https://wg.${ADMIN_DOMAIN}. Only the tunnel itself stays host-published —
+    # WireGuard UDP cannot be proxied by Traefik.
     ports:
       - "51820:51820/udp"   # The VPN Tunnel (Must be open on Router)
-      - "51821:51821/tcp"   # The Admin Web UI (For local setup only)
     restart: unless-stopped
+    # Least privilege, sized to what v14 actually does (src/lib/WireGuard.js):
+    #   * `wg-quick up wg0` + its PostUp iptables/NAT rules  -> NET_ADMIN
+    #   * that same `iptables` is `iptables-legacy` in this image
+    #     (/etc/alternatives/iptables -> /usr/sbin/iptables-legacy), and
+    #     xtables-legacy sends its table queries over an AF_INET SOCK_RAW
+    #     socket -> NET_RAW. Without it `iptables -t nat` fails with
+    #     "can't initialize iptables table `nat': Permission denied (you must
+    #     be root)" even though CapEff=NET_ADMIN, wg-quick then deletes wg0 and
+    #     the container crash-loops. iptables-nft would need NET_ADMIN alone,
+    #     but the image's alternatives pick legacy and the image must not be
+    #     patched at runtime.
+    #   * rewrites ./wireguard/wg0.conf|wg0.json in place    -> DAC_OVERRIDE
+    #     (that directory is user-owned 0700, so in-container root is not the
+    #     owner and needs the cap to traverse it and rewrite the files)
+    # Nothing calls modprobe: creating the wg0 link makes the kernel autoload
+    # wireguard, which is why SYS_MODULE could go (W1). Everything else —
+    # MKNOD, SETUID/SETGID, CHOWN, FOWNER, SYS_CHROOT, … — is gone.
+    cap_drop:
+      - ALL
     cap_add:
       - NET_ADMIN
-      - SYS_MODULE
+      - NET_RAW
+      - DAC_OVERRIDE
+    # The image ships its own HEALTHCHECK (`wg show | grep -q interface`), so
+    # "unhealthy" here means the wg0 interface is down — check `docker logs`.
+    security_opt:
+      - no-new-privileges:true
     sysctls:
       - net.ipv4.ip_forward=1
       - net.ipv4.conf.all.src_valid_mark=1
+    labels:
+      - traefik.enable=true
+      # <name>.${ADMIN_DOMAIN} (defaults to ${STREAMING_DOMAIN}), not ${DOMAIN}:
+      # only the ${STREAMING_DOMAIN} wildcard is rewritten to this host by
+      # AdGuard, so a ${DOMAIN} subdomain hairpins and is answered 403.
+      - traefik.http.routers.wg.rule=Host(`wg.${ADMIN_DOMAIN:-${STREAMING_DOMAIN:?Streaming domain not set}}`)
+      - traefik.http.routers.wg.entrypoints=websecure
+      - traefik.http.routers.wg.tls=true
+      - traefik.http.routers.wg.tls.certresolver=letsencrypt
+      - traefik.http.services.wg.loadbalancer.server.port=51821
+      - traefik.http.middlewares.wg-local-only.ipallowlist.sourcerange=127.0.0.1/32,192.168.0.0/16,10.8.0.0/24,172.16.0.0/12
+      # The admin UI hands out VPN client configs (private keys), so it keeps
+      # the shared basic `auth` on top of wg-easy's own password/2FA. It is a
+      # browser-only surface — no CLI/API client needs to reach it.
+      - traefik.http.routers.wg.middlewares=wg-local-only,auth,crowdsec,ratelimit,sec-headers
   # 9. The "Secret Exit" (Free VPN via Gluetun)
   gluetun:
     image: qmcgaw/gluetun:latest
@@ -38,17 +94,19 @@ services:
       - NET_ADMIN
     networks:
       - proxy
+      # Also on comet-net so Comet can reach Jackett by name at gluetun:9117
+      # (comet itself is no longer on proxy_network).
+      - comet-net
     devices:
       - /dev/net/tun:/dev/net/tun
     volumes:
       - ./windscribe.ovpn:/gluetun/custom.conf:ro
     extra_hosts:
-      - "example.duckdns.org:192.168.1.100"
+      - "${STREAMING_DOMAIN}:192.168.1.100"
     ports:
     #   # --- UPDATED: REPLACED PORT 7000 WITH 9117 AND 3000 ---
       - "11470:11470" # Stremio
       - "9117:9117"   # Jackett Dashboard
-      - "8080:8080"   # Stremio-Jackett Addon
     #   - "8191:8191"   # FlareSolverr
     environment:
       # DOT: off
@@ -62,7 +120,7 @@ services:
       OPENVPN_PASSWORD: ${WINDSCRIBE_OPENVPN_PASSWORD}
 
       FIREWALL_OUTBOUND_SUBNETS: 127.0.0.1/32,172.16.0.0/12,192.168.0.0/16,239.255.255.250/32
-      FIREWALL_INPUT_PORTS: 11470,8080,9117,3000,8191
+      FIREWALL_INPUT_PORTS: 11470,9117,3000,8191
       GLUETUN_FAMILY: ipv4
     restart: always
     labels:
@@ -92,5 +150,12 @@ services:
       - "traefik.http.middlewares.stremio-headers.headers.accessControlMaxAge=100"
       - "traefik.http.middlewares.stremio-headers.headers.addVaryHeader=true"
 
-      # Apply security chain + headers to the API router
-      - "traefik.http.routers.stremio-api.middlewares=crowdsec,ratelimit,sec-headers,auth,stremio-headers"
+      # The player itself fetches from the API router (`<video>`/HLS segments,
+      # /stats.json, /opensubHash, /settings) and those requests cannot send HTTP
+      # basic auth: with `auth` here every playback failed with 401. Restrict by
+      # source IP instead (LAN + WireGuard + Docker), like the other local-only
+      # services. The Web UI router above keeps `auth`.
+      - "traefik.http.middlewares.stremio-api-local-only.ipallowlist.sourcerange=127.0.0.1/32,192.168.0.0/16,10.8.0.0/24,172.16.0.0/12"
+
+      # Apply security chain + headers to the API router (no `auth` — see above)
+      - "traefik.http.routers.stremio-api.middlewares=crowdsec,ratelimit,sec-headers,stremio-api-local-only,stremio-headers"

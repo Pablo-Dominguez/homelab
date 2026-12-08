@@ -51,7 +51,13 @@ fi
 log_info "Checking published ports through gluetun..."
 check_http "http://${HOST_IP}:11470" "200"
 check_port "$HOST_IP" "9117"
-check_port "$HOST_IP" "8080"
+# 8080 (Stremio addon) is no longer published — it must stay closed. Comet
+# reaches the addon inside the VPN namespace, never through the host.
+if nc -z -w5 "$HOST_IP" 8080 2>/dev/null; then
+    log_fail "Port $HOST_IP:8080 is open — it should be unpublished"
+else
+    log_pass "Port $HOST_IP:8080 stays closed (addon not published)"
+fi
 
 log_info "Verifying OpenVPN custom config..."
 if docker_exec gluetun test -f /gluetun/custom.conf 2>/dev/null; then

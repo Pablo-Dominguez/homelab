@@ -85,7 +85,7 @@ if echo "$DECISIONS" | grep -q "$TEST_IP"; then
   echo "$DECISIONS" | grep "$TEST_IP" | while read -r line; do
     echo "    $line"
   done
-  ((DETECTED++))
+  DETECTED=$((DETECTED + 1))
 else
   yellow "  [WARN] No decision found for $TEST_IP"
   echo "    This may be normal if your CrowdSec isn't configured to auto-ban"

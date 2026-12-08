@@ -38,4 +38,30 @@ fi
 log_info "Checking pricehist installation..."
 docker_exec price-fetcher pip show pricehist 2>/dev/null | grep -q 'Name: pricehist' && log_pass "pricehist package installed" || log_skip "pricehist not found"
 
+# The loop must be the script that never truncates prices.bean before a fetch
+# succeeds (Yahoo answers this host with bursts of HTTP 429, and a bare
+# `pricehist ... > prices.bean` leaves an empty -- gitignored, unrecoverable --
+# ledger behind). A container still running the old one-liner says so here.
+log_info "Checking the fetch loop is fetch-prices.sh..."
+fetch_cmd=$(docker_cmd inspect price-fetcher --format '{{json .Config.Cmd}}' 2>/dev/null)
+case "$fetch_cmd" in
+    *fetch-prices.sh*)
+        log_pass "price-fetcher runs /opt/price-fetcher/fetch-prices.sh"
+        ;;
+    "")
+        log_skip "could not read the container command"
+        ;;
+    *)
+        log_fail "price-fetcher still runs the old inline command: $fetch_cmd"
+        ;;
+esac
+
+# A failed fetch now keeps the previous file, so a leftover temp file would mean
+# a cycle died mid-write (a killed container, typically). Worth surfacing.
+if [ -f "$PRICES_FILE" ]; then
+    leftovers=$(ls -A "$(dirname "$PRICES_FILE")" 2>/dev/null | grep -c '^\.prices\.bean\.')
+    [ "$leftovers" -eq 0 ] && log_pass "no stray .prices.bean.* temp files" \
+        || log_fail "$leftovers stray .prices.bean.* temp file(s) left in bean_folder"
+fi
+
 print_summary

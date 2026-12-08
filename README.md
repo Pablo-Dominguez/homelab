@@ -195,6 +195,10 @@ EMAIL=<YOUR_EMAIL>
 
 # ISP/Network setup
 LOCAL_DNS_IP=<LOCAL_SERVER_IP>
+
+# Redis auth for Immich (required — start-homelab.sh refuses to start without it)
+# Generate with: openssl rand -base64 32
+REDIS_PASSWORD=<RANDOM_PASSWORD>
 ```
 
 ### 3.3 Verify DDNS
@@ -318,6 +322,11 @@ CROWDSEC_API_KEY=<CROWDSEC_API_KEY>
 # ==================== WIREGUARD ====================
 # Generate hash: echo -n "YourPassword" | wg-keygen-html --base64
 WG_PASSWORD_HASH=<WIREGUARD_PASSWORD_HASH>
+
+# ==================== REDIS ====================
+# Required: Immich's Redis runs with --requirepass, and start-homelab.sh
+# refuses to start without this. Generate with: openssl rand -base64 32
+REDIS_PASSWORD=<RANDOM_PASSWORD>
 
 # ==================== MEDIA SERVICES ====================
 INDEXER_MANAGER_API_KEY=<JACKETT_API_KEY>
@@ -609,6 +618,205 @@ docker compose restart homepage
 2. Choose "local" or "remote" Docker environment
 3. Browse containers, logs, and configs
 
+### 9.9 Markets Dashboard (Portfolio & Global Indicators)
+
+**Access:** `https://markets.<STREAMING_DOMAIN>` — basic auth, plus a LAN-only
+allowlist like Fava.
+
+A stdlib-only Python service built from `./markets` (no `pip`, no shell): it
+serves `markets/static/` and `/api/dashboard` (with `/api/healthz` for probes),
+pulling quotes and chart series from Onvista. Two tabs come from
+`markets/instruments.json` — **Portfolio** (the index funds, by ISIN) and
+**Markets** (indices, Brent, gold, FX, BTC) — each card showing its change for
+the window selected in the header (`1W … MAX`). The browser refreshes every
+5 minutes and when the tab becomes visible again.
+
+- Reading the charts: every card plots Onvista's own series for that
+  instrument, so the axis carries the real level (a fund's EUR NAV, the index
+  points, USD per barrel) rather than a rebased percentage. Onvista's ranges are
+  trailing windows — `M1` is four weeks, not a calendar month — and a series
+  starts at the first tick *at or after* the cut-off, so the card's percentage
+  is measured between the first and the last point of the line. The footer says
+  which span that is (`5Y +21.90 % · since Aug 21, 2025`) and the hover title
+  spells out both dates and the number of days covered. Three consequences are
+  expected, not bugs: (1) the two iShares *S* share classes only launched on
+  2025-08-21, so `world` and `em` have ~15 months of history and their `5Y`/
+  `MAX` charts stop at the launch — the suffix names that date; (2) a fund NAV
+  is published a day late, so the Portfolio cards trail the indices by a
+  trading day (the `as of …` stamp shows it) and their `1W` window is Mon–Fri;
+  (3) a window change can differ by 1–4 pp from the fund's published 1Y
+  performance, because Onvista's `Y1` series begins on the first trading day
+  *after* the anniversary and drops that gap's move (e.g. `nasdaq` `1Y +5.32 %`
+  on the card vs `performance1YearPct` +9.11 %).
+
+- When Onvista's chart endpoint is **closed** (see the two 429 shapes below), a
+  card is drawn from the history this service records itself: every successful
+  quote poll appends one `[time, price]` sample per instrument to
+  `/state/history/<id>.jsonl`, and the line is built from those samples as soon
+  as two of them fall inside the selected window. The card then carries a
+  `local history` chip and the banner says since when it has been recording, so
+  a self-recorded line is never mistaken for Onvista's series (`points_source` in
+  `/api/dashboard`: `upstream` / `local` / `none`). Samples are keyed by the
+  quote's own timestamp, so a closed market cannot append the same instant
+  twice; the files are compacted once a day (7 days at full resolution, hourly
+  up to 120 days, daily beyond — ~5k samples per instrument per year). Recording
+  is best-effort by design: an unwritable directory turns it off
+  (`history.writable=false`) instead of failing the service, and the charts then
+  fall back to whatever the upstream still answers.
+- Nothing to configure: `MARKETS_DOMAIN` is optional with the nested default
+  `markets.${STREAMING_DOMAIN}`, so the hostname is labels-only — no `.env`
+  entry, no DuckDNS record and no published port. AdGuard's
+  `*.<STREAMING_DOMAIN>` rewrite and the existing `letsencrypt` resolver are
+  enough. `MARKETS_STATE_DIR` is optional the same way (default
+  `/mnt/disk1/markets`).
+- One directory on disk, and it is not the repo: the recorded history lives in
+  `${MARKETS_STATE_DIR:-/mnt/disk1/markets}` (bind-mounted at `/state`, on the
+  data drive next to Immich's uploads) because it has to survive a restart —
+  the upstream *responses* stay in the tmpfs
+  (`MARKETS_CACHE_DIR=/tmp/markets-cache`) since the root filesystem is
+  read-only. Create it once, as the uid the container runs as:
+  `sudo install -d -o 10001 -g 10001 -m 750 /mnt/disk1/markets`
+  (`./start-homelab.sh` warns if it is missing or owned by someone else, and
+  `docker compose … up` would otherwise leave a root-owned directory behind).
+- Backing off is deliberate, for the same reason Onvista throttles per IP: an
+  HTTP 429 pauses **only** the throttled endpoint for at least 15 min (doubling
+  on repeats, `Retry-After` honoured as a floor, ~10 % jitter so nothing probes
+  in lockstep), an HTTP 403 pauses **everything** for an hour (that status means
+  the client is refused, not that one endpoint is busy), request starts stay 4×
+  wider apart for 10 min after a cooldown expires, and a response's
+  `Cache-Control: max-age` raises that scope's TTL (up to 30 min) so bytes
+  Onvista already calls fresh are not re-fetched. Nothing is retried into a
+  named wait: a 5xx that carries `Retry-After` stops the endpoint just like a
+  429. Knobs: `MARKETS_RATE_LIMIT_*`, `MARKETS_FORBIDDEN_*`,
+  `MARKETS_UPSTREAM_MAX_AGE_CAP`, `MARKETS_UPSTREAM_MIN_INTERVAL`,
+  `MARKETS_UPSTREAM_WORKERS` and `MARKETS_TRANSIENT_BACKOFF`, all listed by
+  `python markets/server.py --help`.
+- Not every 429 is a quota, and the two shapes need different answers (checked
+  2026-12-06). A **refused request** comes from Onvista's edge: `quote` answered
+  `429` for a `Python-urllib`/curl `User-Agent` and `200` for a browser one from
+  the same IP in the same second, so the fix is the request shape (the client
+  sends a Chrome UA + `Referer`, and `Referer` turns out not to matter). A
+  **closed endpoint** answers every caller with the app-shaped
+  `429 {"errorMessage":"Too many requests","statusCode":429,"errorCode":1500}`
+  body: on 2026-12-04 `simple_chart_history` — and `chart_history`/
+  `eod_history` — went that way for anonymous clients, and on 2026-12-06 it was
+  still closed for every range, with and without `Referer`/`X-ov-token`/
+  cookies, over HTTP/2 and HTTP/1.1, from three independent networks (this host,
+  the editor's fetch tool, `r.jina.ai`), while `quote`/`quotes`/
+  `performance_values`/`times_and_sales` answered `200` and every price card kept
+  updating. Nothing local clears that: not waiting, not a restart (it only drops
+  the tmpfs chart cache) and not a different egress IP — routing the fetches
+  through Gluetun would collect the same 429 from another address, because it is
+  the endpoint that is closed, not a per-IP bucket. The charts therefore stop
+  being empty because of this service: they are drawn from the samples it records
+  itself (see the recording bullet above), and only the *backfill* — anything
+  older than the first recorded sample — is missing until Onvista reopens the
+  endpoint or the series source changes. What the back-off buys is
+  cheapness: 900 s doubling to 4 h is a few probes a day instead of a fan-out
+  every 5 minutes, and `rate_limited_blocks` in `/api/dashboard` lets the banner
+  say "rate-limiting … next attempt in about N min" for a single 429 but
+  "closed rather than busy — cannot be cleared from this dashboard" from three
+  on, so a dead upstream stops looking like a local fault.
+- Listed on the Homepage dashboard next to Fava (`homepage/config/services.yaml`
+  — git-crypt protected, so edit only with the repo unlocked, then
+  `docker restart homepage`: link edits are not picked up otherwise). It is a
+  plain link plus the `markets` container, exactly like the other tiles.
+- Deploying/updating: `./start-homelab.sh` builds it during `up`, so the first
+  start needs no separate build step — but `up` only builds when the image is
+  missing, so **after editing `markets/` you must rebuild explicitly**. A bare
+  `sudo docker compose build markets` fails with
+  `no configuration file provided: not found` — the repo has **no** root
+  `compose.yaml`, the stack is only the 9 split files merged in order. Either use
+  the script, or repeat the `-f` list by hand:
+  `sudo docker compose -f docker-compose.base.yml -f docker-compose.proxy.yml -f docker-compose.vpn.yml -f docker-compose.media.yml -f docker-compose.home.yml -f docker-compose.services.yml -f docker-compose.immich.yml -f docker-compose.nextcloud.yml -f docker-compose.homeassistant.yml build markets`
+  (then `… up -d markets`, or `… up -d --build markets` in one go), and finish
+  with `bash tests/status/test_markets.sh`.
+- No request bodies: the handler never reads one, so anything carrying
+  `Content-Length`/`Transfer-Encoding` is answered with `Connection: close`
+  instead of leaving the bytes on the keep-alive socket (`_drop_body()`;
+  keep-alive request desync, `SECURITY.md` M1, pinned by the raw-socket checks in
+  the offline suite).
+- Troubleshooting: `curl -u <user>:<pass> https://markets.<STREAMING_DOMAIN>/api/healthz`
+  reports `ok`/`degraded`, the age of the quote cache, and the state of each
+  range's series cache. `degraded` means Onvista answered badly within the last
+  15 minutes; the UI keeps showing the cached values ("stale") instead of
+  failing. `upstream.scopes.{quotes,series}` carries each endpoint's status,
+  cooldown and `consecutive_blocks`, `upstream.host` the 403 gate and
+  `upstream.cache_max_age` the TTL floor in force: `series` paused with a high
+  block count while `quotes` shows `errors: 0` is the signature of an endpoint
+  Onvista shut to anonymous callers, not of anything this stack can fix. The
+  `history` block is the recording's own state: `writable: false` means
+  `${MARKETS_STATE_DIR}` is missing or not owned by uid 10001 (fix the directory,
+  then restart the container), `samples`/`instruments` how much is on disk and
+  `stored_since` the oldest sample — a `1y`/`max` chart cannot show more than
+  from that date.
+- Offline checks: `python3 markets/tests/test_server.py` exercises the parsers,
+  the downsample/cache logic and the HTTP handler (404/405/400, security
+  headers) against fake fetch functions — no network and no Docker needed. It is
+  excluded from the image; the deployed cost is covered by
+  `tests/status/test_markets.sh`.
+
+### 9.10 Home Assistant (Home Automation)
+
+- Nothing to configure: the service is defined in
+  `docker-compose.homeassistant.yml` with labels only. The hostname is
+  `homeassistant.${STREAMING_DOMAIN}` — `HOMEASSISTANT_DOMAIN` is an optional
+  override with a nested default, so no `.env` entry is needed (AdGuard already
+  rewrites `*.<STREAMING_DOMAIN>` to this host and the existing `letsencrypt`
+  resolver issues the certificate).
+- State lives **outside the repo**: `${HOMEASSISTANT_CONFIG_DIR:-/mnt/disk1/homeassistant}`
+  → `/config`. Set `HOMEASSISTANT_CONFIG_DIR` in `.env` to move it; the path must
+  be absolute, **owned by root** and already exist on a mounted drive
+  (`sudo mkdir -p /mnt/disk1/homeassistant && sudo chown -R 0:0 /mnt/disk1/homeassistant`),
+  which `./start-homelab.sh` preflights — it refuses to start otherwise, so an
+  unmounted drive cannot make Docker create the directory on the root
+  filesystem. The owner matters: the container has `cap_drop: ALL` (no
+  `CAP_DAC_OVERRIDE`), so a directory created as `user` makes HA abort with
+  `PermissionError: [Errno 13] Permission denied: '/config/.ha_run.lock'` and
+  restart-loop. Do not point it into the checkout — the container runs as root,
+  so an in-repo directory becomes root-owned (the AdGuard problem) and would put
+  HA's auth store and database on a git path that git-crypt does not cover.
+- **`http:` YAML is dead as of 2026.11**, and this deployment does not rely on it.
+  HA imports the YAML block **once** into `/config/.storage/http` and then obeys
+  only that store; a config staged there is a five-minute *trial* that
+  auto-reverts (and restarts HA) unless it is promoted in
+  Settings → System → Network. `./start-homelab.sh` therefore owns the store in
+  its preflight: it promotes a pending trial if there is one, otherwise adds
+  `use_x_forwarded_for: true` + `trusted_proxies: [172.16.0.0/12]` to the
+  **stable** slot (stopping the container first — HA would otherwise rewrite the
+  file from memory). That block is mandatory, not cosmetic: Traefik always sends
+  `X-Forwarded-For`, and without it HA answers **every** proxied request with
+  `400: Bad Request` (the router, `/api/` and the WebSocket all break; the log
+  says *"not set-up for reverse proxies"*). With it HA also logs the real client
+  address instead of Traefik's bridge address. Change those values later through
+  Settings → System → Network, not in `configuration.yaml` — an `http:` block
+  there only produces a `yaml_still_present_after_migration` repair.
+- First boot: open `https://homeassistant.<STREAMING_DOMAIN>` (LAN or WireGuard
+  only — a WAN client gets `403` from the allowlist), create the owner account,
+  then pair the companion apps. There is no Traefik basic auth **on purpose**: the
+  iOS/Android apps cannot answer a basic-auth challenge, so `auth` would break
+  them while the browser kept working.
+- The image is **pinned** (`2026.11.3`, the release `stable` resolved to on
+  2026-11-28) because HA ships breaking changes every month and cannot be
+  downgraded: bump it deliberately, read the release notes, then
+  `./start-homelab.sh` (a new `-f` file means the generated
+  `docker-compose.full.yml` has to be regenerated too — the script does that).
+- Hardening: `cap_drop: ALL` + `NET_RAW` only, `no-new-privileges`,
+  memory `1G`, no published port, not privileged and not `network_mode: host`.
+  Do **not** add `init: true`: the image is s6-overlay based and its PID-1 shim
+  aborts with `s6-overlay-suexec: fatal: can only run as pid 1` (exit `100`,
+  restart loop) as soon as docker-init owns PID 1 — the first deploy hit exactly
+  that; s6 supervises what it starts. A Zigbee/Z-Wave USB stick is the only
+  expected change (`devices:` + `group_add: "20"`), and it must be uncommented
+  in the compose file.
+- Known limits: `sec-headers` disables geolocation/microphone (browser Assist
+  voice input will not work) and forbids iframes, and `ratelimit-gui` — not the
+  shared `ratelimit` — is required so the cold frontend burst and the
+  `/api/websocket` upgrade are not answered `429`.
+- Verify with `bash tests/status/test_homeassistant.sh` (container health, no
+  published ports, hardening, router `200`, `/api/` `401` without a
+  `WWW-Authenticate` challenge, WebSocket `101`, state outside the repo, TLS).
+
 ---
 
 ## Step 10: Accessing Services
@@ -725,6 +933,8 @@ git-crypt unlock  # Requires your git-crypt key
 | **Doku** | Web UI reachable, **no public Traefik exposure**, Docker socket + data mounted read-only |
 | **Fava** | **Unauthorized access blocked (401)**, IP allowlist verified (4 ranges), **full middleware chain audit** (fava-local-only, auth, sec-headers, crowdsec), TLS cert, bean files present |
 | **Price Fetcher** | Prices file updated within 25h, correct file ownership, valid Beancount format, expected fund tickers present |
+| **Markets** | **Unauthorized access blocked (401)** at the router and `/api/*`, read-only rootfs + `cap_drop: ALL` + `no-new-privileges`, tmpfs-only cache, `/api/healthz` window map, unknown range answered `400`, Chart.js bundle served |
+| **Home Assistant** | Container healthy, **no published ports**, hardening (`cap_drop: ALL` + `NET_RAW`, `no-new-privileges`, not privileged, memory limit), **no `docker-init` and PID 1 is the image's own s6 `/init`**, router redirects/reachable, `/manifest.json` answered, `/api/` answered `401` **without** a basic-auth challenge, **`use_x_forwarded_for` + `trusted_proxies` in the stable slot of `.storage/http`** (a proxied request is answered `400` without it), WebSocket `/api/websocket` answered `101` over `--http1.1` (the `ratelimit-gui` proof), state directory outside the repo and root-owned, `configuration.yaml` present, TLS cert |
 
 ### Security-Focused Tests
 
@@ -888,8 +1098,10 @@ This repo includes a full security posture documented in three files:
 | File | Purpose |
 |------|---------|
 | [`SECURITY.md`](SECURITY.md) | Living security report — findings, mitigations, and scorecard (25 tracked items) |
-| [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md) | Point-in-time audit (2026-07-25): service exposure, auth, remediation plan |
-| [`SECURITY_CVE_TRACKER.md`](SECURITY_CVE_TRACKER.md) | CVE register + scan history + remediation workflow |
+| [`docs/SECURITY_AUDIT.md`](docs/SECURITY_AUDIT.md) | Point-in-time audit (2026-10-19): service exposure, auth, remediation plan |
+| [`docs/SECURITY_CVE_TRACKER.md`](docs/SECURITY_CVE_TRACKER.md) | CVE register + scan history + remediation workflow |
+
+Historical/one-off reports (not maintained) live in [`docs/`](docs/README.md): `AUDIT_REPORT.md`, `VPN_PRIVACY_AUDIT.md`.
 
 ### Vulnerability Scanning
 
@@ -906,14 +1118,14 @@ Run a periodic CVE scan of all container images (Trivy by default, Grype support
 ./scan-vulnerabilities.sh -s grype
 ```
 
-The scan writes `vulnerabilities-report.txt` and you should append new HIGH/CRITICAL findings to `SECURITY_CVE_TRACKER.md` per the remediation workflow there.
+The scan writes `vulnerabilities-report.txt` and you should append new HIGH/CRITICAL findings to `docs/SECURITY_CVE_TRACKER.md` per the remediation workflow there.
 
 ### Recommended cron
 
 Weekly scan (e.g., Sunday 02:00):
 
 ```cron
-0 2 * * 0 cd /home/user/Documents/projects/homelab && ./scan-vulnerabilities.sh >> /var/log/scan-vulnerabilities.log 2>&1
+0 2 * * 0 cd /home/user/Documents/homelab && ./scan-vulnerabilities.sh >> /var/log/scan-vulnerabilities.log 2>&1
 ```
 
 ### Authentication Posture (as of 2026-07-25)
@@ -928,8 +1140,9 @@ All Traefik-exposed routers now enforce the centralized middleware chain `crowds
 | `stremio-api` | Stremio Streaming API | Basic Auth |
 | `comet` | Comet addon | Basic Auth |
 | `fava` | Beancount/Fava | Basic Auth + IP Allowlist |
+| `markets` | Portfolio & Markets dashboard | Basic Auth + IP Allowlist |
 
-> ⚠️ **Remaining open items:** gluetun host ports (9117/11470/8080), AdGuard 3001, wg-easy 51821, Traefik dashboard IP allowlist, `forwardedheaders.trustedips` scope. See `SECURITY_AUDIT.md §5`.
+> ⚠️ **Remaining open items:** gluetun host ports (9117/11470/8080), AdGuard 3001, wg-easy 51821, Traefik dashboard IP allowlist, `forwardedheaders.trustedips` scope. See `docs/SECURITY_AUDIT.md §5`.
 
 ---
 

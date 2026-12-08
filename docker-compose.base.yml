@@ -3,6 +3,19 @@ networks:
     name: proxy_network
   docker-socket:
     internal: true
+  # Photo library DB/Redis. internal:true => no gateway off the host and no
+  # published ports; only immich-server is attached alongside them, so a
+  # compromise of any other edge service cannot reach Postgres or Redis.
+  backend-immich:
+    internal: true
+  # Nextcloud DB/Redis, same reasoning as backend-immich.
+  backend-nextcloud:
+    internal: true
+  # Dedicated edge for comet — the only internet-facing service without a
+  # Traefik IP allowlist. It is shared only with traefik (routing) and gluetun
+  # (Jackett at :9117), so comet cannot reach fava/baobab/immich/nextcloud,
+  # the admin UIs, or either backend.
+  comet-net:
 
 # volumes:
 #   # Add any shared volumes, e.g., if you have more

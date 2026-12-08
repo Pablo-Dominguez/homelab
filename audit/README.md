@@ -74,7 +74,7 @@ Addresses the 11 open findings from `SECURITY.md`. Runs in dry-run mode by defau
 
 ### Track C — VPN Privacy / ISP Leak Verification 🔐
 
-Verifies that all media/torrent traffic is hidden from your ISP. Services using `network_mode: service:gluetun`: stremio, jackett, flaresolverr, comet.
+Verifies that all media/torrent traffic is hidden from your ISP. Services using `network_mode: service:gluetun`: stremio, jackett, flaresolverr. (`comet` runs on `proxy_network` and only queries Jackett via `gluetun:9117`; the torrents themselves are fetched by the Stremio server inside the VPN.)
 
 | Script | Purpose |
 |--------|---------|
@@ -134,10 +134,10 @@ Maps all exposed ports and verifies access control.
 | File | Purpose |
 |------|---------|
 | `../vulnerabilities-report.txt` | Latest CVE scan output (Track A) |
-| `../SECURITY_CVE_TRACKER.md` | Persistent CVE register + scan history |
+| `../docs/SECURITY_CVE_TRACKER.md` | Persistent CVE register + scan history |
 | `../SECURITY.md` | Overall security posture scorecard |
-| `../SECURITY_AUDIT.md` | Detailed exposure analysis |
-| `../VPN_PRIVACY_AUDIT.md` | Dedicated ISP privacy findings |
+| `../docs/SECURITY_AUDIT.md` | Detailed exposure analysis |
+| `../docs/VPN_PRIVACY_AUDIT.md` | Dedicated ISP privacy findings |
 
 ---
 
@@ -187,8 +187,8 @@ Maps all exposed ports and verifies access control.
 
 ```cron
 # Weekly CVE scan (Sunday 02:00)
-0 2 * * 0 cd /home/user/Documents/projects/homelab && ./audit/cve-scan.sh >> /var/log/homelab-cve-scan.log 2>&1
+0 2 * * 0 cd /home/user/Documents/homelab && ./audit/cve-scan.sh >> /var/log/homelab-cve-scan.log 2>&1
 
 # Daily VPN IP verification (06:00)
-0 6 * * * cd /home/user/Documents/projects/homelab && ./audit/verify-vpn-ip.sh >> /var/log/homelab-vpn-check.log 2>&1
+0 6 * * * cd /home/user/Documents/homelab && ./audit/verify-vpn-ip.sh >> /var/log/homelab-vpn-check.log 2>&1
 ```

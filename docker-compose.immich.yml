@@ -1,0 +1,138 @@
+# Immich — Self-hosted photo and video management
+# ---------------------------------------------------------------------------
+# Photo library path: ${IMMICH_UPLOAD_LOCATION} (defaults to /mnt/disk1/immich)
+#   This is the upload ROOT: Immich creates library/, upload/, thumbs/,
+#   encoded-video/, profile/ and backups/ inside it.
+# Existing collections: /mnt/disk1/external_libraries via /mnt/external (RO)
+# Access: https://${IMMICH_DOMAIN}  (host-based sub-subdomain — e.g. photos.example.duckdns.org)
+#         LAN + WireGuard only, same strict chain as Fava
+# ---------------------------------------------------------------------------
+services:
+  immich-server:
+    container_name: immich-server
+    image: ghcr.io/immich-app/immich-server:release
+    restart: unless-stopped
+    volumes:
+      - ${IMMICH_UPLOAD_LOCATION:-/mnt/disk1/immich}:/usr/src/app/upload
+      - /etc/localtime:/etc/localtime:ro
+      # Pre-existing photo collections, indexed in place as Immich External
+      # Libraries. Read-only so Immich can never move or rename the originals,
+      # and deliberately scoped so the upload root, DB dumps and the desktop
+      # trash folder are NOT exposed.
+      # The trailing :ro is load-bearing - without it Docker mounts the
+      # collection read-write and Immich's sidecar/trash cleanup can delete
+      # originals in place.
+      - /mnt/disk1/external_libraries:/mnt/external:ro
+    environment:
+      DB_HOSTNAME: immich-postgres
+      DB_USERNAME: postgres
+      DB_PASSWORD: ${IMMICH_DB_PASSWORD:?Immich DB password not set}
+      DB_DATABASE_NAME: immich
+      REDIS_HOSTNAME: immich-redis
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Redis password not set}
+    networks:
+      - proxy
+      # Reach the DB/Redis over the internal backend; proxy stays for Traefik
+      # routing and outbound internet access.
+      - backend-immich
+    depends_on:
+      immich-postgres:
+        condition: service_healthy
+      immich-redis:
+        condition: service_healthy
+    labels:
+      - traefik.enable=true
+      # Route over the edge network only — see the same label on nextcloud-app:
+      # with two networks attached, the Docker provider can otherwise choose the
+      # internal backend-immich IP, which Docker isolation DROPs (30s dial
+      # timeout -> 504 once the auth middleware has let a request through).
+      - traefik.docker.network=proxy_network
+      - traefik.http.routers.immich.rule=Host(`${IMMICH_DOMAIN:?Immich domain not set}`)
+      - traefik.http.routers.immich.entrypoints=websecure
+      - traefik.http.routers.immich.tls=true
+      - traefik.http.routers.immich.tls.certresolver=letsencrypt
+      - traefik.http.services.immich.loadbalancer.server.port=2283
+      # IP allowlist: LAN + WireGuard VPN + Docker networks only
+      - traefik.http.middlewares.immich-local-only.ipallowlist.sourcerange=127.0.0.1/32,192.168.0.0/16,10.8.0.0/24,172.16.0.0/12
+      # Same strict security chain as Fava
+      - traefik.http.routers.immich.middlewares=immich-local-only,auth,sec-headers,crowdsec
+    deploy:
+      resources:
+        limits:
+          # The API and microservices workers share this cap; they both peak
+          # well above 1G while the geodata import and thumbnail/transcode
+          # jobs run, so keep headroom above the old 1G ceiling.
+          memory: 2G
+
+  immich-machine-learning:
+    container_name: immich-machine-learning
+    image: ghcr.io/immich-app/immich-machine-learning:release
+    restart: unless-stopped
+    volumes:
+      - ./immich-data/model-cache:/cache
+    environment:
+      MACHINE_LEARNING_CACHE_FOLDER: /cache
+    networks:
+      - proxy
+    # --- GPU passthrough (optional — uncomment if AMD GPU available on target host) ---
+    # devices:
+    #   - /dev/dri:/dev/dri
+    #   - /dev/kfd:/dev/kfd
+    # group_add:
+    #   - "44"   # video
+    #   - "992"  # render
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+
+  immich-postgres:
+    container_name: immich-postgres
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    volumes:
+      - ./immich-data/postgres:/var/lib/postgresql/data
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${IMMICH_DB_PASSWORD:?Immich DB password not set}
+      POSTGRES_DB: immich
+    networks:
+      - backend-immich
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d immich"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          # Immich's docs: "if Docker resource limits are used, the Postgres
+          # database requires at least 2GB of RAM". 256M was too small to build
+          # the geodata_places trigram indexes at boot: the backend got
+          # OOM-killed mid-index-build, which rolled the import back and sent
+          # immich-server into a restart loop (CONNECTION_CLOSED -> metadata
+          # service init failed -> "Killing api process").
+          memory: 2G
+
+  immich-redis:
+    container_name: immich-redis
+    image: redis:7-alpine
+    restart: unless-stopped
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Redis password not set}
+    # Require auth even on the internal-only network: the password is the
+    # second gate if network membership ever changes.
+    command: ["sh", "-c", "exec redis-server --requirepass \"$$REDIS_PASSWORD\""]
+    networks:
+      - backend-immich
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 128M

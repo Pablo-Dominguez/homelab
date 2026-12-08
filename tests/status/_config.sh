@@ -5,12 +5,22 @@
 # Override these in your shell or create a tests/status/.env file.
 # ============================================================
 
+# --- Guard: a library, not a program ---------------------------------------
+# Executing this file prints the detected mode and exits 0, which reads like a
+# passing test run. It is only meaningful when sourced by run_all.sh or a
+# test_*.sh.
+if [ -n "${BASH_VERSION:-}" ] && [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  echo "ERROR: tests/status/_config.sh is a library, not a program — it must be sourced." >&2
+  echo "       Run the suite instead: bash tests/status/run_all.sh [--service NAME] [-v]" >&2
+  exit 2
+fi
+
 # The homelab host IP or hostname (required for remote testing)
 # If empty, tests assume they're running ON the homelab host.
 HOMELAB_HOST="${HOMELAB_HOST:-}"
 
 # SSH user for remote docker commands (default: current user)
-HOMELAB_SSH_USER="${HOMELAB_SSH_USER:-$USER}"
+HOMELAB_SSH_USER="${HOMELAB_SSH_USER:-${USER:-$(id -un)}}"
 
 # Docker host override (e.g. ssh://user@192.168.1.100 or tcp://192.168.1.100:2375)
 # If set, docker commands use this instead of the local socket.
@@ -37,6 +47,8 @@ _CONFIG_NC='\033[0m'
 
 # Figure out if we're on the homelab host or a remote machine.
 detect_run_mode() {
+    local -a _detect_cmd
+    local _docker_access
     # If any SKIP_* is explicitly set by the user, respect it
     if [ "${SKIP_CONTAINER_CHECKS}" = "1" ] || [ "${SKIP_DOCKER_CHECKS}" = "1" ]; then
         REMOTE_MODE=1
@@ -44,25 +56,28 @@ detect_run_mode() {
         return
     fi
 
-    # Determine which docker command works (plain or sudo)
-    _detect_docker="docker"
-    if ! docker ps --format '{{.Names}}' > /dev/null 2>&1; then
-        if sudo -n docker ps --format '{{.Names}}' > /dev/null 2>&1; then
-            _detect_docker="sudo docker"
-        else
-            # sudo -n also failed — try sudo anyway (may prompt for password)
-            _detect_docker="sudo docker"
-        fi
+    # Determine which docker command works *without prompting*. Detection runs
+    # for every test invocation (and before any output), so it must never block
+    # on a password prompt: only `sudo -n` is attempted here. If that fails,
+    # _helpers.sh warns and switches to `sudo docker` for the actual checks.
+    _detect_cmd=(docker)
+    _docker_access=false
+    if docker ps --format '{{.Names}}' > /dev/null 2>&1; then
+        _docker_access=true
+    elif sudo -n docker ps --format '{{.Names}}' > /dev/null 2>&1; then
+        _detect_cmd=(sudo docker)
+        _docker_access=true
     fi
 
     # Try local docker
-    if $_detect_docker ps --format '{{.Names}}' 2>/dev/null | grep -qE 'traefik|adguardhome|portainer'; then
+    if [ "$_docker_access" = "true" ] &&
+        "${_detect_cmd[@]}" ps --format '{{.Names}}' 2>/dev/null | grep -qE 'traefik|adguardhome|portainer'; then
         REMOTE_MODE=0
         NETWORK_ONLY=0
         REMOTE_DOCKER=""
         REMOTE_FS=""
         # If we needed sudo for detection, export the flag for docker_cmd
-        if [ "$_detect_docker" = "sudo docker" ]; then
+        if [ "${_detect_cmd[0]}" = "sudo" ]; then
             export _USE_SUDO=true
         fi
         export REMOTE_MODE NETWORK_ONLY REMOTE_DOCKER REMOTE_FS _USE_SUDO
@@ -101,7 +116,10 @@ detect_run_mode() {
     # Default: assume local
     REMOTE_MODE=0
     NETWORK_ONLY=0
-    export REMOTE_MODE NETWORK_ONLY
+    # Docker could not be probed as this user (plain and `sudo -n` both failed),
+    # so print_run_mode must not claim a local daemon was detected.
+    _DOCKER_ASSUMED=1
+    export REMOTE_MODE NETWORK_ONLY _DOCKER_ASSUMED
 }
 
 # Print a human-readable summary of the detected mode.
@@ -119,6 +137,9 @@ print_run_mode() {
         else
             echo -e "${_CONFIG_BLUE}[INFO]${_CONFIG_NC}  Remote mode via ${REMOTE_DOCKER:-DOCKER_HOST}"
         fi
+    elif [ "${_DOCKER_ASSUMED:-}" = "1" ]; then
+        echo -e "${_CONFIG_BLUE}[INFO]${_CONFIG_NC}  Assumed local host — Docker not reachable as ${USER:-$(id -un)}"
+        echo -e "${_CONFIG_BLUE}[INFO]${_CONFIG_NC}    → docker checks will use 'sudo docker' (may prompt once)"
     else
         echo -e "${_CONFIG_GREEN}[INFO]${_CONFIG_NC}  Running on homelab host (local Docker detected)"
     fi
@@ -127,7 +148,9 @@ print_run_mode() {
 
 # docker_cmd: runs docker on the correct host
 docker_cmd() {
-    if [ -n "$REMOTE_DOCKER" ]; then
+    if [ "${_USE_SUDO:-false}" = "true" ]; then
+        sudo docker "$@"
+    elif [ -n "$REMOTE_DOCKER" ]; then
         $REMOTE_DOCKER docker "$@"
     else
         docker "$@"
