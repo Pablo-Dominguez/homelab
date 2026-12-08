@@ -91,7 +91,7 @@ services:
     container_name: price-fetcher
     image: python:3.11-slim
     # Runs as the host user (SECURITY.md H1). The job only needs to write
-    # prices.bean into ./bean_folder, which user already owns; as root the
+    # prices.bean into ./bean_folder, which uid 1000 already owns; as root the
     # container could rewrite any ledger entry it is mounted over.
     # pip therefore installs into $HOME (--user) instead of system-wide, and
     # HOME is redirected to /tmp because the image's /root is unreadable for

@@ -464,7 +464,7 @@ fi
 #    adguard/work as the container user. docker-compose.home.yml runs it as uid
 #    1000 because AdGuard saves through renameio — temp file in the same
 #    directory, chmod 0600, rename — so as root every save produced a brand-new
-#    root:root 0600 config that git, running as user, could not even open;
+#    root:root 0600 config that git, running as uid 1000, could not even open;
 #    chowning it by hand was undone by the next save. A root-owned file left over
 #    from an earlier root run is now unreadable for uid 1000 instead, which makes
 #    AdGuard abort while parsing its config — and with :53 published that means

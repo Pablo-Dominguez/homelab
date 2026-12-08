@@ -16,8 +16,9 @@ _Last reviewed: 2026-12-08_
 
 ## Publication gate — 2026-12-08
 
-This repository is prepared for public release (redaction pass dated
-2026-12-08). This section records what that required, and what a reader should
+This repository is prepared for public release (redaction pass and history
+rewrite dated 2026-12-08). This section records what that required, and what a
+reader should
 **not** conclude from it: the report below is the security posture of the
 *deployed host*, and publishing the code does not harden it.
 
@@ -40,19 +41,58 @@ This repository is prepared for public release (redaction pass dated
   are `$HOME`/`HOMELAB_HOME_DIR`. The real values survive only inside the
   git-crypt-protected files, which is where they belong.
 
-**Residual risk that publishing makes permanent**
+**History rewrite — executed 2026-12-08**
 
-The *history* still contains the real identifiers: they sat in unencrypted docs
-and scripts before the redaction (measured 2026-12-08 across all blobs — 580
-with the LAN address, 83 with the WAN address, 80 with the DuckDNS names, 1013
-with the home path, 14 with a client device name). They are identifiers, not
-credentials. Two honest options, and until one is executed they should be
-treated as public:
+The committed *tree* was clean after the redaction; the *history* was not. The
+identifiers were still in plaintext blobs from before it, and a blob scan also
+turned up two real credential **hashes**, so the history was rewritten with four
+`git filter-repo` passes. Every ref now has new SHAs and `main`/`dev` were
+force-pushed, so any other checkout must be re-cloned (or `reset --hard`ed).
 
-| Option | Effect |
-|---|---|
-| **Purge with `git filter-repo --replace-text`** (recommended) | rewrites every commit, so `main` and `dev` get new SHAs and every other checkout must be re-cloned or force-reset |
-| Accept | the WAN address is dynamic (it has changed at least once) and the DuckDNS records are free to delete or rotate at any time; the LAN address is RFC1918, so the exposure is a name, not access |
+| Pass | Rule | Effect |
+|---|---|---|
+| 1 | `--replace-text` + `--replace-message`: addresses, DuckDNS/DDNS names, home path, account name, device name, CV filename | identifiers → the placeholders below |
+| 2 | `--filename-callback`: `…-cv.pdf` → `cv.pdf` | a **path** matched as well; `--replace-text` only rewrites contents |
+| 3 | bcrypt (`$$2a$$…`) and the WireGuard public key literals | `WG_PASSWORD_HASH` → `$$2y$$REDACTED`, peer key → `<REDACTED_WG_PUBLIC_KEY>` |
+| 4 | APR1 (`$apr1$…`) | Traefik basic-auth hashes → `$$apr1$$REDACTED` |
+
+Placeholders, matching what the working tree already used: the LAN address →
+`192.168.1.100`, the WAN address → `203.0.113.10` (RFC 5737 TEST-NET-3), every
+DuckDNS name → `example.ddns.net` (with the same `stremio.`/`beans.` subdomain
+shapes the docs already used), the private indexer's name → `jackett.example`,
+the WireGuard client's device name → `client1`, the host home directory →
+`/home/user`, and the account name → `user`. The original literals are
+deliberately **not** repeated here: a document that lists what was redacted
+re-publishes it.
+
+**Two real credentials were in that history, which is why this was not
+optional**: an APR1 hash byte-identical to the one in the live `.env`
+(`TRAEFIK_BASIC_AUTH_USERS` — the HTTP basic-auth password guarding Portainer,
+AdGuard, wg-easy, Fava, markets and baobab) and the wg-easy `WG_PASSWORD_HASH`.
+Neither ever left this machine (the repository was private), but both should be
+treated as disclosed and **rotated before flipping visibility**.
+
+Verification after the rewrite (2026-12-08): across every reachable object —
+blobs **and** tree entries — and every commit message, the LAN/WAN addresses,
+DuckDNS/DDNS names, home path, device name, CV name, PEM/OpenVPN headers, bcrypt
+and APR1 hashes all return **zero** hits; the only UUID-shaped strings left
+outside git-crypt ciphertext are the zero placeholder in `env.example`. The
+pre-rewrite state is kept outside the repo as a bundle
+(`${XDG_STATE_HOME:-$HOME/.local/state}/homelab/pre-filter-backup/`, mode `600`)
+— a secret-bearing artifact, to be deleted once the rewrite is verified.
+
+Three traps worth keeping:
+
+- `--replace-text` matches file **contents only**; a name that sits in a *path*
+  needs `--filename-callback`.
+- **Python `re` has no POSIX character classes.** A rule written
+  `[^[:space:]"',<>]` is parsed as a class that ends at the first `]`, so it
+  matched nothing at all — the first purge pass reported success while every
+  APR1 hash survived. Spell the class out: `[^ \t\r\n"',<>]`.
+- The *scans* used `grep` (POSIX ERE, where `[[:space:]]` is fine), so detection
+  was right while the matching rule was wrong. After a purge, verify token
+  **fingerprints and lengths** (`sha256sum` of the matched token), never the
+  count of a substring the replacement itself also contains.
 
 **The five open ⚠️ items do not block publication**, and none of them concerns
 this repository's contents:
@@ -142,7 +182,7 @@ publishing changed none of them.
 
 | # | Finding | Severity | Status | Recommendation |
 |---|---------|----------|--------|----------------|
-| H1 | **`price-fetcher`** ran as root inside `python:3.11-slim`, wrote to the financial data folder, then `chown`ed the file | Medium | ✅ Fixed | Now `user: "1000:1000"` with `HOME=/tmp/price-fetcher` and `pip install --user` (the image's `/root` is unreadable for uid 1000), invoking `pricehist` by absolute path; the `chown` step is gone because the process already writes as uid 1000. It can only touch what user can |
+| H1 | **`price-fetcher`** ran as root inside `python:3.11-slim`, wrote to the financial data folder, then `chown`ed the file | Medium | ✅ Fixed | Now `user: "1000:1000"` with `HOME=/tmp/price-fetcher` and `pip install --user` (the image's `/root` is unreadable for uid 1000), invoking `pricehist` by absolute path; the `chown` step is gone because the process already writes as uid 1000. It can only touch what uid 1000 can |
 | H2 | Several services still pull floating tags: `portainer/portainer-ce:latest`, `gotson/komga:latest`, `ghcr.io/flaresolverr/flaresolverr:latest`, `qmcgaw/gluetun:latest`, `ghcr.io/gethomepage/homepage:latest`, `amerkurev/doku:latest`, `g0ldyy/comet:latest`, `lscr.io/linuxserver/jackett:latest`, the untagged `adguard/adguardhome`, `linuxserver/duckdns`, `yegle/fava`, the floating `python:3.11-slim` base of `price-fetcher`/`markets` and Immich's `:release` | Low | ⚠️ Open | Pin to specific tags or SHA digests to prevent silent upgrades introducing regressions or CVEs. Pinned so far (2026-12-08): `traefik:v3.7.13`, `crowdsecurity/crowdsec:v1.8.1`, `tecnativa/docker-socket-proxy:v0.5.0`, `ghcr.io/wg-easy/wg-easy:14` (v15 removes every `WG_*` variable — read its migration guide before bumping), `ghcr.io/home-assistant/home-assistant:2026.11.3` (HA ships breaking changes monthly and supports no downgrade), `nextcloud:35-apache`, `postgres:16-alpine`, `redis:7-alpine`, `pgvector/pgvector:pg17`. `markets` adds no *new* scanned ref: it has only `build:` (so `audit/lib-images.sh` `derive_images` skips it) and its base image is already covered because `price-fetcher` names the same tag |
 | H3 | `stremio-server` runs as root inside the container (volume mounted to `/root/.stremio-server`) | Low | 🔵 Accepted | Upstream image limitation; mitigated by VPN network isolation via `gluetun` |
 | H4 | **No `.dockerignore`** — the `stremio` build context (`build: .`) was the whole repo, including the decrypted `.env`, data dirs and git-crypt blobs | Medium | ✅ Fixed | Added `.dockerignore` that denies the entire context (`*` + `!Dockerfile`). The Dockerfile only runs `apk`/`RUN` and never `COPY`s, so nothing is lost |
