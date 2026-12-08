@@ -136,9 +136,16 @@ check "a good fetch replaces prices.bean" "$([ "$lines" -eq 8 ] && echo 1 || ech
 check "a good fetch writes every symbol" \
     "$([ "$(grep -Ec 'price (MSCIG|VSC|VEU|EMIM)' "$data/prices.bean")" -eq 8 ] && echo 1 || echo 0)" \
     "$(grep -Ec 'price (MSCIG|VSC|VEU|EMIM)' "$data/prices.bean")"
-check "a good fetch preserves the mode" \
-    "$([ "$(stat -c %a "$data/prices.bean")" = 600 ] && echo 1 || echo 0)" \
-    "$(stat -c %a "$data/prices.bean")"
+# A previous 0600 file keeps its bits plus the other-read bit the dashboard needs
+# (uid 10001 across the bind mount), so this asserts that bit, not a literal 644.
+# `case` rather than arithmetic: a shell reads a leading 0 as octal.
+mode=$(stat -c %a "$data/prices.bean")
+case "$mode" in
+    *[4567]) ledger_readable=1 ;;
+    *) ledger_readable=0 ;;
+esac
+check "a good fetch makes prices.bean readable for the dashboard" \
+    "$ledger_readable" "$mode"
 check "a good fetch leaves no temp file" \
     "$([ -z "$(ls -A "$data" | grep -v '^prices\.bean$')" ] && echo 1 || echo 0)" \
     "$(ls -A "$data")"

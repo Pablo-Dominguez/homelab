@@ -12,6 +12,7 @@ container instead.
 import email.message
 import email.utils
 import json
+import os
 import socket
 import sys
 import tempfile
@@ -1469,6 +1470,33 @@ with tempfile.TemporaryDirectory() as tmp:
         "a missing ledger is not an error",
         server.LedgerSeries(Path(tmp) / "absent.bean").stats()["available"] is False,
     )
+    # A ledger this process cannot read used to be indistinguishable from a
+    # missing one: price-fetcher writes prices.bean as uid 1000 and the container
+    # reads it as uid 10001, so an owner-only mode (mktemp's 0600, which the
+    # writer preserved) produced available=false with nothing explaining it.
+    if os.geteuid() != 0:
+        unreadable = Path(tmp) / "unreadable.bean"
+        unreadable.write_text("2026-03-03 price MSCIG 10.0 EUR\n", encoding="utf-8")
+        unreadable.chmod(0o000)
+        try:
+            blocked = server.LedgerSeries(unreadable)
+            blocked_stats = blocked.stats()
+            check(
+                "an unreadable ledger says why it is empty",
+                blocked_stats["available"] is False
+                and isinstance(blocked_stats["error"], str)
+                and "unreadable.bean" in blocked_stats["error"],
+                blocked_stats,
+            )
+            unreadable.chmod(0o644)
+            again = blocked.stats()
+            check(
+                "the error clears once the ledger is readable",
+                again["available"] is True and again["error"] is None,
+                again,
+            )
+        finally:
+            unreadable.chmod(0o644)
 
 check(
     "the fund ledger is its own source name",

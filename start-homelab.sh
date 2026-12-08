@@ -485,6 +485,26 @@ elif [ ! -e "$MARKETS_LEDGER" ]; then
     echo "         samples until price-fetcher writes the file." >&2
   fi
 fi
+# The markets container runs as uid 10001 and reads that file across a read-only
+# bind mount, while price-fetcher writes it as uid 1000. An owner-only mode is
+# therefore invisible history: history.ledger.available=false, every fund chart
+# back to Onvista's sparse anchors, and nothing in the dashboard explaining it
+# (that is exactly what happened on 2026-12-08 -- the file was 0600, because
+# mktemp creates 0600 and the writer preserved the existing mode). The third
+# triad's read bit is what matters here; report it rather than chmodding a file
+# price-fetcher owns.
+if [ -s "$MARKETS_LEDGER" ]; then
+  ledger_mode=$(stat -c %a -- "$MARKETS_LEDGER" 2>/dev/null || echo "")
+  case "$ledger_mode" in
+    "" | *[4567]) ;;
+    *)
+      echo "WARNING: $MARKETS_LEDGER is mode ${ledger_mode}: the markets container" >&2
+      echo "         (uid 10001) cannot read it, so the fund charts fall back to" >&2
+      echo "         Onvista's anchors. Make it world-readable:" >&2
+      echo "           chmod o+r $MARKETS_LEDGER" >&2
+      ;;
+  esac
+fi
 
 # 6. AdGuard Home writes adguard/conf/AdGuardHome.yaml and everything under
 #    adguard/work as the container user. docker-compose.home.yml runs it as uid

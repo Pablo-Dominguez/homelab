@@ -600,20 +600,33 @@ class LedgerSeries:
         self._lock = threading.Lock()
         self._key: tuple[int, int] | None = None
         self._symbols: dict[str, list[list[float]]] = {}
+        # Why the last read produced nothing, surfaced in ``stats()``.  The
+        # container runs as uid 10001 while price-fetcher writes the file as uid
+        # 1000, so an owner-only mode (``mktemp``'s 0600, which the writer used to
+        # preserve) made the file unreadable here -- indistinguishable from a
+        # missing one, and the dashboard silently dropped to Onvista's anchors
+        # with no reason anywhere (2026-12-08).  ``None`` means "read fine".
+        self._error: str | None = None
+
+    def _reset(self, error: str | None = None) -> dict[str, list[list[float]]]:
+        with self._lock:
+            self._key = None
+            self._symbols = {}
+            self._error = error
+        return {}
 
     def _load(self) -> dict[str, list[list[float]]]:
         try:
             info = self.path.stat()
-        except OSError:
-            with self._lock:
-                self._key = None
-                self._symbols = {}
-            return {}
+        except FileNotFoundError:
+            # A fresh clone has no ledger until price-fetcher's first run, and
+            # that is not a failure worth reporting.
+            return self._reset()
+        except OSError as exc:
+            LOG.warning("could not stat ledger %s: %s", self.path, exc)
+            return self._reset(f"cannot stat {self.path}: {exc}")
         if not info.st_size:
-            with self._lock:
-                self._key = None
-                self._symbols = {}
-            return {}
+            return self._reset()
         key = (info.st_mtime_ns, info.st_size)
         with self._lock:
             if self._key == key:
@@ -629,7 +642,7 @@ class LedgerSeries:
                     table.setdefault(symbol, {})[timestamp] = value
         except OSError as exc:
             LOG.warning("could not read ledger %s: %s", self.path, exc)
-            return {}
+            return self._reset(f"cannot read {self.path}: {exc}")
         symbols = {
             symbol: [[stamp, values[stamp]] for stamp in sorted(values)]
             for symbol, values in table.items()
@@ -637,6 +650,7 @@ class LedgerSeries:
         with self._lock:
             self._key = key
             self._symbols = symbols
+            self._error = None
         return symbols
 
     def points(self, symbol: str, since_ms: int | None = None) -> list[list[float]]:
@@ -657,6 +671,7 @@ class LedgerSeries:
         return {
             "path": str(self.path),
             "available": bool(symbols),
+            "error": self._error,
             "symbols": sorted(symbols),
             "instruments": len(symbols),
             "points": len(stamps),
