@@ -1,0 +1,56 @@
+---
+import Icon from '../../components/Icon.astro';
+import BaseLayout from '../../layouts/BaseLayout.astro';
+
+/**
+ * Landing page for a form post that succeeded without JavaScript.
+ * The contact service redirects here (see FORM_SUCCESS_PATH), so the visitor gets a real
+ * confirmation instead of relying on a script reading a query flag.
+ */
+const nextSteps = [
+  'I read the message myself — no assistants, no autoresponders.',
+  'If it needs a reply, you get one within one working day.',
+  'Anything unclear, or want to add detail? Send a second message from the contact page.',
+];
+---
+
+<BaseLayout title="Message sent" description="Your message is on its way." noindex>
+  <section class="mx-auto flex max-w-xl flex-col items-center text-center">
+    <span
+      class="grid size-14 place-items-center rounded-xl border border-brand/25 bg-brand/8 text-brand"
+    >
+      <Icon name="check" class="size-7" />
+    </span>
+
+    <p class="eyebrow mt-6">Message sent</p>
+    <h1 class="mt-3 font-display text-4xl font-semibold tracking-tight sm:text-5xl">
+      Thanks — it is <span class="accent-text">on its way</span>
+    </h1>
+    <p class="mt-5 text-[1.02rem] leading-relaxed text-ink-soft">
+      Your message reached the server. I read every enquiry myself, and reply within one working day if a
+      reply is needed.
+    </p>
+
+    <div class="panel glass mt-8 w-full p-6 text-left">
+      <p class="eyebrow">What follows</p>
+      <ul class="mt-4 space-y-3 text-sm text-ink-soft">
+        {
+          nextSteps.map((step) => (
+            <li class="flex gap-2.5">
+              <Icon name="check" class="mt-0.5 size-4 shrink-0 text-brand" />
+              <span>{step}</span>
+            </li>
+          ))
+        }
+      </ul>
+    </div>
+
+    <div class="mt-8 flex flex-wrap items-center justify-center gap-3">
+      <a href="/" class="btn btn-primary">
+        Back to the site
+        <Icon name="arrow-right" class="size-4" />
+      </a>
+      <a href="/blog" class="btn btn-ghost">Read the blog</a>
+    </div>
+  </section>
+</BaseLayout>

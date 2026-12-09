@@ -172,7 +172,7 @@ if [[ -z "$STEP" || "$STEP" == "price-fetcher" ]]; then
   echo "      so one upstream 429 left an empty (gitignored) prices.bean. The"
   echo "      script fetches into a temp file and renames it over prices.bean"
   echo "      only when every symbol came back."
-  echo "  [x] The chown 1000:1000 step is gone — the process already runs as user"
+  echo "  [x] The chown 1000:1000 step is gone — the process already runs as uid 1000"
   echo ""
 fi
 

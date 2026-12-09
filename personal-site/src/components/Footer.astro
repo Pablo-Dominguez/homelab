@@ -1,0 +1,82 @@
+---
+import { site } from '../config/site';
+import Icon from './Icon.astro';
+import SocialLinks from './SocialLinks.astro';
+
+const year = new Date().getFullYear();
+---
+
+<footer class="relative mt-24 border-t border-line/70">
+  <div class="mx-auto w-full max-w-6xl px-5 py-14 sm:px-8">
+    <div class="grid gap-10 md:grid-cols-[1.4fr_1fr_1fr]">
+      <div>
+        <a href="/" class="inline-flex items-center gap-2.5" aria-label={`${site.fullName} — home`}>
+          <span
+            class="grid size-9 place-items-center rounded-lg bg-ink text-sm font-semibold text-canvas"
+            aria-hidden="true">{site.name.slice(0, 1)}</span
+          >
+          <span class="font-display text-lg font-semibold tracking-tight">
+            {site.name}<span class="text-brand">.</span>
+          </span>
+        </a>
+        <p class="mt-4 max-w-sm text-sm leading-relaxed text-ink-muted">
+          {site.role} based in {site.location}. Building AI and data systems that stay boring in
+          production, running the homelab this site lives on, and writing about the process.
+        </p>
+        <SocialLinks class="mt-6" />
+      </div>
+
+      <nav aria-label="Footer" class="text-sm">
+        <h2 class="eyebrow">Explore</h2>
+        <ul class="mt-4 space-y-2.5">
+          {
+            site.nav.map((item) => (
+              <li>
+                <a href={item.href} class="text-ink-soft transition-colors hover:text-brand">
+                  {item.label}
+                </a>
+              </li>
+            ))
+          }
+          <li>
+            <a href="/projects/homelab-stack" class="text-ink-soft transition-colors hover:text-brand">
+              The homelab
+            </a>
+          </li>
+        </ul>
+      </nav>
+
+      <div class="text-sm">
+        <h2 class="eyebrow">Elsewhere</h2>
+        <ul class="mt-4 space-y-2.5">
+          {
+            site.socials
+              .filter((social) => social.href.startsWith('http'))
+              .map((social) => (
+                <li>
+                  <a
+                    href={social.href}
+                    target="_blank"
+                    rel="me noopener noreferrer"
+                    class="inline-flex items-center gap-1.5 text-ink-soft transition-colors hover:text-brand"
+                  >
+                    {social.label}
+                    <Icon name="arrow-up-right" class="size-3 opacity-60" />
+                  </a>
+                </li>
+              ))
+          }
+        </ul>
+      </div>
+    </div>
+
+    <div
+      class="mt-12 flex flex-col gap-3 border-t border-line/70 pt-6 text-xs text-ink-muted sm:flex-row sm:items-center sm:justify-between"
+    >
+      <p>© {year} {site.fullName}. All rights reserved.</p>
+      <p class="font-mono">
+        Built with Astro · served from a self-hosted Docker homelab · no trackers, no cookies
+      </p>
+    </div>
+  </div>
+</footer>

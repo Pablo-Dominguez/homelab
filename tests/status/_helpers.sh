@@ -96,7 +96,7 @@ if [ -z "${DOMAIN:-}" ] || { [ -n "${HOMELAB_HOST:-}" ] && [ "$DOMAIN" = "localh
 fi
 DOMAIN="${DOMAIN:-localhost}"
 LOCAL_DNS_IP="${LOCAL_DNS_IP:-192.168.1.100}"
-HOST_IP="${HOST_IP:-${HOMELAB_HOST:-192.168.1.100}}"
+HOST_IP="${HOST_IP:-${HOMELAB_HOST:-${HOMELAB_HOST_IP:-192.168.1.100}}}"
 STREMIO_DOMAIN="${STREMIO_DOMAIN:-stremio.${DOMAIN}}"
 STREAMING_DOMAIN="${STREAMING_DOMAIN:-streaming.${DOMAIN}}"
 STREMIO_JACKETT_DOMAIN="${STREMIO_JACKETT_DOMAIN:-comet.${DOMAIN}}"
@@ -110,6 +110,13 @@ MARKETS_DOMAIN="${MARKETS_DOMAIN:-markets.${STREAMING_DOMAIN}}"
 # homeassistant.<STREAMING_DOMAIN>) — on the ${DOMAIN} apex it would hairpin to
 # the WAN IP and the router's ipallowlist would answer 403.
 HOMEASSISTANT_DOMAIN="${HOMEASSISTANT_DOMAIN:-homeassistant.${STREAMING_DOMAIN}}"
+# The personal site is *public* (no auth, no allowlist), routed as
+# <name>.$STREAMING_DOMAIN like markets/homeassistant — AdGuard's wildcard
+# rewrite points LAN clients at this host and DuckDNS answers the same subname
+# with the WAN IP for everybody else. The compose default is
+# user.<STREAMING_DOMAIN>; PERSONAL_SITE_URL (a build arg, so the canonical/OG/
+# sitemap URLs) has to be https://<this name>.
+PERSONAL_SITE_DOMAIN="${PERSONAL_SITE_DOMAIN:-user.${STREAMING_DOMAIN}}"
 # The admin UIs (adguard/portainer/komga/wg) are routed as <name>.$ADMIN_DOMAIN,
 # and the compose files default that to $STREAMING_DOMAIN. AdGuard rewrites only
 # *.<STREAMING_DOMAIN> to this host: <name>.${DOMAIN} resolves to the WAN IP from
@@ -770,7 +777,7 @@ check_network_mode() {
 # check_container_user <container> <expected_user>
 # adguardhome must run as uid 1000: AdGuard rewrites its config with renameio
 # (temp file + rename, mode 0600), so as root every save left
-# adguard/conf/AdGuardHome.yaml root:root 0600 and `git add` failed for user.
+# adguard/conf/AdGuardHome.yaml root:root 0600 and `git add` failed for uid 1000.
 check_container_user() {
     local container="$1"
     local expected="$2"

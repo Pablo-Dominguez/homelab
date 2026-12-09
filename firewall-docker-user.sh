@@ -48,7 +48,7 @@
 #   sudo ./firewall-docker-user.sh --status          # rules + what the unit executes
 #
 # DEPLOYMENT — why there are two copies of this file
-#   systemd executes this script as root on every boot. A file that user can
+#   systemd executes this script as root on every boot. A file that an unprivileged user can
 #   write must never be executed by root: whoever can edit it decides what root
 #   runs at the next boot or `systemctl restart` — a privilege escalation path
 #   that needs no sudo at all. The repo lives in a user-owned directory, so the
@@ -343,7 +343,7 @@ remove_all() {
   remove_input_allows
 }
 
-# Deploy this script where root can execute it without user being able to
+# Deploy this script where root can execute it without an unprivileged user being able to
 # change it. install(1) writes a temp file and renames it, so the unit never
 # sees a half-written script.
 install_system_copy() {

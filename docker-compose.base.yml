@@ -16,6 +16,13 @@ networks:
   # (Jackett at :9117), so comet cannot reach fava/baobab/immich/nextcloud,
   # the admin UIs, or either backend.
   comet-net:
+  # Personal site: only `personal-site-web` (Caddy, serving the static build and
+  # proxying /api/*) and `personal-site-contact` (Express, which needs egress to
+  # the SMTP server) are attached. The contact service is deliberately NOT on
+  # the edge network: it can talk to Caddy and to the internet, and to nothing
+  # else in the stack. Caddy gets a second interface on proxy_network for
+  # Traefik, which is why its router carries traefik.docker.network.
+  personal-site-net:
 
 # volumes:
 #   # Add any shared volumes, e.g., if you have more

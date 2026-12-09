@@ -187,8 +187,8 @@ Maps all exposed ports and verifies access control.
 
 ```cron
 # Weekly CVE scan (Sunday 02:00)
-0 2 * * 0 cd /home/user/Documents/homelab && ./audit/cve-scan.sh >> /var/log/homelab-cve-scan.log 2>&1
+0 2 * * 0 cd "$HOME/homelab" && ./audit/cve-scan.sh >> /var/log/homelab-cve-scan.log 2>&1
 
 # Daily VPN IP verification (06:00)
-0 6 * * * cd /home/user/Documents/homelab && ./audit/verify-vpn-ip.sh >> /var/log/homelab-vpn-check.log 2>&1
+0 6 * * * cd "$HOME/homelab" && ./audit/verify-vpn-ip.sh >> /var/log/homelab-vpn-check.log 2>&1
 ```

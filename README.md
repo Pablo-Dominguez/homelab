@@ -1,6 +1,25 @@
-# Ultimate Homelab & Media Stack
+# Homelab
 
-> An enterprise-grade, self-hosted media and services stack featuring containerized microservices, secure reverse proxy routing, real-time threat detection, and encrypted VPN tunneling for torrenting.
+[![CI](https://github.com/Pablo-Dominguez/homelab/actions/workflows/ci.yml/badge.svg)](https://github.com/Pablo-Dominguez/homelab/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+A single-host homelab orchestrated with Docker Compose: media streaming behind a
+VPN tunnel, DNS + ad blocking, a Traefik/CrowdSec edge, home automation and a
+Beancount ledger — with the operational knowledge (preflight checks, status
+tests, security audits) kept in the repository instead of in someone's head.
+
+> **Read this first — it is a reference deployment, not a distribution.** It
+> describes *one* host: a LAN address of `192.168.1.100`, DuckDNS names under
+> `example.duckdns.org`, data drives at `/mnt/disk1` and `/mnt/disk2`, a
+> `/srv/baobab` scan anchor, and UFW on the host. Everything that identifies a
+> real deployment has been replaced by those placeholders; secrets are tracked
+> as git-crypt ciphertext, so a clone without the key cannot start the stack
+> (`env.example` is the template to fill in instead). The numbered steps below
+> are the order the author actually deployed it in, not a supported installer.
+> [AGENTS.md](AGENTS.md) is the current, maintained description of how the stack
+> fits together — where this file and AGENTS.md disagree, AGENTS.md wins.
+> Services that index or stream media run inside a VPN tunnel by design; what
+> you route through them is your own responsibility.
 
 **Table of Contents:**
 - [Architecture Overview](#architecture-overview)
@@ -26,16 +45,18 @@
 
 > **Full architecture documentation:** See [ARCHITECTURE.md](ARCHITECTURE.md) for detailed network topology, data flows, trust boundaries, volume mounts, and security layers.
 
-This stack comprises 16 containerized services organized into functional layers:
+This stack comprises 29 containerized services organized into functional layers:
 
 | **Layer** | **Services** | **Purpose** |
 |-----------|-------------|-----------|
 | **Ingress & Security** | Traefik, Socket Proxy, CrowdSec | Reverse proxy, container isolation, threat detection |
-| **VPN & Networking** | WireGuard, Gluetun, DuckDNS | Encrypted tunneling, remote access, DDNS |
-| **Streaming** | Stremio, FlareSolverr, Jackett, Comet, Komga | Media delivery with VPN anonymity + hardware transcoding |
+| **VPN & Networking** | WireGuard (wg-easy), Gluetun, DuckDNS | Encrypted tunneling, remote access, DDNS |
+| **Streaming** | Stremio, FlareSolverr, Jackett, Comet, Komga | Media delivery with VPN egress + hardware transcoding |
 | **DNS & Ad-Blocking** | AdGuard Home | DNS filtering, ad removal |
-| **Dashboard & Management** | Homepage, Portainer, Doku | UI for services, container orchestration, disk usage |
-| **Financial** | Fava, Price Fetcher | Beancount ledger with automated price fetching |
+| **Dashboard & Management** | Homepage, Portainer, Doku, Baobab | UI for services, container orchestration, disk usage |
+| **Photos & Cloud** | Immich (server, ML, Postgres, Redis), Nextcloud (app, Postgres, Redis) | Photo library, file sync |
+| **Home Automation** | Home Assistant | Automation hub |
+| **Finance & Web** | Fava, Price Fetcher, Markets, personal-site (web + contact) | Beancount ledger with automated prices, portfolio dashboard, public site |
 
 **Network Topology:**
 ```
@@ -215,7 +236,7 @@ The DuckDNS container will do this automatically every 5 minutes.
 
 ## Step 4: VPN Configuration (Gluetun)
 
-Gluetun creates a **secure VPN tunnel** for services like Stremio, Jackett, and FlareSolverr, ensuring all torrent/streaming traffic is encrypted and anonymous.
+Gluetun creates a **VPN tunnel** for services like Stremio, Jackett, and FlareSolverr, so their traffic — including the BitTorrent traffic Stremio's streaming server generates — leaves the host through the VPN provider rather than the ISP connection.
 
 ### 4.1 Obtain VPN Credentials
 
@@ -289,51 +310,45 @@ Let's Encrypt has rate limits (50 certificates per registered domain per week). 
 
 ## Step 6: Environment Variables Setup
 
-Create a `.env` file in the repo root with all required variables:
+`env.example` is the template — a complete, documented list of every variable the
+stack reads. Copy it, then replace the placeholders:
 
 ```bash
-cat > .env << 'EOF'
-# ==================== NETWORK ====================
-DOMAIN=<YOUR_DDNS_DOMAIN>
-STREAMING_DOMAIN=<STREAMING_DOMAIN>
-STREMIO_DOMAIN=<STREMIO_DOMAIN>
-STREMIO_JACKETT_DOMAIN=<COMET_DOMAIN>
-LOCAL_DNS_IP=<LOCAL_SERVER_IP>
-
-# ==================== DUCKDNS ====================
-DUCKDNS_SUBDOMAINS=<YOUR_SUBDOMAIN>
-DUCKDNS_TOKEN=<YOUR_DUCKDNS_TOKEN>
-
-# ==================== VPN ====================
-OPENVPN_USER=<YOUR_VPN_USERNAME>
-OPENVPN_PASSWORD=<YOUR_VPN_PASSWORD>
-
-# ==================== LETSENCRYPT ====================
-EMAIL=<YOUR_EMAIL>
-
-# ==================== TRAEFIK SECURITY ====================
-# Generate with: echo $(htpasswd -nb admin YourPassword123) | sed -e s/\\$/\\$\\$/g
-TRAEFIK_BASIC_AUTH_USERS=<BASIC_AUTH_HASH>
-
-# ==================== CROWDSEC ====================
-# Generate after first startup with: docker exec crowdsec cscli bouncers add traefik-bouncer
-CROWDSEC_API_KEY=<CROWDSEC_API_KEY>
-
-# ==================== WIREGUARD ====================
-# Generate hash: echo -n "YourPassword" | wg-keygen-html --base64
-WG_PASSWORD_HASH=<WIREGUARD_PASSWORD_HASH>
-
-# ==================== REDIS ====================
-# Required: Immich's Redis runs with --requirepass, and start-homelab.sh
-# refuses to start without this. Generate with: openssl rand -base64 32
-REDIS_PASSWORD=<RANDOM_PASSWORD>
-
-# ==================== MEDIA SERVICES ====================
-INDEXER_MANAGER_API_KEY=<JACKETT_API_KEY>
-EOF
+cp env.example .env
+$EDITOR .env
 ```
 
-**⚠️ Important:** Add `.env` to `.gitignore` to prevent secrets from being committed.
+Nothing in `env.example` is a secret, and `.github/workflows/ci.yml` interpolates
+the nine compose files against it on every push, so the template cannot silently
+fall behind the services.
+
+Variables that are **required** (written `${VAR:?…}` in a compose file, so
+`docker compose` refuses to interpolate without them):
+
+| Variable | What it is for |
+|---|---|
+| `DOMAIN` | DuckDNS apex that owns the Nextcloud router and the Traefik dashboard |
+| `STREAMING_DOMAIN` | Base of the admin UIs (`portainer.`, `adguard.`, `komga.`, `wg.`) and of the nested defaults (`markets.`, `portfolio.`, `homeassistant.`) |
+| `STREMIO_DOMAIN`, `STREMIO_JACKETT_DOMAIN`, `FAVA_DOMAIN`, `IMMICH_DOMAIN`, `BAOBAB_DOMAIN` | Per-service hostnames; each gets its own certificate from the same ACME resolver |
+| `LOCAL_DNS_IP` / `HOMELAB_HOST_IP` | This host's LAN address — AdGuard's wildcard rewrite target, `HOMEPAGE_ALLOWED_HOSTS`, gluetun's `extra_hosts` and the preflight checks |
+| `HOMELAB_HOME_DIR` | Home directory whose curated trees are mounted read-only into `baobab-web` (`$HOMELAB_HOME_DIR/Videos` → `/storage/home/Videos`, …). Never mount all of `$HOME`; see SECURITY.md |
+| `DUCKDNS_TOKEN`, `DUCKDNS_SUBDOMAINS` | DuckDNS API token and the subnames kept pointed at the WAN IP |
+| `EMAIL` | ACME (Let's Encrypt) registration address |
+| `TRAEFIK_BASIC_AUTH_USERS` | `htpasswd -nbB user 'password'` with every `$` doubled (Compose escaping) |
+| `WG_PASSWORD_HASH` | wg-easy admin password: `docker run --rm ghcr.io/wg-easy/wg-easy:14 wgpw 'password'` (doubled `$` again) |
+| `REDIS_PASSWORD` | `immich-redis` runs `--requirepass`; generate with `openssl rand -base64 32` |
+| `CROWDSEC_API_KEY`, `PUBLIC_API_TOKEN`, `CONFIGURE_PAGE_PASSWORD`, `INDEXER_MANAGER_API_KEY`, `IMMICH_DB_PASSWORD`, `NEXTCLOUD_DB_PASSWORD` | Service secrets, generated in Steps 8–9 |
+
+Optional values (unset ⇒ derived): `ADMIN_DOMAIN`, `MARKETS_DOMAIN`,
+`PERSONAL_SITE_DOMAIN`, `HOMEASSISTANT_DOMAIN`, `PERSONAL_SITE_URL`, the
+`*_DATA_DIR`/`*_STATE_DIR` paths and the `PERSONAL_SITE_SMTP_*` block.
+
+> **Do not add `.env` to `.gitignore` in this repo.** It is tracked *encrypted*
+> with git-crypt (see `.gitattributes`), which is what makes a clone
+> redeployable: `git add .env` re-encrypts it on the way into the index, and a
+> locked worktree only ever sees ciphertext. If you fork this for your own
+> deployment, either keep the git-crypt attribute (and never commit the key) or
+> drop the attribute and keep `.env` local — never commit it in plaintext.
 
 ---
 
@@ -371,38 +386,50 @@ git-crypt unlock /path/to/secret.key
 ls -la
 # Should show: docker-compose.base.yml, docker-compose.proxy.yml, docker-compose.vpn.yml,
 #              docker-compose.media.yml, docker-compose.home.yml, docker-compose.services.yml,
-#              Dockerfile, .env, windscribe.ovpn, README.md, etc.
+#              docker-compose.immich.yml, docker-compose.nextcloud.yml,
+#              docker-compose.homeassistant.yml, lib/compose.sh, Dockerfile, .env,
+#              windscribe.ovpn, README.md, etc.
 ```
+
+> **No key?** Without the git-crypt key you cannot decrypt `.env`, so the stack
+> cannot start. Copy `env.example` to `.env` and fill in your own values instead;
+> the secret files it protects (`traefik/acme.json`, `wireguard/*`,
+> `adguard/conf/*`, …) are then generated on first run rather than restored.
 
 ### 7.3 Pull Docker Images
 
 ```bash
-# The stack is split across 6 compose files, merged in fixed order:
-#   base → proxy → vpn → media → home → services
-# Pull images manually (requires .env decrypted via git-crypt):
-docker compose -f docker-compose.base.yml -f docker-compose.proxy.yml -f docker-compose.vpn.yml \
-  -f docker-compose.media.yml -f docker-compose.home.yml -f docker-compose.services.yml pull
+# The stack is split across 9 compose files whose merge order lives in exactly
+# one place, lib/compose.sh. Source it instead of repeating the flags:
+source lib/compose.sh
+echo "${HOMELAB_COMPOSE_FILES[@]}"      # base proxy vpn media home services immich nextcloud homeassistant
+
+sudo docker compose "${HOMELAB_COMPOSE_ARGS[@]}" pull
 # Downloads all images (may take 5-15 minutes on first run)
+
+# The same library drives up/down, and ./start-homelab.sh does the pull for you:
+./start-homelab.sh
 ```
 
 ### 7.4 Launch the Stack
 
 ```bash
-# Start all services in the background
-# IMPORTANT: .env must be decrypted first (git-crypt unlock)
+# Start all services in the background (pulls, preflights, then `up -d`)
+# IMPORTANT: .env must be decrypted first (git-crypt unlock), or be your own copy
 ./start-homelab.sh
 
 # Watch logs (Ctrl+C to exit)
-sudo docker compose -f docker-compose.base.yml -f docker-compose.proxy.yml -f docker-compose.vpn.yml \
-  -f docker-compose.media.yml -f docker-compose.home.yml -f docker-compose.services.yml logs -f
+source lib/compose.sh
+sudo docker compose "${HOMELAB_COMPOSE_ARGS[@]}" logs -f
 
 # Check all services are running
-sudo docker compose -f docker-compose.base.yml -f docker-compose.proxy.yml -f docker-compose.vpn.yml \
-  -f docker-compose.media.yml -f docker-compose.home.yml -f docker-compose.services.yml ps
+sudo docker compose "${HOMELAB_COMPOSE_ARGS[@]}" ps
 # All containers should show "Up" status
 ```
 
-**Note:** `docker-compose.full.yml` is auto-generated by `./start-homelab.sh` — never edit it directly.
+**Note:** `docker-compose.full.yml` is generated by `./start-homelab.sh` for
+reference and is **gitignored** — never edit it directly, edit the nine split
+files and regenerate.
 
 **Expected startup time:** 30-60 seconds for most services, up to 2-3 minutes for Stremio.
 
@@ -650,19 +677,38 @@ the window selected in the header (`1W … MAX`). The browser refreshes every
   on the card vs `performance1YearPct` +9.11 %).
 
 - When Onvista's chart endpoint is **closed** (see the two 429 shapes below), a
-  card is drawn from the history this service records itself: every successful
-  quote poll appends one `[time, price]` sample per instrument to
-  `/state/history/<id>.jsonl`, and the line is built from those samples as soon
-  as two of them fall inside the selected window. The card then carries a
-  `local history` chip and the banner says since when it has been recording, so
-  a self-recorded line is never mistaken for Onvista's series (`points_source` in
-  `/api/dashboard`: `upstream` / `local` / `none`). Samples are keyed by the
+  card is drawn from the history this service records itself, backfilled with
+  Onvista's dated prices: every successful quote poll appends one
+  `[time, price]` sample per instrument to `/state/history/<id>.jsonl`, and once
+  a day — on the startup prefetch and on the first dashboard load after the TTL
+  — the service also fetches `performance_values?range=1Y` per instrument into
+  `/state/history/<id>.anchors.json`. That second endpoint is the part of the
+  history family that *still answers* (200 for every entity type, verified
+  2026-12-07) and it returns one price at a handful of dated offsets: 1W/1M/3M/6M
+  /52W/3Y/5Y/7Y/10Y, the last year-end, plus the dated 1W and 1M high/low. Ten
+  requests a day therefore give `1M`, `3M`, `1Y` and `MAX` a real shape
+  immediately instead of only the visits since the deploy, while `1W` gets its
+  two extrema and the live quote. A card's `points_source` says which inputs it
+  used — `upstream` (Onvista's series, which always wins when fresh), `local`
+  (recorded samples only), `anchors` (backfill only, e.g. a fresh install),
+  `local+anchors` (the normal state while the endpoint is closed) or `none` —
+  and the chip reads `local history`, `anchors` or `local history + anchors`, so
+  a self-recorded or backfilled line is never mistaken for Onvista's series.
+  Samples win a shared instant over both. Samples are keyed by the
   quote's own timestamp, so a closed market cannot append the same instant
-  twice; the files are compacted once a day (7 days at full resolution, hourly
-  up to 120 days, daily beyond — ~5k samples per instrument per year). Recording
-  is best-effort by design: an unwritable directory turns it off
-  (`history.writable=false`) instead of failing the service, and the charts then
-  fall back to whatever the upstream still answers.
+  twice. Its resolution follows your visits rather than a timer: a sample is
+  only written when a quote is actually fetched, there is no background
+  sampler, and the quote snapshot lives `max(MARKETS_QUOTE_TTL, Onvista's own
+  max-age)` ≈ 50 min — so an open dashboard records about one point per 50 min
+  and a week nobody looks at records nothing (`MARKETS_HISTORY_MIN_INTERVAL`,
+  240 s, is only a throttle; the anchors are what cover that gap). The files are
+  compacted once a day (7 days at full
+  resolution, hourly up to 120 days, daily beyond — ~5k samples per instrument
+  per year). Recording is best-effort by design: an unwritable directory turns
+  it off (`history.writable=false`) instead of failing the service, and the
+  charts then fall back to whatever the upstream still answers;
+  `MARKETS_ANCHORS_ENABLED=0` turns only the backfill off and
+  `MARKETS_ANCHOR_TTL` (86400 s) sets its cadence.
 - Nothing to configure: `MARKETS_DOMAIN` is optional with the nested default
   `markets.${STREAMING_DOMAIN}`, so the hostname is labels-only — no `.env`
   entry, no DuckDNS record and no published port. AdGuard's
@@ -771,7 +817,7 @@ the window selected in the header (`1W … MAX`). The browser refreshes every
   which `./start-homelab.sh` preflights — it refuses to start otherwise, so an
   unmounted drive cannot make Docker create the directory on the root
   filesystem. The owner matters: the container has `cap_drop: ALL` (no
-  `CAP_DAC_OVERRIDE`), so a directory created as `user` makes HA abort with
+  `CAP_DAC_OVERRIDE`), so a directory created as a plain user makes HA abort with
   `PermissionError: [Errno 13] Permission denied: '/config/.ha_run.lock'` and
   restart-loop. Do not point it into the checkout — the container runs as root,
   so an in-repo directory becomes root-owned (the AdGuard problem) and would put
@@ -816,6 +862,77 @@ the window selected in the header (`1W … MAX`). The browser refreshes every
 - Verify with `bash tests/status/test_homeassistant.sh` (container health, no
   published ports, hardening, router `200`, `/api/` `401` without a
   `WWW-Authenticate` challenge, WebSocket `101`, state outside the repo, TLS).
+
+### 9.11 Personal Site (Portfolio & Contact Form)
+
+Two containers built from `./personal-site` (the standalone Astro project, copied
+in as-is — its own `README.md` and `docker-compose.yml` describe the same pair and
+are **not** used by this stack):
+
+| Service | What it is | Where |
+|---------|------------|-------|
+| `personal-site-web` | Astro static build served by Caddy on `:8080`, proxies `/api/*` to the contact API | `proxy_network` + `personal-site-net` |
+| `personal-site-contact` | Express + Zod + nodemailer contact form on `:3000` | `personal-site-net` only |
+
+- **Access:** `https://user.example.duckdns.org` (the `PERSONAL_SITE_DOMAIN`
+  default, i.e. `user.<STREAMING_DOMAIN>`). This is the only service in the stack
+  that is deliberately **public**: no `auth`, no IP allowlist — the routers chain is
+  `crowdsec,ratelimit` only. It lives under `STREAMING_DOMAIN` so AdGuard's
+  `*.<STREAMING_DOMAIN>` rewrite reaches it from the LAN while DuckDNS covers the WAN.
+- **No `sec-headers`:** the `Caddyfile` already sends HSTS, `X-Frame-Options: DENY`,
+  `Referrer-Policy: strict-origin-when-cross-origin` and a `Permissions-Policy`; the
+  shared middleware would loosen them. `tests/status/test_personal_site.sh` pins them.
+- **`.env` knobs** (`PERSONAL_SITE_*`): `PERSONAL_SITE_DOMAIN`, `PERSONAL_SITE_URL`,
+  `PERSONAL_SITE_SMTP_{HOST,PORT,SECURE,USER,PASS}`, `PERSONAL_SITE_MAIL_{TO,FROM}`,
+  `PERSONAL_SITE_MAIL_SUBJECT_PREFIX`, `PERSONAL_SITE_DRY_RUN` and
+  `PERSONAL_SITE_REQUIRE_SMTP` (the container sees them as `DRY_RUN`/`REQUIRE_SMTP`,
+  the names the standalone project uses). While `PERSONAL_SITE_SMTP_HOST` is empty the
+  API is in **dry-run** (nodemailer `jsonTransport`: the submission is logged, nothing is
+  sent); set `PERSONAL_SITE_REQUIRE_SMTP=true` once real credentials exist so a typo fails
+  at startup instead of silently dropping mail.
+- **`SITE_URL` is a build arg** — it feeds canonical/OG URLs, the sitemap and the RSS
+  feed, so changing it needs a **rebuild**, not a restart. `./start-homelab.sh` warns
+  when `PERSONAL_SITE_URL` and the router hostname disagree.
+- **Build/rebuild** (a code change is not picked up by `up`, which only builds when the
+  image is missing):
+
+  ```bash
+  sudo docker compose -f docker-compose.base.yml -f docker-compose.proxy.yml \
+    -f docker-compose.vpn.yml -f docker-compose.media.yml -f docker-compose.home.yml \
+    -f docker-compose.services.yml -f docker-compose.immich.yml \
+    -f docker-compose.nextcloud.yml -f docker-compose.homeassistant.yml \
+    build personal-site-web personal-site-contact
+  ./start-homelab.sh
+  ```
+- **Hardening:** both containers are `read_only` (only `/tmp` is writable),
+  `cap_drop: ALL`, `no-new-privileges`, `deploy.resources.limits.memory`
+  `256M`/`192M`, run as `caddy` (uid 10001) and `node`, and publish no ports. The
+  contact API is on `personal-site-net` alone, so it needs SMTP egress but cannot
+  reach Traefik, the admin UIs or any backend.
+- **Rate limiting:** Traefik's shared bucket on the router, plus the API's own
+  `5 requests / 10 min per IP` (it trusts the private-range proxy chain, so the real
+  visitor address is the one counted). A `429` from the form after a few rapid submits is
+  this limiter, not a fault.
+- **Content** lives in `personal-site/src/config/site.ts` and
+  `personal-site/src/content/{blog,projects}/*.mdx` (frontmatter is validated by
+  `src/content.config.ts`). Three deliberate conventions: the email address is *printed* only on
+  `/contact` — the hero, header, footer and `/about` link there instead, and the social row carries a
+  mail *icon*, not the text — there is no RSS icon anywhere, while `/rss.xml` is still built, still
+  advertised with `<link rel="alternate">` and still asserted by the status test, so remove the icon,
+  never the route, and `/projects` splits by the `kind` frontmatter field into employer/client work and
+  personal projects (the homelab is `kind: personal`, so it never reads as professional experience).
+  The hero card and the `/about` rail are the same component (`ProfileCard.astro`), which is what keeps
+  the two boxes identical. The writing archive is a placeholder for now (`site.writing.published:
+  false`): `/blog` and the homepage section render `WritingNote.astro` instead of a list, the post
+  pages are not generated and `/rss.xml` stays valid with no items, while the four MDX posts sit
+  untouched in `src/content/blog/` — flipping that one flag brings everything back. The favicon's
+  PNG/ICO set (`favicon.ico`, `favicon-32.png`, `icon-192/512.png`, `apple-touch-icon.png`,
+  `maskable-512.png`) is generated from `public/favicon.svg` by `tools/make-icons.py`; the SVG alone
+  leaves Safari and iOS without an icon.
+- **Verify** with `bash tests/status/test_personal_site.sh` (containers, users, no published
+  ports, network placement, hardening, router `200` without a `WWW-Authenticate`,
+  Caddy headers, `/healthz`, `robots.txt`, `rss.xml`, canonical URL, `404` status,
+  `/_astro/*` cache headers, contact POST probes, TLS).
 
 ---
 
@@ -1125,7 +1242,7 @@ The scan writes `vulnerabilities-report.txt` and you should append new HIGH/CRIT
 Weekly scan (e.g., Sunday 02:00):
 
 ```cron
-0 2 * * 0 cd /home/user/Documents/homelab && ./scan-vulnerabilities.sh >> /var/log/scan-vulnerabilities.log 2>&1
+0 2 * * 0 cd /home/<user>/Documents/homelab && ./scan-vulnerabilities.sh >> /var/log/scan-vulnerabilities.log 2>&1
 ```
 
 ### Authentication Posture (as of 2026-07-25)
@@ -1141,6 +1258,7 @@ All Traefik-exposed routers now enforce the centralized middleware chain `crowds
 | `comet` | Comet addon | Basic Auth |
 | `fava` | Beancount/Fava | Basic Auth + IP Allowlist |
 | `markets` | Portfolio & Markets dashboard | Basic Auth + IP Allowlist |
+| `personal-site` | Portfolio + contact form (public by design) | None — CrowdSec + rate limit |
 
 > ⚠️ **Remaining open items:** gluetun host ports (9117/11470/8080), AdGuard 3001, wg-easy 51821, Traefik dashboard IP allowlist, `forwardedheaders.trustedips` scope. See `docs/SECURITY_AUDIT.md §5`.
 
@@ -1223,20 +1341,16 @@ sudo chown -R $USER:$USER ./traefik ./crowdsec ./adguard ./homepage
 ### 5. Launch
 
 ```bash
-# Pull latest images
-
-# (requires .env decrypted via git-crypt)
-docker compose -f docker-compose.base.yml -f docker-compose.proxy.yml -f docker-compose.vpn.yml \
-  -f docker-compose.media.yml -f docker-compose.home.yml -f docker-compose.services.yml pull
-
-# Start stack (requires .env decrypted via git-crypt)
+# Pull latest images, then start (requires .env decrypted via git-crypt)
+source lib/compose.sh
+sudo docker compose "${HOMELAB_COMPOSE_ARGS[@]}" pull
 ./start-homelab.sh
 
-# Verify all services (against the generated merged file)
-docker compose -f docker-compose.full.yml ps
+# Verify all services
+sudo docker compose "${HOMELAB_COMPOSE_ARGS[@]}" ps
 
 # Check logs
-docker compose -f docker-compose.full.yml logs -f
+sudo docker compose "${HOMELAB_COMPOSE_ARGS[@]}" logs -f
 ```
 
 ### 6. Verify
@@ -1278,27 +1392,45 @@ docker compose restart traefik
 
 ## License
 
-This setup is provided as-is for personal/homelab use. Ensure compliance with your ISP's terms of service and applicable laws in your jurisdiction regarding VPN usage and media streaming.
+MIT — see [LICENSE](LICENSE). The stack is published as a reference: it
+comes with no warranty and no support commitment. Running it is your
+responsibility, including complying with your ISP's terms of service and the laws
+that apply to VPN usage and media streaming where you live.
 
 ---
 
-**Last Updated:** 2026-04-27  
-**Maintained by:** Pablo  
+## Testing and CI
+
+Two suites are manual by design, because both need the live host:
+
+```bash
+tests/status/run_all.sh              # per-service health, routers, TLS, WebSockets
+tests/status/run_all.sh --service markets -v
+audit/run-all.sh                     # network exposure, DNS, firewall, config hygiene
+./firewall-docker-user.sh --status   # Docker → host INPUT rules (the UFW half)
+```
+
+CI (`.github/workflows/ci.yml`) runs only what is offline and secret-free: the
+nine compose files merge (`--env-file /dev/null`, no interpolation) and
+interpolate against `env.example`, every `*.sh` passes `bash -n` and
+`shellcheck --severity=error`, and the unit tests that fake their upstreams run
+(`markets/tests/test_server.py`, `price-fetcher/tests/test_fetch_prices.sh`).
+
+---
+
+**Last Updated:** 2026-12-08  
+**Maintained by:** [Pablo Domínguez Balbás](https://github.com/Pablo-Dominguez)  
 **Questions?** Check the [Troubleshooting](#troubleshooting) section or review service-specific logs with `docker compose logs <service-name>`
 
----
+## Possible next step: a private overlay instead of port forwarding
 
-## 🚀 Future Improvement: The Tailscale Architecture
+The public edge (80/443 -> Traefik) is what makes remote access work today, and it
+is what the `*-local-only` allowlists, the basic-auth middleware and CrowdSec
+exist to guard. A mesh overlay such as Tailscale — or making `wg-easy` the only
+way in — would remove the port forwards: no DDNS, no certificate renewals for
+names nobody outside should resolve, no NAT-loopback problems when a phone hops
+between Wi-Fi and mobile data.
 
-Currently, this setup relies on opening Port 443 to the public internet. While protected by Traefik and CrowdSec, it still exposes the Stremio server to automated web crawlers and potential unauthenticated access. 
-
-**The Upgrade Plan:** Migrate from open ports + DDNS to **Tailscale**.
-
-Tailscale is a zero-config WireGuard mesh network. Implementing it would drastically alter and secure the architecture:
-1. **Close All Router Ports:** Remove the 80 and 443 port forwards from the router. The server becomes completely invisible to the public internet.
-2. **Drop DDNS:** No-IP/DuckDNS are no longer needed. 
-3. **Install Tailscale:** Run Tailscale on the server and on any client devices (phones, laptops, TVs).
-4. **MagicDNS:** Devices connect to the server using Tailscale's secure, static MagicDNS IP addresses, entirely bypassing CGNAT and ISP restrictions.
-5. **Fixes Hairpinning:** Tailscale bypasses the "NAT loopback" router errors that standard `wg-easy` tunnels cause, allowing seamless transition between Local Wi-Fi and 5G cellular without dropping Stremio streams. 
-
-*Until Tailscale is implemented, the server relies on Security by Obscurity. Monitor disk usage and CrowdSec logs periodically.*
+It is not implemented here on purpose: `personal-site` is a genuinely public
+portfolio, so the stack needs an internet-facing edge anyway. If you fork this
+and everything is private, the overlay is the smaller attack surface.

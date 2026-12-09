@@ -102,7 +102,10 @@ services:
     volumes:
       - ./windscribe.ovpn:/gluetun/custom.conf:ro
     extra_hosts:
-      - "${STREAMING_DOMAIN}:192.168.1.100"
+      # gluetun's own DNS resolves ${STREAMING_DOMAIN} to the WAN IP; pin it to
+      # the host's LAN address (HOMELAB_HOST_IP in .env) instead, so the
+      # VPN-bound containers reach Traefik directly instead of hairpinning.
+      - "${STREAMING_DOMAIN}:${HOMELAB_HOST_IP:?HOMELAB_HOST_IP not set}"
     ports:
     #   # --- UPDATED: REPLACED PORT 7000 WITH 9117 AND 3000 ---
       - "11470:11470" # Stremio

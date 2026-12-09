@@ -19,6 +19,7 @@
       "badge": "Fund",
       "entity_type": "FUND",
       "entity_value": "302303457",
+      "ledger": "MSCIG",
       "currency": "EUR",
       "unit_label": "EUR",
       "decimals": 2,
@@ -31,6 +32,7 @@
       "badge": "Fund",
       "entity_type": "FUND",
       "entity_value": "302303459",
+      "ledger": "EMIM",
       "currency": "EUR",
       "unit_label": "EUR",
       "decimals": 2,
@@ -43,6 +45,7 @@
       "badge": "Fund",
       "entity_type": "FUND",
       "entity_value": "6280638",
+      "ledger": "VEU",
       "currency": "EUR",
       "unit_label": "EUR",
       "decimals": 2,
@@ -55,6 +58,7 @@
       "badge": "Fund",
       "entity_type": "FUND",
       "entity_value": "28851906",
+      "ledger": "VSC",
       "currency": "EUR",
       "unit_label": "EUR",
       "decimals": 2,
@@ -70,7 +74,8 @@
       "currency": "USD",
       "unit_label": "pts",
       "decimals": 2,
-      "hint": "USD, index points"
+      "hint": "USD, index points",
+      "daily": { "symbol": "^GSPC" }
     },
     "nasdaq": {
       "label": "NASDAQ Composite",
@@ -81,7 +86,8 @@
       "currency": "USD",
       "unit_label": "pts",
       "decimals": 2,
-      "hint": "USD, index points"
+      "hint": "USD, index points",
+      "daily": { "symbol": "^IXIC" }
     },
     "brent": {
       "label": "Brent Crude",
@@ -93,7 +99,8 @@
       "currency": "USD",
       "unit_label": "USD",
       "decimals": 2,
-      "hint": "USD per barrel"
+      "hint": "USD per barrel",
+      "daily": { "symbol": "BZ=F" }
     },
     "gold_eur": {
       "label": "Gold",
@@ -104,7 +111,8 @@
       "currency": "EUR",
       "unit_label": "EUR",
       "decimals": 2,
-      "hint": "Spot, EUR"
+      "hint": "Spot, EUR",
+      "daily": { "symbol": "GC=F", "divide_by": "EURUSD=X" }
     },
     "usdeur": {
       "label": "USD / EUR",
@@ -116,7 +124,8 @@
       "currency": "EUR",
       "unit_label": "EUR",
       "decimals": 4,
-      "hint": "EUR per 1 USD"
+      "hint": "EUR per 1 USD",
+      "daily": { "symbol": "EURUSD=X", "invert": true }
     },
     "btc_eur": {
       "label": "Bitcoin",
@@ -128,7 +137,8 @@
       "currency": "EUR",
       "unit_label": "EUR",
       "decimals": 2,
-      "hint": "EUR per BTC"
+      "hint": "EUR per BTC",
+      "daily": { "symbol": "BTC-EUR" }
     }
   }
 }

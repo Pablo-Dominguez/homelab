@@ -1,0 +1,42 @@
+---
+title: The boring half of an LLM feature
+description: Retrieval, evals, cost and latency are where LLM features live or die. The prompt is the part everyone demos and nobody maintains.
+pubDate: 2026-02-14
+tags: ['LLMs', 'Evaluation', 'RAG']
+---
+
+Every LLM feature I have shipped followed the same shape: two weeks of prompt work that felt
+productive, then two months of work that decided whether it was any good.
+
+The demo is cheap. What is expensive is answering "is this still working?" six months later, and
+"what does this cost per question?" in the same meeting.
+
+## The parts nobody screenshots
+
+- **Retrieval.** If the right document is not in the context, no prompt will save you. Measure recall
+  on a fixed question set before touching the prompt.
+- **Evals.** Start with a spreadsheet of twenty real questions and the answer you would defend. Every
+  contested output becomes a case. It is unglamorous and it is the whole job.
+- **Cost and latency.** Tokens per request, p95 seconds, the share of requests that hit the fallback
+  path. Put them on the same dashboard as the error rate.
+- **The failure reply.** "I do not know" has to be a first-class outcome, with a log entry, so you can
+  tell the difference between a cautious system and a broken one.
+
+```python
+def evaluate(run, cases):
+    scored = [grade(case.question, run(case.question), case.expected) for case in cases]
+    return {
+        'pass_rate': sum(s.passed for s in scored) / len(scored),
+        'cost_usd': sum(s.cost for s in scored),
+        'p95_ms': percentile([s.latency_ms for s in scored], 95),
+    }
+```
+
+## A rule I keep
+
+Nothing ships without the eval suite running in CI. Not because the suite is right — it is a rough
+approximation of "good" — but because a number that moves when the behaviour changes is better than
+an opinion that moves when the reviewer does.
+
+The prompt is the least interesting file in the repository. That is not a complaint; it is the sign
+that the rest of it is doing its job.

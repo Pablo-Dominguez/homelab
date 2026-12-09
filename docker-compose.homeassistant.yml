@@ -40,7 +40,7 @@ services:
       # must exist and sit on the mounted drive, otherwise Docker would create
       # it on the root filesystem after an unmounted backup. It must also be
       # owned by root: cap_drop below removes CAP_DAC_OVERRIDE, so a directory
-      # owned by user kills HA's first write with
+      # owned by any other uid kills HA's first write with
       #   PermissionError: [Errno 13] Permission denied: '/config/.ha_run.lock'
       # and the container restart-loops (first deploy, 2026-11-28). Override the
       # path with HOMEASSISTANT_CONFIG_DIR in .env.

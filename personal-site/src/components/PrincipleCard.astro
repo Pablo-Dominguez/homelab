@@ -1,0 +1,23 @@
+---
+/**
+ * One principle, rendered identically on the homepage ("Four habits that survive
+ * contact with reality") and on /about ("What I optimise for"). It exists so the
+ * same content cannot drift into two different glass treatments.
+ */
+interface Props {
+  /** Zero-based position, rendered as 01, 02, … */
+  index: number;
+  title: string;
+  body: string;
+}
+
+const { index, title, body } = Astro.props;
+---
+
+<div class="card card-lift glass p-6">
+  <span class="font-mono text-[0.7rem] tracking-[0.2em] text-brand">
+    {String(index + 1).padStart(2, '0')}
+  </span>
+  <h3 class="mt-3 font-display text-lg font-semibold text-ink">{title}</h3>
+  <p class="mt-2 text-sm leading-relaxed text-ink-muted">{body}</p>
+</div>

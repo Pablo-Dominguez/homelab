@@ -1,0 +1,42 @@
+---
+title: AI platform for a retail client
+summary: Leading the design, delivery and operation of AI solutions for a major retailer — models, pipelines and the DevOps that keeps them honest.
+year: '2025'
+tags: ['Databricks', 'MLflow', 'Snowflake']
+order: 1
+featured: true
+---
+
+This is the current one: a retail client with more data than process, and a mandate to put AI into
+the parts of the business that touch money — demand, assortment, pricing support.
+
+## The constraint
+
+Everything has to be operable by someone who is not me. Handing over a notebook is not delivery, and
+a model without a pipeline, a registry entry and a rollback plan is a liability with a dashboard.
+
+## What I do
+
+- **Design the solution, not just the model.** The interesting engineering is the boundary between
+  the warehouse (Snowflake) and the compute (Databricks): what is materialised, what is streamed and
+  what is recomputed nightly.
+- **Track everything in MLflow** — parameters, metrics and artefacts — so a result from six months
+  ago can still be reproduced.
+- **Own the DevOps path.** Jobs, clusters, credentials, cost. The boring parts decide whether the
+  business trusts the number on the slide.
+- **Mentor the team** on Python, Spark and SQL: partition hygiene, idempotent writes, tests that run
+  against a small fixture instead of the whole warehouse.
+
+```sql
+-- every model input is a versioned view, never a live table
+CREATE OR REPLACE VIEW retail_feat.demand_daily AS
+SELECT store_id, sku, day, units_sold, promo_flag
+FROM retail_raw.sales
+WHERE day >= DATEADD(day, -730, CURRENT_DATE);
+```
+
+## What changed
+
+The AI work moved from a quarterly demo to a recurring review: the client now asks what the pipeline
+did this week rather than whether the proof of concept still runs. That shift — from artefact to
+service — is the deliverable I care about.

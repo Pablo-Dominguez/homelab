@@ -12,6 +12,7 @@ container instead.
 import email.message
 import email.utils
 import json
+import os
 import socket
 import sys
 import tempfile
@@ -19,7 +20,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -133,8 +134,51 @@ def fake_fetch_history(instrument, upstream_range):
     }
 
 
+def fake_fetch_anchors(instrument):
+    """Dated anchors around today, so every range sees at least one.
+
+    performance_values is the endpoint that still answers while
+    simple_chart_history is closed; it returns one price per fixed offset.
+    """
+
+    now = server.now_ms()
+    return {
+        "id": instrument.id,
+        "points": [
+            [now - 200 * 86400000, 90.0],
+            [now - 30 * 86400000, 95.0],
+            [now - 3 * 86400000, 98.0],
+        ],
+        "fetched_at": now,
+    }
+
+
+def fake_fetch_daily_symbol(symbol):
+    """Sixty daily closes for any ticker, so no test ever reaches Yahoo.
+
+    The projection makes a fund-vs-markets difference visible: identical ticks
+    would hide a card drawn from the wrong source.
+    """
+
+    now = server.now_ms()
+    base = 1.08 if symbol == "EURUSD=X" else 1000.0
+    return {
+        "symbol": symbol,
+        "points": [
+            [now - (60 - day) * 86400000, base + day] for day in range(60)
+        ],
+        "currency": "EUR" if symbol in {"BTC-EUR"} else "USD",
+        "fetched_at": now,
+    }
+
+
 server.fetch_quote = fake_fetch_quote
 server.fetch_history = fake_fetch_history
+server.fetch_anchors = fake_fetch_anchors
+# The real fetch stays reachable: one test below drives it through a fake
+# fetch_json to pin the URL, the gate scope and the User-Agent it sends.
+REAL_FETCH_DAILY_SYMBOL = server.fetch_daily_symbol
+server.fetch_daily_symbol = fake_fetch_daily_symbol
 
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -555,6 +599,92 @@ check("jitter never exceeds the cap", capped_jitter.block() == 240.0)
 plain_gate = server.RateLimitGate(60.0, 240.0, rng=lambda: 1.0)
 check("no jitter keeps the exact pause", plain_gate.block() == 60.0)
 
+# An endpoint that answers 429 to *every* anonymous caller is not "busy": once the
+# streak reaches CLOSED_AFTER_BLOCKS the gate stops bumping into the ordinary cap
+# and switches to a long window (a week by default).  Probing a closed endpoint
+# every 4 h cannot reopen it, and Onvista's simple_chart_history has answered that
+# 429 since 2026-12-04 -- still on 2026-12-08, from three networks, for every
+# entity type -- while quote/performance_values stayed on 200.
+closing = server.RateLimitGate(
+    900.0, 14400.0, rng=lambda: 1.0, closed_after=3, closed_cooldown=604800.0
+)
+
+
+def expire(gate: server.RateLimitGate) -> None:
+    """Move the cooldown into the past instead of sleeping through it.
+
+    A shifted ``time.monotonic`` (host uptime) rather than a zeroed sentinel: on a
+    machine up for less than the window a ``0.0`` would read as "a moment ago".
+    """
+
+    gate._until = time.monotonic() - 1.0
+
+
+first_pause = closing.block()
+expire(closing)
+second_pause = closing.block()
+check(
+    "a repeated 429 doubles the pause before it counts as closed",
+    (first_pause, second_pause) == (900.0, 1800.0) and closing.closed is False,
+    (first_pause, second_pause, closing.state()),
+)
+expire(closing)
+third_pause = closing.block()
+check(
+    "the third 429 in a row switches to the long window",
+    third_pause == 604800.0 and closing.closed is True,
+    (third_pause, closing.state()),
+)
+check(
+    "the long window beats the ordinary cap and says so",
+    third_pause > server.RATE_LIMIT_MAX_COOLDOWN
+    and closing.state()["closed_cooldown_seconds"] == 604800.0
+    and closing.state()["closed"] is True,
+    closing.state(),
+)
+closed_text = server.cooldown_message(third_pause, 429, closed=True)
+check(
+    "a closed gate promises a probe, not a retry",
+    "closed" in closed_text and "retrying in" not in closed_text,
+    closed_text,
+)
+check(
+    "a week reads as days, not as 168.0h",
+    "7.0d" in closed_text,
+    closed_text,
+)
+closing.note_success()
+check(
+    "a real answer reopens the endpoint and restarts the streak",
+    closing.closed is False and closing.state()["consecutive_blocks"] == 0,
+    closing.state(),
+)
+check(
+    "the closed window can never undercut the ordinary cap",
+    server.RateLimitGate(
+        900.0, 14400.0, closed_after=1, closed_cooldown=60.0
+    ).block()
+    == 14400.0,
+)
+check(
+    "the escalation is on by default and longer than the cap",
+    server.CLOSED_AFTER_BLOCKS == 3
+    and server.CLOSED_COOLDOWN >= server.RATE_LIMIT_MAX_COOLDOWN,
+    (server.CLOSED_AFTER_BLOCKS, server.CLOSED_COOLDOWN),
+)
+scoped_closed = server.UpstreamGates(
+    ("quotes", "series"), 900.0, 14400.0, closed_after=1, closed_cooldown=604800.0
+)
+scoped_closed.block("series")
+check(
+    "the closed pause is per scope, and the host gate never escalates",
+    scoped_closed.closed() is True
+    and scoped_closed.state()["closed"] is True
+    and scoped_closed.state()["scopes"]["quotes"]["closed"] is False
+    and scoped_closed.state()["host"]["closed"] is False,
+    scoped_closed.state(),
+)
+
 # The recovery slowdown: a reopened quota is not an invitation to refill the
 # fan-out, so the first requests after a block are spaced wider apart.
 paced = server.UpstreamGates(
@@ -692,7 +822,8 @@ try:
     check("403 is not retried", forbidden_upstream.calls == 1, forbidden_upstream.calls)
     check(
         "403 pauses every scope",
-        server._UPSTREAM_GATES.closed_scopes() == ["quotes", "series"],
+        server._UPSTREAM_GATES.closed_scopes()
+        == ["quotes", "series", "anchors", "daily"],
         server._UPSTREAM_GATES.closed_scopes(),
     )
     check(
@@ -715,7 +846,7 @@ try:
         and server._UPSTREAM_GATES.state()["host"]["status"] == 403,
         server._UPSTREAM_GATES.state()["host"],
     )
-    for forbidden_scope in ("quotes", "series"):
+    for forbidden_scope in ("quotes", "series", "anchors"):
         try:
             server.fetch_json("https://example.invalid/history", forbidden_scope)
             check(f"{forbidden_scope} fails fast behind the 403 gate", False)
@@ -744,6 +875,10 @@ try:
 
     server.fetch_quote = blocked_fetch_quote
     server.fetch_history = blocked_fetch_history
+    # No anchors or daily series either: this is the "nothing cached anywhere"
+    # case, and either backfill would otherwise give every card a price from disk.
+    server.ANCHORS_ENABLED = False
+    server.DAILY_ENABLED = False
     try:
         with tempfile.TemporaryDirectory() as tmp:
             blocked = server.MarketData(config, server.DiskCache(Path(tmp)))
@@ -753,7 +888,8 @@ try:
                     "a 403 pauses every scope in the payload",
                     blocked_payload["rate_limited"] is True
                     and blocked_payload["rate_limited_status"] == 403
-                    and blocked_payload["rate_limited_scopes"] == ["quotes", "series"],
+                    and blocked_payload["rate_limited_scopes"]
+                    == ["quotes", "series", "anchors", "daily"],
                     (
                         blocked_payload["rate_limited_status"],
                         blocked_payload["rate_limited_scopes"],
@@ -782,6 +918,8 @@ try:
             finally:
                 blocked.close()
     finally:
+        server.ANCHORS_ENABLED = True
+        server.DAILY_ENABLED = True
         server.fetch_quote = fake_fetch_quote
         server.fetch_history = fake_fetch_history
 finally:
@@ -926,6 +1064,214 @@ with tempfile.TemporaryDirectory() as tmp:
     check("a disabled store loads nothing", off.load("world") == [])
     check("a disabled store reports itself", off.stats()["enabled"] is False, off.stats())
 
+# ---------------------------------------------------------------------------
+# Dated anchors.  simple_chart_history is closed to anonymous callers, but
+# performance_values still answers: it returns the price at fixed offsets
+# (1w .. 10y), which is what gives a range a shape before enough samples exist.
+# ---------------------------------------------------------------------------
+anchor_payload = {
+    "dateW1Last": "2026-11-27",
+    "lastPriceW1": 7297.49,
+    "dateW4Last": "2026-11-04T00:00:00.000+00:00",
+    "lastPriceW4": 7688.62,
+    "dateM3Last": "2026-09-04",
+    "lastPriceM3": "7718.6",
+    "dateM6Last": "2026-06-04",
+    "lastPriceM6": 7584.31,
+    # The funds launched in 2025, so Onvista sends "" for the offsets it has no
+    # price for -- and 0/None/garbage for a field it cannot fill.  All must be
+    # dropped, or the chart draws a crash to zero.
+    "dateY3Last": "",
+    "lastPriceY3": "",
+    "dateY5Last": "2021-12-03",
+    "lastPriceY5": 0,
+    "dateY7Last": None,
+    "lastPriceY7": 4538.43,
+    "dateY10Last": "not-a-date",
+    "lastPriceY10": 3112.76,
+}
+parsed_anchors = server.parse_anchors(anchor_payload)
+check(
+    "parse_anchors keeps the offsets it can date",
+    len(parsed_anchors) == 4,
+    parsed_anchors,
+)
+check(
+    "parse_anchors sorts them by date",
+    [value for _stamp, value in parsed_anchors] == [7584.31, 7718.6, 7688.62, 7297.49],
+    parsed_anchors,
+)
+check(
+    "parse_anchors drops a blank date, a zero price and a garbage date",
+    all(value > 0 for _stamp, value in parsed_anchors),
+    parsed_anchors,
+)
+check(
+    "parse_anchors reads a date without a time as UTC",
+    parsed_anchors[-1][0]
+    == int(datetime(2026, 11, 27, tzinfo=timezone.utc).timestamp() * 1000),
+    parsed_anchors[-1],
+)
+try:
+    server.parse_anchors([])
+    check("parse_anchors rejects a non-object", False)
+except server.UpstreamError:
+    check("parse_anchors rejects a non-object", True)
+check(
+    "anchor_url asks performance_values, not the throttled chart endpoint",
+    server.anchor_url(config.instruments["world"]).endswith(
+        "/instruments/FUND/302303457/performance_values?range=1Y"
+    ),
+    server.anchor_url(config.instruments["world"]),
+)
+extrema = server.parse_anchors(
+    {
+        # dateW1Last sits a week before the last trading day, i.e. outside a
+        # 7-day window; the 1W extrema are inside it, which is what gives the
+        # shortest range a line on a fresh deployment.
+        "dateW1High": "2026-12-02T12:00:00.000+00:00",
+        "highPriceW1": 7427.36,
+        "dateW1Low": "2026-12-04T12:00:00.000+00:00",
+        "lowPriceW1": 7269.2,
+        "dateM1High": "",
+        "highPriceM1": 7681.29,
+    }
+)
+check(
+    "parse_anchors reads the dated window extrema too",
+    [round(value, 2) for _stamp, value in extrema] == [7427.36, 7269.2],
+    extrema,
+)
+
+check(
+    "a fresh upstream series outranks the backfill",
+    server.chart_source(upstream=30, samples=9, anchors=9, stale=False) == "upstream",
+)
+check(
+    "a stale series is replaced by samples plus anchors",
+    server.chart_source(upstream=30, samples=9, anchors=9, stale=True)
+    == "local+anchors",
+)
+check(
+    "samples on their own are still a local line",
+    server.chart_source(upstream=0, samples=9, anchors=0, stale=False) == "local",
+)
+check(
+    "anchors on their own backfill a fresh deployment",
+    server.chart_source(upstream=0, samples=0, anchors=9, stale=False) == "anchors",
+)
+check(
+    "one anchor plus one sample is a line",
+    server.chart_source(upstream=0, samples=1, anchors=1, stale=True) == "anchors",
+)
+check(
+    "a single point is not a line",
+    server.chart_source(upstream=0, samples=1, anchors=0, stale=False) == "none"
+    and server.chart_source(upstream=1, samples=0, anchors=0, stale=False) == "none",
+)
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    store = server.HistoryStore(Path(tmp))
+    check(
+        "history rejects a path-traversal anchor id",
+        store.anchor_path("../etc/passwd") is None,
+    )
+    check("a missing anchor file is not an error", store.load_anchors("world") == [])
+    anchor_fetched = server.now_ms()
+    check(
+        "anchors are written atomically",
+        store.save_anchors(
+            "world",
+            [[anchor_fetched - 86400000, 90.0], [anchor_fetched, 95.0]],
+            anchor_fetched,
+        )
+        is True,
+    )
+    check(
+        "anchors load back in order",
+        store.load_anchors("world")
+        == [[anchor_fetched - 86400000, 90.0], [anchor_fetched, 95.0]],
+        store.load_anchors("world"),
+    )
+    check(
+        "anchors honour the window start",
+        store.load_anchors("world", anchor_fetched) == [[anchor_fetched, 95.0]],
+        store.load_anchors("world", anchor_fetched),
+    )
+    check(
+        "a non-positive anchor is not written",
+        store.save_anchors("nah", [[anchor_fetched, 0.0]], anchor_fetched) is False,
+    )
+    anchor_stats = store.stats()
+    check(
+        "history stats count the backfilled instruments",
+        anchor_stats["anchor_instruments"] == 1
+        and isinstance(anchor_stats["anchors_fetched_at"], str),
+        anchor_stats,
+    )
+    (store.directory / "bad.anchors.json").write_text("not json", encoding="utf-8")
+    check("a corrupt anchor file is ignored", store.load_anchors("bad") == [])
+
+# The refetch cadence: once per ANCHOR_TTL, and never on a load that does not
+# need it -- that is the difference between a backfill and a sampler.
+with tempfile.TemporaryDirectory() as tmp:
+    anchor_calls = []
+
+    def counting_fetch_anchors(instrument):
+        anchor_calls.append(instrument.id)
+        return fake_fetch_anchors(instrument)
+
+    server.fetch_anchors = counting_fetch_anchors
+    try:
+        store = server.HistoryStore(Path(tmp) / "state")
+        data = server.MarketData(
+            config, server.DiskCache(Path(tmp) / "cache"), history=store
+        )
+        try:
+            # A timestamp is host uptime, so "not fetched yet" has to be a
+            # sentinel -- with 0.0 this suite passed on a long-uptime host and
+            # failed on a 2-minute-old CI runner, where ``now - 0.0`` is still
+            # inside the 24 h TTL.
+            check(
+                "a fresh process has not backfilled yet",
+                data._anchors_at == float("-inf"),
+                data._anchors_at,
+            )
+            data.dashboard("1m")
+            check(
+                "the first dashboard backfills every instrument",
+                len(anchor_calls) == len(config.instruments),
+                len(anchor_calls),
+            )
+            data.dashboard("1w")
+            check(
+                "a load inside the TTL does not refetch the anchors",
+                len(anchor_calls) == len(config.instruments),
+                len(anchor_calls),
+            )
+            data._anchors_at = float("-inf")  # pretend the TTL has passed
+            data.dashboard("1m")
+            check(
+                "the anchors are refetched once the TTL expires",
+                len(anchor_calls) == 2 * len(config.instruments),
+                len(anchor_calls),
+            )
+            server.ANCHORS_ENABLED = False
+            data._anchors_at = float("-inf")
+            data.dashboard("1m")
+            check(
+                "MARKETS_ANCHORS_ENABLED=0 stops the backfill",
+                len(anchor_calls) == 2 * len(config.instruments),
+                len(anchor_calls),
+            )
+        finally:
+            server.ANCHORS_ENABLED = True
+            data.close()
+    finally:
+        server.fetch_anchors = fake_fetch_anchors
+
+
 # The dashboard has to draw a line from those samples when the chart endpoint is
 # closed: same 429 as 2026-12-04, quotes still answering.
 def closed_history(instrument, upstream_range):
@@ -952,15 +1298,29 @@ with tempfile.TemporaryDirectory() as tmp:
     server._UPSTREAM_GATES.block("series", 600.0)
     try:
         payload, status = data.dashboard("1w")
+        # Escalate that same gate to its long window.  The payload must then say
+        # the endpoint is *closed* instead of promising a 4 h retry, and the
+        # snapshot TTL is stretched to the same week so nothing re-probes between
+        # the probes that cost a request each.
+        for _ in range(server.CLOSED_AFTER_BLOCKS):
+            expire(server._UPSTREAM_GATES.gate("series"))
+            server._UPSTREAM_GATES.block("series")
+        closed_payload, closed_status = data.dashboard("1w")
+        closed_health = data.health()
     finally:
         server.fetch_history = fake_fetch_history
         server._UPSTREAM_GATES.reset()
     world = payload["instruments"]["world"]
     check("a closed chart endpoint still answers 200", status == 200, status)
     check(
-        "a closed chart endpoint is drawn from the recorded samples",
-        world["points_source"] == "local",
+        "a closed chart endpoint is drawn from the samples and the backfill",
+        world["points_source"] == "local+anchors",
         world["points_source"],
+    )
+    check(
+        "the backfill reaches back past the first recorded sample",
+        world["window"]["first_ts"] <= recorded - 3 * 86400000 + 1000,
+        (world["window"]["first_ts"], recorded),
     )
     check(
         "the recorded line has the samples plus the quote",
@@ -980,14 +1340,684 @@ with tempfile.TemporaryDirectory() as tmp:
         payload["history"],
     )
     check(
+        "the payload reports the backfill",
+        payload["history"]["anchors_used"] is True
+        and payload["history"]["anchors_enabled"] is True
+        and payload["history"]["anchor_instruments"] == len(config.instruments),
+        payload["history"],
+    )
+    check(
         "the closed endpoint is still reported as rate-limited",
         payload["rate_limited"] is True and payload["rate_limited_scopes"] == ["series"],
         (payload["rate_limited"], payload["rate_limited_scopes"]),
     )
     check(
+        "a closed endpoint is reported as closed, not as a 4 h retry",
+        closed_status == 200
+        and closed_payload["rate_limited_closed"] is True
+        and closed_payload["upstream_retry_in_seconds"] > 86400,
+        (
+            closed_status,
+            closed_payload.get("rate_limited_closed"),
+            closed_payload.get("upstream_retry_in_seconds"),
+        ),
+    )
+    check(
+        "healthz marks the closed scope, and the charts still answer",
+        closed_health["upstream"]["closed"] is True
+        and closed_health["upstream"]["scopes"]["series"]["closed"] is True
+        and closed_payload["instruments"]["world"]["points_source"] == "local+anchors",
+        (closed_health["upstream"], closed_payload["instruments"]["world"]["points_source"]),
+    )
+    check(
         "healthz reports the recording too",
         data.health()["history"]["samples"] >= 4,
         data.health()["history"],
+    )
+
+# A fresh deployment has no samples at all, and the backfill alone must still
+# draw a line -- otherwise the first month of a new install shows empty charts.
+with tempfile.TemporaryDirectory() as tmp:
+    server._UPSTREAM_GATES.reset()
+    store = server.HistoryStore(Path(tmp) / "state")
+    backfilled = server.now_ms()
+    for item_id in config.instruments:
+        store.save_anchors(
+            item_id,
+            [
+                [backfilled - 90 * 86400000, 88.0],
+                [backfilled - 30 * 86400000, 93.0],
+                [backfilled - 7 * 86400000, 96.0],
+            ],
+            backfilled,
+        )
+    data = server.MarketData(
+        config, server.DiskCache(Path(tmp) / "cache"), history=store
+    )
+    # Keep the refetch out of the way: this case is about what the stored
+    # anchors alone can draw.
+    data._anchors_at = time.monotonic()
+    server.fetch_history = closed_history
+    server._UPSTREAM_GATES.block("series", 600.0)
+    try:
+        anchors_payload, anchors_status = data.dashboard("3m")
+    finally:
+        server.fetch_history = fake_fetch_history
+        server._UPSTREAM_GATES.reset()
+        data.close()
+    anchors_world = anchors_payload["instruments"]["world"]
+    check(
+        "a fresh deployment draws the backfilled anchors",
+        anchors_world["points_source"] == "anchors",
+        anchors_world["points_source"],
+    )
+    check(
+        "the backfilled line has a measurable change",
+        anchors_status == 200
+        and isinstance(anchors_world["window"]["change_pct"], (int, float)),
+        anchors_world["window"],
+    )
+    check(
+        "the backfill is not reported as recorded history",
+        anchors_payload["history"]["used"] is False
+        and anchors_payload["history"]["anchors_used"] is True,
+        anchors_payload["history"],
+    )
+
+
+# --------------------------------------------------------------- ledger series
+# price-fetcher writes bean_folder/prices.bean (`DATE price SYMBOL VALUE EUR`),
+# which is the only *dense* daily history the portfolio funds have while Onvista
+# keeps its chart endpoint shut.  The parser must ignore the rest of that file (it
+# is a personal ledger too) and a missing file must not raise.
+ledger_ms = int(datetime(2026, 3, 3, tzinfo=timezone.utc).timestamp() * 1000)
+check(
+    "a price directive is a dated point",
+    server.parse_ledger_line("2026-03-03 price MSCIG 10.881999969482422 EUR")
+    == ("MSCIG", ledger_ms, 10.881999969482422),
+    server.parse_ledger_line("2026-03-03 price MSCIG 10.881999969482422 EUR"),
+)
+check("the directive's date is midnight UTC", ledger_ms % 86400000 == 0, ledger_ms)
+check(
+    "something that is not a price directive is not a point",
+    server.parse_ledger_line("2026-03-03 open Assets:Bank EUR") is None
+    and server.parse_ledger_line("; generated by price-fetcher") is None
+    and server.parse_ledger_line("") is None,
+)
+check(
+    "a zero, impossible or unparseable price is dropped",
+    server.parse_ledger_line("2026-03-03 price MSCIG 0 EUR") is None
+    and server.parse_ledger_line("2026-13-03 price MSCIG 1 EUR") is None
+    and server.parse_ledger_line("2026-03-03 price MSCIG abc EUR") is None,
+)
+check(
+    "a price directive without a currency still parses",
+    server.parse_ledger_line("2026-03-03 price MSCIG 12.5")
+    == ("MSCIG", ledger_ms, 12.5),
+)
+
+with tempfile.TemporaryDirectory() as tmp:
+    ledger_path = Path(tmp) / "prices.bean"
+    ledger_path.write_text(
+        "; generated by price-fetcher\n"
+        "2026-03-03 price MSCIG 10.0 EUR\n"
+        "2026-03-04 price MSCIG 11.0 EUR\n"
+        "2026-03-05 price MSCIG 12.0 EUR\n",
+        encoding="utf-8",
+    )
+    ledger = server.LedgerSeries(ledger_path)
+    check(
+        "the ledger exposes one series per commodity",
+        [point[1] for point in ledger.points("MSCIG")] == [10.0, 11.0, 12.0],
+        ledger.points("MSCIG"),
+    )
+    check("an unknown commodity has no series", ledger.points("NOPE") == [])
+    check("an empty commodity name has no series", ledger.points("") == [])
+    check(
+        "the ledger reports what it read",
+        ledger.stats()["available"] is True
+        and ledger.stats()["instruments"] == 1
+        and ledger.stats()["points"] == 3
+        and ledger.stats()["symbols"] == ["MSCIG"],
+        ledger.stats(),
+    )
+    check(
+        "a window filters the ledger by date",
+        len(ledger.points("MSCIG", ledger_ms + 86400000)) == 2,
+        ledger.points("MSCIG", ledger_ms + 86400000),
+    )
+    ledger_path.write_text("2026-04-01 price MSCIG 20.0 EUR\n", encoding="utf-8")
+    check(
+        "a rewritten ledger is re-read",
+        [point[1] for point in ledger.points("MSCIG")] == [20.0],
+        ledger.points("MSCIG"),
+    )
+    check(
+        "a missing ledger is not an error",
+        server.LedgerSeries(Path(tmp) / "absent.bean").stats()["available"] is False,
+    )
+    # A ledger this process cannot read used to be indistinguishable from a
+    # missing one: price-fetcher writes prices.bean as uid 1000 and the container
+    # reads it as uid 10001, so an owner-only mode (mktemp's 0600, which the
+    # writer preserved) produced available=false with nothing explaining it.
+    if os.geteuid() != 0:
+        unreadable = Path(tmp) / "unreadable.bean"
+        unreadable.write_text("2026-03-03 price MSCIG 10.0 EUR\n", encoding="utf-8")
+        unreadable.chmod(0o000)
+        try:
+            blocked = server.LedgerSeries(unreadable)
+            blocked_stats = blocked.stats()
+            check(
+                "an unreadable ledger says why it is empty",
+                blocked_stats["available"] is False
+                and isinstance(blocked_stats["error"], str)
+                and "unreadable.bean" in blocked_stats["error"],
+                blocked_stats,
+            )
+            unreadable.chmod(0o644)
+            again = blocked.stats()
+            check(
+                "the error clears once the ledger is readable",
+                again["available"] is True and again["error"] is None,
+                again,
+            )
+        finally:
+            unreadable.chmod(0o644)
+
+check(
+    "the fund ledger is its own source name",
+    server.chart_source(upstream=0, samples=0, anchors=0, stale=False, ledger=190)
+    == "ledger",
+    server.chart_source(upstream=0, samples=0, anchors=0, stale=False, ledger=190),
+)
+check(
+    "every contributing source is named",
+    server.chart_source(upstream=0, samples=4, anchors=9, stale=True, ledger=190)
+    == "local+ledger+anchors"
+    and server.chart_source(upstream=0, samples=0, anchors=9, stale=True, ledger=2)
+    == "ledger+anchors",
+    (
+        server.chart_source(upstream=0, samples=4, anchors=9, stale=True, ledger=190),
+        server.chart_source(upstream=0, samples=0, anchors=9, stale=True, ledger=2),
+    ),
+)
+check(
+    "a single ledger point is not a line",
+    server.chart_source(upstream=0, samples=0, anchors=0, stale=False, ledger=1)
+    == "none",
+)
+check(
+    "a fresh upstream series still outranks the ledger",
+    server.chart_source(upstream=30, samples=4, anchors=9, stale=False, ledger=190)
+    == "upstream",
+)
+
+with tempfile.TemporaryDirectory() as tmp:
+    server._UPSTREAM_GATES.reset()
+    ledger_path = Path(tmp) / "prices.bean"
+    midnight = datetime.now(timezone.utc).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    lines = []
+    for back in range(40):
+        day = (midnight - timedelta(days=back)).strftime("%Y-%m-%d")
+        lines.append(f"{day} price MSCIG {10.0 + back / 10.0} EUR")
+        lines.append(f"{day} price EMIM {12.0 + back / 10.0} EUR")
+    ledger_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    store = server.HistoryStore(Path(tmp) / "state")
+    data = server.MarketData(
+        config,
+        server.DiskCache(Path(tmp) / "cache"),
+        history=store,
+        ledger=server.LedgerSeries(ledger_path),
+    )
+    server.fetch_history = closed_history
+    server._UPSTREAM_GATES.block("series", 600.0)
+    try:
+        payload, status = data.dashboard("3m")
+        health = data.health()
+    finally:
+        server.fetch_history = fake_fetch_history
+        server._UPSTREAM_GATES.reset()
+        data.close()
+    world = payload["instruments"]["world"]
+    sp500 = payload["instruments"]["sp500"]
+    check(
+        "a closed chart endpoint still draws the funds from the ledger",
+        status == 200
+        and world["points_source"] in {"ledger", "ledger+anchors"}
+        and len(world["points"]) >= 40,
+        (status, world["points_source"], len(world["points"])),
+    )
+    check(
+        "the ledger line covers the window instead of starting at the deploy",
+        world["window"]["first_ts"] <= server.now_ms() - 39 * 86400000,
+        world["window"],
+    )
+    check(
+        "an instrument without a ledger symbol does not claim one",
+        "ledger" not in sp500["points_source"],
+        sp500["points_source"],
+    )
+    check(
+        "only the mapped instruments are read from the ledger",
+        payload["history"]["ledger"]["symbols"] == ["EMIM", "MSCIG"]
+        and payload["history"]["ledger"]["instruments"] == 2,
+        payload["history"]["ledger"],
+    )
+    check(
+        "the payload reports the ledger",
+        payload["history"]["ledger_used"] is True
+        and payload["history"]["ledger"]["available"] is True,
+        payload["history"],
+    )
+    check(
+        "healthz reports the ledger too",
+        health["history"]["ledger"]["available"] is True
+        and health["history"]["ledger"]["points"] == 80,
+        health["history"]["ledger"],
+    )
+
+
+# ------------------------------------------------------- daily series backfill
+# Onvista's *_history family is closed to anonymous callers and its anchors carry
+# about 14 dates a year, so the markets tab had no line at all for 1W and a
+# straight stub for 1Y (reported 2026-12-08).  The daily backfill is the answer
+# rather than another workaround: one Yahoo Finance chart series per instrument,
+# ~1250 daily closes each, kept on disk so a throttled day still draws.
+yahoo_payload = {
+    "chart": {
+        "result": [
+            {
+                "meta": {"currency": "USD", "symbol": "^GSPC"},
+                "timestamp": [
+                    1764547200,  # 2025-12-01
+                    1764633600,
+                    1764720000,  # a holiday: the close is null
+                    1764806400,
+                    1764892800,  # a bad print: Yahoo sends 0
+                ],
+                "indicators": {
+                    "quote": [{"close": [7000.5, 7010.25, None, 7020.0, 0]}]
+                },
+            }
+        ],
+        "error": None,
+    }
+}
+daily_points, daily_currency = server.parse_yahoo_series(yahoo_payload)
+check(
+    "a Yahoo series is one point per trading day",
+    [round(value, 2) for _stamp, value in daily_points] == [7000.5, 7010.25, 7020.0],
+    daily_points,
+)
+check(
+    "a daily series keeps its currency",
+    daily_currency == "USD",
+    daily_currency,
+)
+check(
+    "epoch seconds become millisecond points",
+    daily_points[0][0] == 1764547200000,
+    daily_points[0],
+)
+check(
+    "a null close and a zero print are dropped, not drawn as a crash",
+    0.0 not in [value for _stamp, value in daily_points],
+    daily_points,
+)
+for label, broken in (
+    ("not an object", []),
+    ("no chart block", {}),
+    ("a chart-level error", {"chart": {"error": {"description": "Not Found"}}}),
+    ("no result", {"chart": {"result": [], "error": None}}),
+    (
+        "no timestamps",
+        {"chart": {"result": [{"timestamp": None}], "error": None}},
+    ),
+    (
+        "no quote series",
+        {"chart": {"result": [{"timestamp": [1], "indicators": {}}], "error": None}},
+    ),
+    (
+        "no closes",
+        {
+            "chart": {
+                "result": [
+                    {"timestamp": [1764547200], "indicators": {"quote": [{}]}}
+                ],
+                "error": None,
+            }
+        },
+    ),
+):
+    try:
+        server.parse_yahoo_series(broken)
+        check(f"parse_yahoo_series rejects {label}", False)
+    except server.UpstreamError:
+        check(f"parse_yahoo_series rejects {label}", True)
+
+one_day_ms = 86400000
+check(
+    "invert turns EUR/USD into USD/EUR",
+    server.compose_daily([[BASE_MS, 1.25]], invert=True) == [[BASE_MS, 0.8]],
+    server.compose_daily([[BASE_MS, 1.25]], invert=True),
+)
+check(
+    "divide_by converts into the unit the card prints",
+    [round(point[1], 2) for point in server.compose_daily(
+        [[BASE_MS, 3792.1]], reference=[[BASE_MS, 1.0871]]
+    )]
+    == [3488.27],
+    server.compose_daily([[BASE_MS, 3792.1]], reference=[[BASE_MS, 1.0871]]),
+)
+check(
+    "the closest reference stamp wins, in either direction",
+    server.compose_daily(
+        [[BASE_MS, 10.0]],
+        # two days back vs one day ahead: the nearer (later) rate is the one used
+        reference=[[BASE_MS - 2 * one_day_ms, 5.0], [BASE_MS + one_day_ms, 4.0]],
+    )
+    == [[BASE_MS, 2.5]],
+    server.compose_daily(
+        [[BASE_MS, 10.0]],
+        reference=[[BASE_MS - 2 * one_day_ms, 5.0], [BASE_MS + one_day_ms, 4.0]],
+    ),
+)
+check(
+    "a reference a month away is refused instead of guessed",
+    server.compose_daily(
+        [[BASE_MS, 10.0]], reference=[[BASE_MS + 30 * one_day_ms, 2.0]]
+    )
+    == [],
+)
+check(
+    "an empty reference series draws nothing",
+    server.compose_daily([[BASE_MS, 10.0]], reference=[]) == [],
+)
+check(
+    "a flat series is its own whole line",
+    server.compose_daily([[BASE_MS, 10.0]]) == [[BASE_MS, 10.0]],
+)
+check(
+    "daily_url percent-encodes the ticker",
+    server.daily_url("^GSPC").endswith("/%5EGSPC?range=5y&interval=1d")
+    and "/BZ%3DF?" in server.daily_url("BZ=F")
+    and "/EURUSD%3DX?" in server.daily_url("EURUSD=X"),
+    (server.daily_url("^GSPC"), server.daily_url("BZ=F")),
+)
+daily_scope = []
+saved_fetch_json = server.fetch_json
+
+
+def recording_fetch_json(url, scope, headers=None):
+    daily_scope.append((url, scope, (headers or {}).get("User-Agent")))
+    return yahoo_payload
+
+
+server.fetch_json = recording_fetch_json
+try:
+    daily_record = REAL_FETCH_DAILY_SYMBOL("^GSPC")
+finally:
+    server.fetch_json = saved_fetch_json
+check(
+    "the daily backfill uses its own gate scope and the bare UA",
+    daily_scope
+    == [
+        (
+            "https://query1.finance.yahoo.com/v8/finance/chart/%5EGSPC"
+            "?range=5y&interval=1d",
+            "daily",
+            "Mozilla/5.0",
+        )
+    ],
+    daily_scope,
+)
+check(
+    "a fetched daily series carries its symbol and currency",
+    daily_record["symbol"] == "^GSPC"
+    and daily_record["currency"] == "USD"
+    and len(daily_record["points"]) == 3,
+    daily_record,
+)
+check(
+    "the daily backfill has a registered rate-limit gate",
+    "daily" in server._UPSTREAM_GATES.state()["scopes"],
+    sorted(server._UPSTREAM_GATES.state()["scopes"]),
+)
+
+check(
+    "every markets instrument has a daily series and no fund does",
+    {item.id: item.daily.key() for item in config.instruments.values() if item.daily}
+    == {
+        "sp500": "^GSPC",
+        "nasdaq": "^IXIC",
+        "brent": "BZ=F",
+        "gold_eur": "GC=F/EURUSD=X",
+        "usdeur": "EURUSD=X!invert",
+        "btc_eur": "BTC-EUR",
+    },
+    {item.id: item.daily.key() for item in config.instruments.values() if item.daily},
+)
+check(
+    "a derived series lists the symbols it needs",
+    config.instruments["gold_eur"].daily.symbols() == ("GC=F", "EURUSD=X")
+    and config.instruments["usdeur"].daily.symbols() == ("EURUSD=X",),
+    config.instruments["gold_eur"].daily.symbols(),
+)
+with tempfile.TemporaryDirectory() as tmp:
+    store = server.HistoryStore(Path(tmp))
+    check(
+        "a daily series has its own document per instrument",
+        store.daily_path("sp500") == store.directory / "sp500.daily.json",
+        store.daily_path("sp500"),
+    )
+    check(
+        "a missing daily document is not an error",
+        store.load_daily("sp500", "^GSPC") == [],
+    )
+    daily_stamp = server.now_ms()
+    check(
+        "the daily series is written atomically",
+        store.save_daily(
+            "sp500",
+            [[daily_stamp - one_day_ms, 7000.0], [daily_stamp, 7010.0]],
+            daily_stamp,
+            "^GSPC",
+        )
+        is True,
+    )
+    check(
+        "the daily series loads back in order",
+        store.load_daily("sp500", "^GSPC")
+        == [[daily_stamp - one_day_ms, 7000.0], [daily_stamp, 7010.0]],
+        store.load_daily("sp500", "^GSPC"),
+    )
+    check(
+        "the daily series honours the window start",
+        store.load_daily("sp500", "^GSPC", daily_stamp) == [[daily_stamp, 7010.0]],
+        store.load_daily("sp500", "^GSPC", daily_stamp),
+    )
+    check(
+        "a document fetched for another symbol is refused",
+        store.load_daily("sp500", "^IXIC") == [],
+        store.load_daily("sp500", "^IXIC"),
+    )
+    check(
+        "a non-positive daily close is not written",
+        store.save_daily("nah", [[daily_stamp, 0.0]], daily_stamp, "NOPE") is False,
+    )
+    daily_stats = store.stats()
+    check(
+        "history stats count the daily series",
+        daily_stats["daily_instruments"] == 1
+        and daily_stats["daily_points"] == 2
+        and isinstance(daily_stats["daily_fetched_at"], str),
+        daily_stats,
+    )
+    # The two documents live side by side: an anchor file must not shadow the
+    # daily series of the same instrument.
+    store.save_anchors(
+        "sp500", [[daily_stamp - one_day_ms, 1.0], [daily_stamp, 2.0]], daily_stamp
+    )
+    check(
+        "anchors and the daily series coexist",
+        len(store.load_anchors("sp500")) == 2
+        and len(store.load_daily("sp500", "^GSPC")) == 2,
+        (store.load_anchors("sp500"), store.load_daily("sp500", "^GSPC")),
+    )
+    (store.directory / "bad.daily.json").write_text("not json", encoding="utf-8")
+    check(
+        "a corrupt daily document is ignored",
+        store.load_daily("bad", "ANY") == [],
+    )
+
+
+# The refetch cadence, and what the cards do with the series: one request per
+# distinct symbol (gold needs its FX reference, EUR/USD is shared), then nothing
+# until the TTL expires -- and never a probe when the whole thing is switched off.
+DAILY_SYMBOLS = ["BTC-EUR", "BZ=F", "EURUSD=X", "GC=F", "^GSPC", "^IXIC"]
+with tempfile.TemporaryDirectory() as tmp:
+    daily_calls = []
+
+    def counting_fetch_daily_symbol(symbol):
+        daily_calls.append(symbol)
+        return fake_fetch_daily_symbol(symbol)
+
+    server.fetch_daily_symbol = counting_fetch_daily_symbol
+    server._UPSTREAM_GATES.reset()
+    try:
+        store = server.HistoryStore(Path(tmp) / "state")
+        data = server.MarketData(
+            config, server.DiskCache(Path(tmp) / "cache"), history=store
+        )
+        try:
+            check(
+                "a fresh process has not backfilled the daily series yet",
+                data._daily_at == float("-inf"),
+                data._daily_at,
+            )
+            data.dashboard("1m")
+            check(
+                "the first dashboard fetches each distinct symbol once",
+                sorted(daily_calls) == DAILY_SYMBOLS,
+                daily_calls,
+            )
+            data.dashboard("1w")
+            check(
+                "a load inside the TTL does not refetch the series",
+                len(daily_calls) == len(DAILY_SYMBOLS),
+                len(daily_calls),
+            )
+            data._daily_at = float("-inf")  # pretend the TTL has passed
+            data.dashboard("1m")
+            check(
+                "the series are refetched once the TTL expires",
+                len(daily_calls) == 2 * len(DAILY_SYMBOLS),
+                len(daily_calls),
+            )
+            server.DAILY_ENABLED = False
+            data._daily_at = float("-inf")
+            data.dashboard("1m")
+            check(
+                "MARKETS_DAILY_ENABLED=0 stops the backfill",
+                len(daily_calls) == 2 * len(DAILY_SYMBOLS),
+                len(daily_calls),
+            )
+        finally:
+            server.DAILY_ENABLED = True
+            data.close()
+    finally:
+        server.fetch_daily_symbol = fake_fetch_daily_symbol
+        server._UPSTREAM_GATES.reset()
+
+def fixed_fetch_anchors(instrument):
+    """Anchors that reach further back than the 60-day daily series on purpose."""
+
+    now = server.now_ms()
+    return {
+        "id": instrument.id,
+        "points": [
+            [now - 200 * one_day_ms, 90.0],
+            [now - 30 * one_day_ms, 95.0],
+            [now - 3 * one_day_ms, 98.0],
+        ],
+        "fetched_at": now,
+    }
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    server._UPSTREAM_GATES.reset()
+    server.fetch_anchors = fixed_fetch_anchors
+    server.fetch_history = closed_history
+    server._UPSTREAM_GATES.block("series", 600.0)
+    store = server.HistoryStore(Path(tmp) / "state")
+    data = server.MarketData(
+        config, server.DiskCache(Path(tmp) / "cache"), history=store
+    )
+    try:
+        payload, status = data.dashboard("1y")
+        health = data.health()
+    finally:
+        data.close()
+        server.fetch_history = fake_fetch_history
+        server.fetch_anchors = fake_fetch_anchors
+        server._UPSTREAM_GATES.reset()
+    sp500 = payload["instruments"]["sp500"]
+    sp500_values = [round(point[1], 2) for point in sp500["points"]]
+    check(
+        "the markets card is drawn from the daily series",
+        status == 200 and "daily" in sp500["points_source"].split("+"),
+        (status, sp500["points_source"]),
+    )
+    check(
+        "the daily series covers the whole window, not the deploy date",
+        sp500["window"]["first_ts"] <= server.now_ms() - 59 * one_day_ms,
+        sp500["window"],
+    )
+    check(
+        "an older anchor still reaches further back than the series",
+        90.0 in sp500_values,
+        sp500_values[:4],
+    )
+    check(
+        "anchors inside the daily window are dropped, not interleaved",
+        95.0 not in sp500_values and 98.0 not in sp500_values,
+        sp500_values,
+    )
+    check(
+        "the funds do not claim a daily series",
+        "daily" not in payload["instruments"]["world"]["points_source"].split("+"),
+        payload["instruments"]["world"]["points_source"],
+    )
+    check(
+        "the payload reports the daily backfill",
+        payload["history"]["daily_used"] is True
+        and payload["history"]["daily_enabled"] is True
+        and payload["history"]["daily"]["instruments"] == len(DAILY_SYMBOLS)
+        and payload["history"]["daily"]["points"] >= 6 * 60,
+        payload["history"]["daily"],
+    )
+    check(
+        "the payload names the symbol each series was fetched for",
+        payload["history"]["daily"]["sources"]["usdeur"] == "EURUSD=X!invert",
+        payload["history"]["daily"]["sources"],
+    )
+    check(
+        "healthz reports the daily backfill too",
+        health["history"]["daily"]["expected"] == len(DAILY_SYMBOLS)
+        and health["history"]["daily"]["error"] is None
+        and health["history"]["daily_points"] >= 6 * 60,
+        health["history"]["daily"],
+    )
+    check(
+        "a live quote is not labelled stale just because the chart endpoint is",
+        payload["instruments"]["sp500"]["stale"] is False
+        and payload["instruments"]["sp500"]["series_stale"] is True,
+        (
+            payload["instruments"]["sp500"]["stale"],
+            payload["instruments"]["sp500"]["series_stale"],
+        ),
     )
 
 

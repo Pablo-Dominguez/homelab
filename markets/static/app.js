@@ -168,14 +168,23 @@
     return Math.round(hours / 24) + " d ago";
   }
 
-  /* The chart history this service records itself (HistoryStore in server.py).
-   * Onvista answers 429 to anonymous callers on its chart endpoint, so a card's
-   * line is built from the price samples written on every quote poll. Payload
-   * block: {enabled, writable, directory, instruments, samples, stored_since,
-   * compacted_at, used}. */
+  /* The chart history this service records itself (HistoryStore in server.py),
+   * the fund NAV history the price-fetcher keeps in the ledger next door
+   * (prices.bean) and the dated anchors fetched from performance_values (still
+   * open).  Onvista answers 429 to anonymous callers on its chart endpoint, so a
+   * card's line is built from whichever of those three exist.
+   * Payload block: {enabled, writable, directory, instruments, samples,
+   * stored_since, compacted_at, anchor_instruments, anchors_fetched_at, used,
+   * anchors_used, anchors_enabled, ledger_used, ledger{available,...}}. */
   function historyInfo() {
     const payload = state.payload || {};
     return payload.history || {};
+  }
+
+  /* "a", "a and b", "a, b and c" -- the notes below list up to three sources. */
+  function listPhrases(parts) {
+    if (parts.length <= 1) return parts.join("");
+    return parts.slice(0, -1).join(", ") + " and " + parts[parts.length - 1];
   }
 
   function historySince() {
@@ -184,18 +193,42 @@
     return Number.isFinite(ms) ? formatDateTime(ms, false) : "";
   }
 
-  /* What the withdrawn-endpoint banner adds once there is recorded history: the
-   * charts are not empty, they just use the samples written here. */
+  /* What the withdrawn-endpoint banner adds once there is a line to show: the
+   * charts are not empty, they just use the samples written here, the fund NAV
+   * history read from the ledger, the daily series backfilled from the market
+   * data upstream and/or the dated anchors backfilled from performance_values. */
   function recordedNote() {
     const history = historyInfo();
-    if (!history.instruments) return "";
     const since = historySince();
-    return (
-      " The charts are drawn from the price samples this dashboard recorded " +
-      "itself" +
-      (since ? " since " + since : "") +
-      "."
-    );
+    const recorded = Number(history.instruments) > 0;
+    const backfilled = history.anchors_used === true;
+    const ledger = history.ledger_used === true;
+    const daily = history.daily_used === true;
+    if (!recorded && !backfilled && !ledger && !daily) return "";
+    const parts = [];
+    if (recorded) {
+      parts.push(
+        "the price samples this dashboard recorded itself" +
+          (since ? " since " + since : "")
+      );
+    }
+    if (ledger) {
+      parts.push("the fund NAV history price-fetcher writes into prices.bean");
+    }
+    if (daily) {
+      parts.push("the daily market history backfilled from Yahoo Finance");
+    }
+    if (backfilled) {
+      parts.push("Onvista's dated price anchors (1W\u20261Y)");
+    }
+    if (!recorded && !ledger && !daily) {
+      return (
+        " The charts are drawn from " +
+        listPhrases(parts) +
+        " \u2014 nothing has been recorded here yet."
+      );
+    }
+    return " The charts are drawn from " + listPhrases(parts) + ".";
   }
 
   function setNotice(message, kind) {
@@ -436,12 +469,23 @@
       ? "Updated " + formatDateTime(payload.generated_at, true)
       : "";
 
+    // A closed history endpoint answers 429 on every single load, so the banner
+    // used to be permanent: "N requests failed" about a source the charts
+    // already work around, on cards that were drawing a line.  Only speak up
+    // when a card is actually missing something -- no line, or no price -- and
+    // let each card's chip carry the rest (the 429 state stays in /api/healthz).
+    const missing = Object.values(payload.instruments || {}).filter(
+      (item) => !Array.isArray(item.points) || item.points.length < 2
+    ).length;
+
     if (status === 503) {
       setNotice(
         "No instrument could be priced right now \u2014 the upstream source " +
           "is unreachable and there is no cached data yet.",
         "error"
       );
+    } else if (!missing) {
+      setNotice("");
     } else if (payload.rate_limited) {
       // 429 = a throttled endpoint, 403 = the upstream refuses this client. Both
       // make the service back off on its own (RateLimitGate in server.py) while
@@ -450,42 +494,56 @@
       const scopes = Array.isArray(payload.rate_limited_scopes)
         ? payload.rate_limited_scopes
         : [];
-      const labels = { series: "chart history", quotes: "price quotes" };
+      const labels = {
+        series: "chart history",
+        quotes: "price quotes",
+        anchors: "price anchors",
+      };
       const what =
         scopes.length === 1 && labels[scopes[0]] ? labels[scopes[0]] : "requests";
       const forbidden = Number(payload.rate_limited_status) === 403;
-      const wait = Math.max(
+      const waitMin = Math.max(
         1,
         Math.round((Number(payload.upstream_retry_in_seconds) || 0) / 60)
       );
+      // A closed endpoint waits in days, and "next attempt in 10080 min" reads
+      // like a bug: name the unit the gate actually chose.
+      const waitDays = Math.round(waitMin / 1440);
+      const wait =
+        waitMin >= 1440
+          ? waitDays + (waitDays === 1 ? " day" : " days")
+          : waitMin + " min";
       // A 429 that survives cooldown after cooldown is not a busy endpoint. An
       // endpoint closed to anonymous clients (Onvista's history API did that on
       // 2026-12-04) keeps answering 429 until the vendor reopens it, so "next
       // attempt in N min" would promise a recovery that never comes. Only the
       // series scope can sit in that state while the price cards keep working.
       const blocks = Number(payload.rate_limited_blocks) || 0;
+      // rate_limited_closed is the gate's own verdict (it has switched to the long
+      // window); blocks >= 3 is the same conclusion derived from the streak, kept
+      // for a payload from an older build.
       const withdrawn =
-        !forbidden && blocks >= 3 && scopes.length === 1 && scopes[0] === "series";
+        !forbidden &&
+        (payload.rate_limited_closed === true ||
+          (blocks >= 3 && scopes.length === 1 && scopes[0] === "series"));
       let message;
       if (withdrawn) {
         message =
-          "The upstream source has answered HTTP 429 for " +
+          "The upstream source answers HTTP 429 for " +
           what +
-          " " +
+          " to every anonymous client (" +
           blocks +
-          " times in a row, so it is closed rather than busy \u2014 this " +
-          "cannot be cleared from this dashboard. Price cards keep " +
-          "updating; the next probe is in about " +
+          " times in a row), so the endpoint is closed rather than busy " +
+          "\u2014 this cannot be cleared from this dashboard. Price cards and " +
+          "the recorded history keep updating; the next probe is in about " +
           wait +
-          " min.";
+          ".";
       } else {
         message =
           (forbidden
             ? "The upstream source is refusing this client (HTTP 403)"
             : "The upstream source is rate-limiting " + what + " (HTTP 429)") +
-          " \u2014 cached values are shown. Next attempt in about " +
-          wait +
-          " min.";
+          " \u2014 cached values are shown. Next attempt in about " + wait + ".";
       }
       if (withdrawn) message += recordedNote();
       setNotice(message, "warn");
@@ -560,16 +618,53 @@
       chip.title = "Served from the local cache";
       chips.append(chip);
     }
-    if (item.points_source === "local") {
+    const source = item.points_source || "";
+    const sourceParts = source
+      .split("+")
+      .filter((part) => part && part !== "upstream" && part !== "none");
+    if (sourceParts.length) {
       // Not a warning: the upstream chart endpoint answers 429 to anonymous
-      // callers, so the line is built from the samples recorded on each poll.
+      // callers, so the chip names the parts the line is really built from --
+      // the samples recorded on each poll, the fund NAV history in the ledger
+      // next door, the daily series backfilled from the market data upstream
+      // and/or the dated anchors fetched from performance_values.  The labels
+      // stay short because three of them can share one card header.
       const since = historySince();
-      const chip = el("span", "chip chip-local", "local history");
-      chip.title =
+      const labels = {
+        local: "local",
+        ledger: "fund NAV",
+        daily: "daily",
+        anchors: "anchors",
+      };
+      const details = {
+        local:
+          "the price samples this dashboard recorded itself" +
+          (since ? " since " + since : ""),
+        ledger:
+          "the daily NAV history price-fetcher writes into the fund ledger " +
+          "(prices.bean)",
+        daily:
+          "the daily close series backfilled from Yahoo Finance (five years of " +
+          "daily closes, refetched a few times a day at most)",
+        anchors:
+          "Onvista's dated price anchors (1W\u20261Y, from performance_values, " +
+          "which is still open)",
+      };
+      const text = sourceParts.map((part) => labels[part] || part).join(" + ");
+      let title =
         "The upstream chart endpoint is closed to anonymous clients, so this " +
-        "line is drawn from the price samples this dashboard recorded itself" +
-        (since ? " since " + since : "") +
+        "line is drawn from " +
+        listPhrases(sourceParts.map((part) => details[part] || part)) +
         ".";
+      if (sourceParts.length === 1 && sourceParts[0] === "anchors") {
+        title =
+          "Nothing has been recorded here for this window yet, so the line is " +
+          "built from " +
+          details.anchors +
+          ".";
+      }
+      const chip = el("span", "chip chip-local", text);
+      chip.title = title;
       chips.append(chip);
     }
     if (Array.isArray(item.errors) && item.errors.length) {
@@ -608,17 +703,32 @@
     const points = Array.isArray(item.points) ? item.points : [];
     if (points.length < 2) {
       const history = historyInfo();
+      const daily = history.daily || {};
+      const backfilled =
+        Number(history.anchor_instruments) > 0 ||
+        (history.ledger && history.ledger.available === true) ||
+        Number(daily.points) > 0;
       let text = "No chart data";
       let hint = "The upstream source returned no series for this window.";
       if (history.enabled === false) {
         hint = "Chart history recording is disabled (MARKETS_HISTORY_ENABLED=0).";
       } else if (history.writable) {
-        // The line is built from the samples this service records, so a fresh
-        // deployment legitimately has nothing to draw yet.
-        text = "Recording history \u2014 no line yet";
-        hint = history.samples
-          ? "The recorded series is still shorter than this window; it grows with every quote poll."
-          : "The first sample is written by the next successful price poll (one every few minutes).";
+        // The line is built from the samples this service records, the fund NAV
+        // history in the ledger next door, the daily series backfilled from the
+        // market data upstream and the anchors, so a fresh deployment
+        // legitimately has nothing to draw yet.
+        text = backfilled
+          ? "No line in this window"
+          : "Recording history \u2014 no line yet";
+        hint = backfilled
+          ? "Neither the daily series, the dated anchors nor the fund ledger " +
+            "have a point inside this window, and the recorded series is still " +
+            "shorter; it grows with every price poll."
+          : history.anchors_enabled === false
+            ? "The anchor backfill is off (MARKETS_ANCHORS_ENABLED=0); the first " +
+              "sample is written by the next successful price poll."
+            : "The first sample is written by the next successful price poll " +
+              "(one every few minutes).";
       }
       const empty = el("p", "chart-empty", text);
       empty.title = hint;

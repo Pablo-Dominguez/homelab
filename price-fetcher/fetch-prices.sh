@@ -94,7 +94,17 @@ fetch_all() {
     return 0
 }
 
-# publish TMP -- rename TMP over prices.bean, keeping the current file mode.
+# publish TMP -- rename TMP over prices.bean, keeping the current file mode but
+# making sure the markets dashboard can read it.
+#
+# That second part is not cosmetic.  Two consumers read this file: fava as uid
+# 1000 (the owner, same as this script) and the markets dashboard, which runs as
+# uid 10001 and reads it across a read-only bind mount.  `mktemp` creates 0600,
+# and preserving the previous mode kept an owner-only file owner-only for good --
+# 2026-12-08 the file was 0600, so `history.ledger.available` was false, every
+# fund fell back to Onvista's sparse anchors and nothing in the dashboard said
+# why.  Keep the mode otherwise (an operator may have reasons), but always give
+# the other-read bit back.
 publish() {
     tmp="$1"
     mode=0644
@@ -102,6 +112,7 @@ publish() {
         mode=$(stat -c %a "$PRICES_FILE" 2>/dev/null || echo 0644)
     fi
     chmod "$mode" "$tmp"
+    chmod o+r "$tmp"
     mv -f -- "$tmp" "$PRICES_FILE"
     log "wrote $(wc -l <"$PRICES_FILE") price lines to $PRICES_FILE"
 }

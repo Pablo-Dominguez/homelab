@@ -1,0 +1,87 @@
+# Caddy configuration for the static site + contact API proxy.
+# Serving container only: TLS is terminated by the host reverse proxy (Traefik) or by an edge Caddy.
+{
+	# No admin API, no automatic HTTPS, no autosave — the whole container can run read-only.
+	admin off
+	auto_https off
+	persist_config off
+
+	# Trust X-Forwarded-For only from private networks (the compose network, Traefik, a host proxy).
+	# This makes {http.request.client_ip} the real visitor address instead of the proxy's.
+	servers {
+		trusted_proxies static private_ranges
+	}
+}
+
+(security_headers) {
+	header {
+		-Server
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+		Cross-Origin-Opener-Policy "same-origin"
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+	}
+}
+
+# Optional, and deliberately not enabled by default: a strict CSP needs the inline theme script and
+# inline style attributes to be nonce'd or hashed first. Once you have done that, uncomment:
+# (csp) {
+# 	header Content-Security-Policy "default-src 'self'; img-src 'self' data:; font-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+# }
+
+:8080 {
+	import security_headers
+	# import csp
+
+	encode zstd gzip
+
+	# Contact API → sibling container. `{$CONTACT_UPSTREAM}` lets compose or the host override the
+	# target without rebuilding the image.
+	handle /api/* {
+		reverse_proxy {$CONTACT_UPSTREAM:contact:3000} {
+			header_up X-Real-IP {http.request.client_ip}
+		}
+	}
+
+	# Liveness for Docker/compose and for the host reverse proxy.
+	handle /healthz {
+		respond "ok" 200
+	}
+
+	# Filenames under /_astro are content-hashed, so they can be cached forever.
+	handle /_astro/* {
+		root * /srv
+		header Cache-Control "public, max-age=31536000, immutable"
+		file_server
+	}
+
+	handle {
+		root * /srv
+		encode zstd gzip
+		# `{path}/index.html` resolves /about as well as /about/ in one hop, so internal links never
+		# pay for a redirect. No /404.html fallback here: a miss must raise a 404 so handle_errors
+		# serves the error page with the right status code.
+		try_files {path} {path}/index.html
+		header Cache-Control "public, max-age=0, must-revalidate"
+		file_server
+	}
+
+	handle_errors {
+		@notFound expression {err.status_code} == 404
+		handle @notFound {
+			root * /srv
+			header Cache-Control "no-store"
+			rewrite * /404.html
+			file_server
+		}
+		respond "{err.status_code} {err.status_text}" {err.status_code}
+	}
+
+	log {
+		output stderr
+		format console
+		level INFO
+	}
+}

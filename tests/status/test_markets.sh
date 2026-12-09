@@ -99,13 +99,26 @@ assert set(data['ranges']) == {'1m', '1w', '3m', '6m', '1y', '5y', 'max'}, sorte
 assert data['cache']['writable'] is True, data.get('cache')
 # The rate-limit gate: one per endpoint, so a throttled chart endpoint does not
 # freeze the quotes (and the flag explains why requests stop reaching Onvista).
-assert set(data['upstream']['scopes']) == {'quotes', 'series'}, data.get('upstream')
+# 'anchors' is the performance_values backfill, gated separately because it is
+# the one history endpoint that still answers; 'daily' is the market data
+# upstream the dense series backfill reads (a different host, its own bucket).
+assert set(data['upstream']['scopes']) == {
+    'quotes',
+    'series',
+    'anchors',
+    'daily',
+}, data.get('upstream')
 assert isinstance(data['upstream']['rate_limited'], bool), data.get('upstream')
 # A scope's status is the last HTTP code it saw: 429 while Onvista keeps its
 # chart endpoint closed, None once it answers again -- so this must not pin 429.
 scope = data['upstream']['scopes']['series']
 assert scope['status'] in (None, 403, 429, 500, 502, 503, 504), scope
 assert isinstance(scope['consecutive_blocks'], int), scope
+# Once the streak says the endpoint is closed (not busy) the pause switches to
+# days; `closed` is what the banner keys on, so the two must agree.
+assert isinstance(scope['closed'], bool), scope
+assert isinstance(data['upstream']['closed'], bool), data.get('upstream')
+assert scope['closed'] is True or scope['closed_cooldown_seconds'] == 0, scope
 # retry_in_seconds is rounded to 0.1 s, so a gate in its last 50 ms reports
 # rate_limited=True with 0.0: assert the direction that carries meaning, not
 # an exact round-trip.
@@ -118,6 +131,42 @@ assert data['history']['enabled'] is True, data.get('history')
 assert data['history']['writable'] is True, data.get('history')
 assert data['history']['instruments'] > 0, data.get('history')
 assert data['history']['samples'] > 0, data.get('history')
+# The backfill from performance_values (the history endpoint that still answers):
+# it gives every range a shape before enough samples exist.
+assert data['history']['anchors_enabled'] is True, data.get('history')
+assert isinstance(data['history']['anchor_instruments'], int), data.get('history')
+assert data['history']['anchors_fetched_at'] is None or isinstance(
+    data['history']['anchors_fetched_at'], str
+), data.get('history')
+# The fund NAV series price-fetcher writes into bean_folder/prices.bean: the only
+# dense daily history the four portfolio funds have while Onvista keeps its chart
+# endpoint closed, so an unreadable/missing file is a failure worth reporting.
+ledger = data['history']['ledger']
+assert isinstance(ledger, dict), data.get('history')
+assert ledger['available'] is True, ledger
+assert set(ledger['symbols']) == {'EMIM', 'MSCIG', 'VEU', 'VSC'}, ledger
+assert isinstance(ledger['points'], int) and ledger['points'] > 0, ledger
+# The daily series backfilled from the market data upstream: the only *dense*
+# history the six markets instruments have, because Onvista's chart endpoint is
+# closed to anonymous callers and its anchors carry ~14 dates a year.  One
+# stored document per instrument and no error is the healthy shape; a failure
+# here is what made the markets tab a straight stub (2026-12-08).
+daily = data['history']['daily']
+assert isinstance(daily, dict), data.get('history')
+assert daily['enabled'] is True, daily
+assert daily['writable'] is True, daily
+assert daily['expected'] == 6, daily
+assert daily['instruments'] == daily['expected'], daily
+assert isinstance(daily['points'], int) and daily['points'] >= 6 * 60, daily
+assert daily['error'] is None, daily
+assert set(daily['sources']) == {
+    'sp500',
+    'nasdaq',
+    'brent',
+    'gold_eur',
+    'usdeur',
+    'btc_eur',
+}, daily.get('sources')
 # A 403 closes a host-wide gate (the client is refused, not one endpoint), and
 # cache_max_age carries the TTL floor the upstream's Cache-Control asked for.
 assert data['upstream']['host']['status'] in (None, 403), data.get('upstream')
@@ -143,14 +192,60 @@ data = json.load(urllib.request.urlopen('http://127.0.0.1:8080/api/dashboard?ran
 blocks = data.get('rate_limited_blocks')
 assert isinstance(blocks, int), blocks
 assert blocks == 0 or data.get('rate_limited') is True, (blocks, data.get('rate_limited'))
-# Every chart names its source: Onvista's series, the samples recorded here, or
-# nothing yet.  A local line must be backed by the history block saying so.
+# rate_limited_closed is the gate's own verdict: the pause it is honouring is the
+# long "endpoint is closed" window, not a transient cooldown.
+closed = data.get('rate_limited_closed')
+assert isinstance(closed, bool), closed
+assert closed is False or data.get('upstream_retry_in_seconds', 0) > 3600, (
+    closed,
+    data.get('upstream_retry_in_seconds'),
+)
+# Every chart names its source: Onvista's series, or the parts the line is built
+# from -- the samples recorded here, the fund NAV history in the ledger next door,
+# the daily series backfilled from the market data upstream and the dated anchors
+# backfilled from performance_values -- or nothing yet.  A named part must be
+# backed by the history block saying so.
 history = data['history']
 assert history['enabled'] is True, history
 assert isinstance(history['used'], bool), history
+assert isinstance(history['anchors_used'], bool), history
+assert isinstance(history['ledger_used'], bool), history
+assert isinstance(history['daily_used'], bool), history
+ALLOWED_PARTS = {'upstream', 'none', 'local', 'ledger', 'daily', 'anchors'}
 sources = {item.get('points_source') for item in data['instruments'].values()}
-assert sources <= {'upstream', 'local', 'none'}, sources
-assert 'local' not in sources or history['used'] is True, (sources, history)
+for source in sources:
+    assert isinstance(source, str) and source, sources
+    parts = source.split('+')
+    assert set(parts) <= ALLOWED_PARTS, sources
+    assert len(parts) == len(set(parts)), sources
+    # 'upstream' and 'none' are whole answers, never a part of a joined name.
+    assert len(parts) == 1 or not ({'upstream', 'none'} & set(parts)), sources
+
+
+def names(source, part):
+    return part in source.split('+')
+
+
+assert not any(names(source, 'local') for source in sources) or history[
+    'used'
+] is True, (sources, history)
+assert not any(names(source, 'anchors') for source in sources) or history[
+    'anchor_instruments'
+] > 0, (sources, history)
+assert not any(names(source, 'ledger') for source in sources) or history[
+    'ledger_used'
+] is True, (sources, history)
+# The point of the daily backfill: the markets tab must actually draw a line from
+# it, in every range -- that is the 2026-12-08 report this test exists to stop
+# from coming back.
+assert not any(names(source, 'daily') for source in sources) or history['daily'][
+    'instruments'
+] > 0, (sources, history['daily'])
+markets_tab = next(tab for tab in data['tabs'] if tab['id'] == 'markets')
+for item_id in markets_tab['instruments']:
+    item = data['instruments'][item_id]
+    assert names(item['points_source'], 'daily'), (item_id, item['points_source'])
+    assert len(item['points']) >= 5, (item_id, len(item['points']))
 print('blocks', blocks, 'sources', ','.join(sorted(sources)))
 " 2>/dev/null)"
     case "$probe_dashboard" in

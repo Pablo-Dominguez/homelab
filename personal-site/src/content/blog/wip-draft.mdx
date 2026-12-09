@@ -1,0 +1,12 @@
+---
+title: Untitled draft — not published yet
+description: 'This entry is marked draft: true and is filtered out of the build, the index and the RSS feed.'
+pubDate: 2026-03-01
+tags: ['Meta']
+draft: true
+---
+
+This file exists to demonstrate draft filtering. Nothing here is rendered anywhere:
+`import.meta.env.DEV` is false during `npm run build`, and the queries filter `draft === false`.
+
+Set `draft: false` and it appears in `/blog`, in the tag list and in `/rss.xml`.

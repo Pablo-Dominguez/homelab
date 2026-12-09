@@ -1,0 +1,211 @@
+---
+import Icon from './Icon.astro';
+
+interface Props {
+  class?: string;
+  /** The contact service endpoint. Same-origin by default (proxied by Caddy). */
+  endpoint?: string;
+}
+
+const { class: className = '', endpoint = '/api/contact' } = Astro.props;
+---
+
+<form
+  data-contact-form
+  action={endpoint}
+  method="post"
+  class:list={['panel glass p-6 sm:p-8', className]}
+>
+  <div class="grid gap-5 sm:grid-cols-2">
+    <label class="block">
+      <span class="mb-1.5 block text-xs font-semibold tracking-wide text-ink-soft">Name</span>
+      <input
+        class="field"
+        type="text"
+        name="name"
+        required
+        minlength="2"
+        maxlength="80"
+        autocomplete="name"
+        placeholder="Ada Lovelace"
+      />
+    </label>
+
+    <label class="block">
+      <span class="mb-1.5 block text-xs font-semibold tracking-wide text-ink-soft">Email</span>
+      <input
+        class="field"
+        type="email"
+        name="email"
+        required
+        maxlength="160"
+        autocomplete="email"
+        placeholder="ada@example.com"
+      />
+    </label>
+  </div>
+
+  <label class="mt-5 block">
+    <span class="mb-1.5 block text-xs font-semibold tracking-wide text-ink-soft">Subject</span>
+    <input
+      class="field"
+      type="text"
+      name="subject"
+      maxlength="120"
+      placeholder="A role, a collaboration, a question…"
+    />
+  </label>
+
+  <label class="mt-5 block">
+    <span class="mb-1.5 block text-xs font-semibold tracking-wide text-ink-soft">Message</span>
+    <textarea
+      class="field min-h-36 resize-y"
+      name="message"
+      required
+      minlength="20"
+      maxlength="4000"
+      placeholder="What are you building, and where can I help?"
+    ></textarea>
+  </label>
+
+  <!-- Honeypot: hidden from humans and assistive tech, irresistible to bots. -->
+  <div class="absolute -left-[9999px] top-auto h-px w-px overflow-hidden" aria-hidden="true">
+    <label for="company">Company</label>
+    <input id="company" type="text" name="company" tabindex="-1" autocomplete="off" />
+  </div>
+
+  <div class="mt-6 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+    <p class="text-xs leading-relaxed text-ink-muted sm:max-w-xs">
+      Your details are only used to reply. No newsletters, no tracking pixels.
+    </p>
+    <button type="submit" data-submit class="btn btn-primary w-full sm:w-auto">
+      Send message
+      <Icon name="arrow-right" class="size-4" />
+    </button>
+  </div>
+
+  <p
+    data-status
+    role="status"
+    aria-live="polite"
+    class="mt-4 hidden rounded-2xl border px-4 py-3 text-sm"
+  >
+  </p>
+
+  <noscript>
+    <p class="mt-4 rounded-2xl border border-line bg-ink/5 px-4 py-3 text-sm text-ink-soft">
+      JavaScript is off, so this form posts normally and sends you to a confirmation page. If you land
+      back here instead, the message did not go through — try again, or write to the address in the
+      contact card on this page.
+    </p>
+  </noscript>
+</form>
+
+<script>
+  const STYLES = {
+    ok: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300',
+    error: 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300',
+    info: 'border-line bg-ink/5 text-ink-soft',
+  } as const;
+
+  type StatusKind = keyof typeof STYLES;
+
+  function setStatus(el: HTMLElement, message: string, kind: StatusKind) {
+    el.textContent = message;
+    el.className = `mt-4 block rounded-2xl border px-4 py-3 text-sm ${STYLES[kind]}`;
+  }
+
+  function bindForm(form: HTMLFormElement) {
+    if (form.dataset.bound === 'true') return;
+    form.dataset.bound = 'true';
+
+    const status = form.querySelector<HTMLElement>('[data-status]');
+    const submit = form.querySelector<HTMLButtonElement>('[data-submit]');
+
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      if (!status || !submit) return;
+
+      if (!form.checkValidity()) {
+        setStatus(status, 'Please complete the required fields.', 'error');
+        form.reportValidity();
+        return;
+      }
+
+      const payload = Object.fromEntries(new FormData(form).entries());
+      submit.disabled = true;
+      submit.setAttribute('aria-busy', 'true');
+      setStatus(status, 'Sending your message…', 'info');
+
+      try {
+        const response = await fetch(form.action, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', accept: 'application/json' },
+          body: JSON.stringify(payload),
+        });
+
+        const data = (await response.json().catch(() => ({}))) as { error?: string };
+
+        if (response.ok) {
+          form.reset();
+          setStatus(status, 'Thanks — your message is on its way. I usually reply within a day.', 'ok');
+        } else if (response.status === 429) {
+          setStatus(status, 'That is a lot of messages. Please try again in a few minutes.', 'error');
+        } else {
+          setStatus(
+            status,
+            data.error ?? 'Something went wrong on the server. Please email me directly.',
+            'error',
+          );
+        }
+      } catch {
+        setStatus(status, 'Network error. Please check your connection or email me directly.', 'error');
+      } finally {
+        submit.disabled = false;
+        submit.removeAttribute('aria-busy');
+      }
+    });
+  }
+
+  function initForms() {
+    document
+      .querySelectorAll<HTMLFormElement>('[data-contact-form]')
+      .forEach((form) => bindForm(form));
+    reportQueryFlag();
+  }
+
+  /**
+   * The documented no-JS failure path comes back with ?error=1; older links may still carry ?sent=1.
+   * Turn either into the same inline status the fetch path uses, then clean the URL.
+   */
+  function reportQueryFlag() {
+    const params = new URLSearchParams(window.location.search);
+    if (!params.has('sent') && !params.has('error')) return;
+
+    const status = document.querySelector<HTMLElement>('[data-contact-form] [data-status]');
+
+    if (status) {
+      if (params.get('sent') === '1') {
+        setStatus(status, 'Thanks — your message is on its way. I usually reply within a day.', 'ok');
+      } else {
+        setStatus(
+          status,
+          'That submission could not be sent. Please check the fields and try again.',
+          'error',
+        );
+      }
+    }
+
+    params.delete('sent');
+    params.delete('error');
+    const query = params.toString();
+    window.history.replaceState(
+      {},
+      '',
+      `${window.location.pathname}${query ? `?${query}` : ''}${window.location.hash}`,
+    );
+  }
+
+  initForms();
+  document.addEventListener('astro:page-load', initForms);
+</script>

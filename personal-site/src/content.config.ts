@@ -1,0 +1,50 @@
+import { defineCollection } from 'astro:content';
+import { glob } from 'astro/loaders';
+import { z } from 'astro/zod';
+
+const blog = defineCollection({
+  loader: glob({ pattern: '**/*.{md,mdx}', base: './src/content/blog' }),
+  schema: z.object({
+    title: z.string().max(120),
+    description: z.string().max(300),
+    /** ISO date, e.g. 2026-02-14 */
+    pubDate: z.coerce.date(),
+    updatedDate: z.coerce.date().optional(),
+    tags: z.array(z.string()).default([]),
+    draft: z.boolean().default(false),
+    /** Optional cover image, relative to src/assets or an absolute /public path. */
+    cover: z.string().optional(),
+    coverAlt: z.string().optional(),
+  }),
+});
+
+const projects = defineCollection({
+  loader: glob({ pattern: '**/*.{md,mdx}', base: './src/content/projects' }),
+  schema: z.object({
+    title: z.string().max(80),
+    /** Short pitch shown on the card. */
+    summary: z.string().max(220),
+    year: z.string().regex(/^\d{4}$/, 'Use a 4-digit year'),
+    tags: z.array(z.string()).default([]),
+    /**
+     * Professional delivery (an employer or client) vs. something built for
+     * myself. /projects renders the two as separate sections, so a personal
+     * project is never mixed into the client work.
+     */
+    kind: z.enum(['professional', 'personal']).default('professional'),
+    /** Sort order on /projects — lower numbers come first. Keep the most recent project at 1. */
+    order: z.number().default(99),
+    featured: z.boolean().default(false),
+    links: z
+      .array(
+        z.object({
+          label: z.string(),
+          href: z.string().url(),
+        }),
+      )
+      .default([]),
+    draft: z.boolean().default(false),
+  }),
+});
+
+export const collections = { blog, projects };

@@ -29,7 +29,7 @@ container drops all capabilities and cannot override permissions), that Home
 Assistant's HTTP store trusts Traefik's X-Forwarded-For (it writes the stable
 slot if not, stopping the container first), the Nextcloud data root exists and
 is writable/searchable by www-data (uid 33), the AdGuard conf/work trees are
-owned by uid 1000 (its container runs as user, so AdGuard's own config
+owned by uid 1000 (its container runs as uid 1000, so AdGuard's own config
 rewrites stay readable by git), the baobab scan anchor (/srv/baobab) exists
 on the home filesystem holding only the bind-mount targets Docker creates, and
 the markets state directory is writable by uid 10001 (warns only: the dashboard
@@ -131,6 +131,49 @@ if [ ! -s "$REPO_ROOT/price-fetcher/fetch-prices.sh" ]; then
   exit 1
 fi
 
+# personal-site-web and personal-site-contact are built from ./personal-site and
+# ./personal-site/contact. Both are multi-stage Dockerfiles that COPY the source,
+# so a missing file only fails after the node/npm layers have run -- or, for a
+# missing Caddyfile, produces an image that serves nothing and dies on start.
+# Check the files the builds actually need, not just that the directories exist.
+for site_file in \
+  personal-site/Dockerfile \
+  personal-site/Caddyfile \
+  personal-site/package.json \
+  personal-site/package-lock.json \
+  personal-site/contact/Dockerfile \
+  personal-site/contact/package.json \
+  personal-site/contact/package-lock.json; do
+  if [ ! -s "$REPO_ROOT/$site_file" ]; then
+    echo "ERROR: personal-site source '$site_file' is missing or empty." >&2
+    echo "       docker-compose.services.yml builds ./personal-site and" >&2
+    echo "       ./personal-site/contact into the two personal-site images." >&2
+    exit 1
+  fi
+done
+
+# SITE_URL is a build arg, so it is baked into the canonical tags, Open Graph
+# URLs, the sitemap and the RSS feed at build time, while the router host comes
+# from PERSONAL_SITE_DOMAIN at run time. Compose defaults both to
+# user.<STREAMING_DOMAIN>, so leaving them unset is the normal case; setting
+# only one of them (or the URL to a different origin) yields a site that renders
+# perfectly and links to the wrong place, which nothing at runtime reports.
+# Warn instead of failing: the fix is a rebuild, not a restart.
+site_domain="$(env_value PERSONAL_SITE_DOMAIN)"
+site_url="$(env_value PERSONAL_SITE_URL)"
+if [ -z "$site_domain" ]; then
+  streaming_domain="$(env_value STREAMING_DOMAIN)"
+  if [ -n "$streaming_domain" ]; then
+    site_domain="user.$streaming_domain"
+  fi
+fi
+if [ -n "$site_url" ] && [ -n "$site_domain" ] && [ "$site_url" != "https://$site_domain" ]; then
+  echo "WARNING: PERSONAL_SITE_URL ($site_url) does not match the personal-site" >&2
+  echo "         router host (https://$site_domain). SITE_URL is a build arg baked" >&2
+  echo "         into canonical/OpenGraph/sitemap/RSS URLs, so the site would link" >&2
+  echo "         to the wrong origin. Align them, then rebuild personal-site-web." >&2
+fi
+
 # Immich starts its Redis with --requirepass. Refuse to start without a
 # password so it cannot silently come up unauthenticated.
 if [ -z "$(env_value REDIS_PASSWORD)" ]; then
@@ -208,7 +251,7 @@ done
 # write:
 #   PermissionError: [Errno 13] Permission denied: '/config/.ha_run.lock'
 # and the container restart-loops (exit 1, seen on the first deploy 2026-11-28,
-# because the directory had been created as user). Refuse to start instead.
+# because the directory had been created as a plain user). Refuse to start instead.
 HA_OWNER="$(stat -c %u -- "$HOMEASSISTANT_CONFIG_DIR")"
 HA_MODE="$(stat -c %a -- "$HOMEASSISTANT_CONFIG_DIR")"
 if [ "$HA_OWNER" != "0" ]; then
@@ -417,11 +460,57 @@ elif [ "$(stat -c %u -- "$MARKETS_STATE_DIR")" != "10001" ]; then
   echo "         Fix it with: sudo chown -R 10001:10001 $MARKETS_STATE_DIR" >&2
 fi
 
+# 5b. The one ledger file markets reads (see the volume in
+#     docker-compose.services.yml): price-fetcher's daily NAV series for the four
+#     portfolio funds. It is gitignored, so a fresh clone has none -- but a
+#     *missing* bind source is created by Docker as a root-owned directory, and
+#     price-fetcher could then never write prices.bean again (its rename over a
+#     directory fails) while the dashboard silently loses its densest history.
+MARKETS_LEDGER="bean_folder/prices.bean"
+if [ -d "$MARKETS_LEDGER" ]; then
+  echo "ERROR: $MARKETS_LEDGER is a directory, not the price file." >&2
+  echo "       Docker created it because the file was missing when the stack was" >&2
+  echo "       started; price-fetcher cannot write there and the fund charts lose" >&2
+  echo "       their history. Remove it and restart the price-fetcher:" >&2
+  echo "         sudo rmdir '$MARKETS_LEDGER' && ./start-homelab.sh" >&2
+  exit 1
+elif [ ! -e "$MARKETS_LEDGER" ]; then
+  if : >"$MARKETS_LEDGER" 2>/dev/null; then
+    echo "Created empty $MARKETS_LEDGER so Docker does not take its place with a" >&2
+    echo "directory; price-fetcher fills it on its next successful run. Until then" >&2
+    echo "the portfolio charts use Onvista's anchors and the recorded samples." >&2
+  else
+    echo "WARNING: $MARKETS_LEDGER does not exist and could not be created." >&2
+    echo "         The fund charts fall back to Onvista's anchors and the recorded" >&2
+    echo "         samples until price-fetcher writes the file." >&2
+  fi
+fi
+# The markets container runs as uid 10001 and reads that file across a read-only
+# bind mount, while price-fetcher writes it as uid 1000. An owner-only mode is
+# therefore invisible history: history.ledger.available=false, every fund chart
+# back to Onvista's sparse anchors, and nothing in the dashboard explaining it
+# (that is exactly what happened on 2026-12-08 -- the file was 0600, because
+# mktemp creates 0600 and the writer preserved the existing mode). The third
+# triad's read bit is what matters here; report it rather than chmodding a file
+# price-fetcher owns.
+if [ -s "$MARKETS_LEDGER" ]; then
+  ledger_mode=$(stat -c %a -- "$MARKETS_LEDGER" 2>/dev/null || echo "")
+  case "$ledger_mode" in
+    "" | *[4567]) ;;
+    *)
+      echo "WARNING: $MARKETS_LEDGER is mode ${ledger_mode}: the markets container" >&2
+      echo "         (uid 10001) cannot read it, so the fund charts fall back to" >&2
+      echo "         Onvista's anchors. Make it world-readable:" >&2
+      echo "           chmod o+r $MARKETS_LEDGER" >&2
+      ;;
+  esac
+fi
+
 # 6. AdGuard Home writes adguard/conf/AdGuardHome.yaml and everything under
 #    adguard/work as the container user. docker-compose.home.yml runs it as uid
-#    1000 (user) because AdGuard saves through renameio — temp file in the same
+#    1000 because AdGuard saves through renameio — temp file in the same
 #    directory, chmod 0600, rename — so as root every save produced a brand-new
-#    root:root 0600 config that git, running as user, could not even open;
+#    root:root 0600 config that git, running as uid 1000, could not even open;
 #    chowning it by hand was undone by the next save. A root-owned file left over
 #    from an earlier root run is now unreadable for uid 1000 instead, which makes
 #    AdGuard abort while parsing its config — and with :53 published that means
@@ -484,7 +573,16 @@ fi
 #    breaks every later rescan. It must stay empty apart from the bind targets
 #    Docker creates, or host data becomes visible in the web UI under /storage.
 BAOBAB_ANCHOR_DIR="/srv/baobab"
-BAOBAB_TREE_DIR="/home/user"
+# The home directory baobab analyses — the same value docker-compose.home.yml
+# mounts from (HOMELAB_HOME_DIR), read from .env so the anchor check below and
+# the container agree instead of one of them pointing at a stale path.
+BAOBAB_TREE_DIR="$(env_value HOMELAB_HOME_DIR)"
+if [ -z "$BAOBAB_TREE_DIR" ] || [ ! -d "$BAOBAB_TREE_DIR" ]; then
+  echo "ERROR: HOMELAB_HOME_DIR ('$BAOBAB_TREE_DIR') must be set in .env to the" >&2
+  echo "       home directory baobab analyses (the paths docker-compose.home.yml" >&2
+  echo "       mounts under /storage/home). It must exist on this host." >&2
+  exit 1
+fi
 if [ ! -d "$BAOBAB_ANCHOR_DIR" ]; then
   echo "ERROR: baobab scan anchor '$BAOBAB_ANCHOR_DIR' does not exist." >&2
   echo "       docker-compose.home.yml mounts it at /storage, next to the trees" >&2

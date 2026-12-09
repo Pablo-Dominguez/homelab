@@ -1,0 +1,43 @@
+---
+title: Detecting road events from camera feeds
+summary: Convolutional models that classify events on motorway cameras, so maintenance happens before the asphalt fails.
+year: '2020'
+tags: ['Computer vision', 'TensorFlow', 'PySpark']
+order: 5
+---
+
+An infrastructure operator had thousands of hours of camera footage and no way to look at it. The
+brief was preemptive maintenance: find the incidents before someone's insurance does.
+
+## The constraint
+
+The footage was hostile to models: night frames, rain, sun glare, and cameras mounted at whatever
+angle the installer felt like. Labelled data was scarce, and the detector had to run on modest
+hardware.
+
+## What I built
+
+- **A detection and classification pipeline** with OpenCV and cvlib for candidate regions, feeding a
+  TensorFlow classifier for the event type.
+- **Augmentation driven by the failure cases.** The first model was excellent in daylight and useless
+  at night; the fix was in the data, not the architecture.
+- **A parallel forecasting track** for a fuel retailer: ETL in PySpark, models trained on Databricks
+  over Azure under an agile cadence. It has its own write-up — see
+  [Forecasting fuel demand across a station network](/projects/repsol-demand-forecasting).
+
+```python
+model = Sequential([
+    Conv2D(32, (3, 3), activation='relu', input_shape=(128, 128, 3)),
+    MaxPooling2D((2, 2)),
+    Conv2D(64, (3, 3), activation='relu'),
+    MaxPooling2D((2, 2)),
+    Flatten(),
+    Dense(64, activation='relu'),
+    Dense(len(CLASSES), activation='softmax'),
+])
+```
+
+## What I learned
+
+The model was maybe twenty percent of the work. The rest was deciding what an "event" is, agreeing
+that with the people who fix roads, and building something they would check on a Monday.

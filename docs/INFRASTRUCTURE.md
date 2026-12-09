@@ -273,7 +273,7 @@ changing `PUBLIC_API_TOKEN` or the host means re-installing it from
 | `/mnt/disk1/immich` (`${IMMICH_UPLOAD_LOCATION}`) | `immich-server` | rw | Upload root; must resolve onto the mounted drive (preflighted) |
 | `/mnt/disk1/external_libraries` | `immich-server` | ro | Indexed in place; the `:ro` is load-bearing |
 | `/mnt/disk1/homeassistant` (`${HOMEASSISTANT_CONFIG_DIR}`) | `homeassistant` | rw | Whole HA state incl. `.storage/`; must be root-owned (preflighted) |
-| `/mnt/disk1/markets` (`${MARKETS_STATE_DIR}`) | `markets` | rw | Chart history the service records itself (`history/<id>.jsonl`); must be uid 10001 (preflighted) |
+| `/mnt/disk1/markets` (`${MARKETS_STATE_DIR}`) | `markets` | rw | Chart history the service records itself (`history/<id>.jsonl`) plus the dated anchors it backfills from Onvista's `performance_values` (`history/<id>.anchors.json`); must be uid 10001 (preflighted) |
 | `/mnt/disk2/nextcloud` (`${NEXTCLOUD_DATA_DIR}`) | `nextcloud-app` | rw | Must be uid 33 (`www-data`) before first start |
 | volume `nextcloud-html` | `nextcloud-app` | rw | Webroot + `config.php`; never an anonymous volume |
 | `./bean_folder` | `fava`, `price-fetcher` | rw | Ledger + generated `prices.bean` (uid 1000) |
@@ -282,7 +282,7 @@ changing `PUBLIC_API_TOKEN` or the host means re-installing it from
 | `./traefik/logs` | `traefik` (rw), `crowdsec` (ro) | — | Access log is CrowdSec's acquisition source |
 | `./traefik/dynamic` | `traefik` | ro | `tls.yml` TLS 1.2 floor via the file provider |
 | `./adguard/conf`, `./adguard/work` | `adguardhome` | rw | uid 1000 recursively (renameio rewrites); `conf/` is git-crypt |
-| `/srv/baobab` + curated `/home/user/*`, `/mnt/disk1`, `/mnt/disk2`, `/var/log` | `baobab-web` | ro (anchor rw) | `/srv/baobab` is the scan anchor on the home filesystem; credential dirs are not mounted |
+| `/srv/baobab` + curated `/home/<user>/*`, `/mnt/disk1`, `/mnt/disk2`, `/var/log` | `baobab-web` | ro (anchor rw) | `/srv/baobab` is the scan anchor on the home filesystem; credential dirs are not mounted |
 | `./immich-data/postgres`, `./nextcloud-data/postgres` | the DBs | rw | Only the DB services mount them |
 
 ## 8. Compose file map

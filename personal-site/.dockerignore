@@ -1,0 +1,29 @@
+# Local build artefacts and dependencies — the image installs its own.
+node_modules
+dist
+.astro
+npm-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# VCS / editor / CI
+.git
+.gitignore
+.github
+.vscode
+.idea
+
+# Secrets — never bake these into an image layer
+.env
+.env.*
+!.env.example
+contact/.env
+contact/.env.*
+
+# The contact service is its own build context
+contact/node_modules
+
+# Documentation and container plumbing that the web image does not need
+README.md
+docker-compose.yml
+docker-compose.*.yml

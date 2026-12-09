@@ -1,0 +1,88 @@
+name: CI
+
+# Everything here is offline: no published host ports are touched, no secrets
+# are needed and no container is started. The suite that needs a live stack is
+# tests/status/ (manual, see README) and the one that needs a firewall and real
+# traffic is audit/ — both are deliberately out of scope for CI.
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compose:
+    name: Compose merge + interpolation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # 1. The split files must merge cleanly *without* any local secrets:
+      #    --env-file /dev/null keeps .env out of the picture (it is git-crypt
+      #    ciphertext in a fresh clone, which makes compose hard-fail) and
+      #    --no-interpolate leaves ${VAR} placeholders untouched.
+      - name: Merge the nine compose files (no secrets)
+        run: |
+          docker compose --env-file /dev/null \
+            -f docker-compose.base.yml -f docker-compose.proxy.yml \
+            -f docker-compose.vpn.yml -f docker-compose.media.yml \
+            -f docker-compose.home.yml -f docker-compose.services.yml \
+            -f docker-compose.immich.yml -f docker-compose.nextcloud.yml \
+            -f docker-compose.homeassistant.yml \
+            config --no-interpolate -q
+
+      # 2. env.example must be a complete, valid .env: every ${VAR:?…} is
+      #    satisfied and the merged config interpolates. This is what keeps the
+      #    template honest as services are added.
+      - name: Interpolate with env.example
+        run: |
+          docker compose --env-file env.example \
+            -f docker-compose.base.yml -f docker-compose.proxy.yml \
+            -f docker-compose.vpn.yml -f docker-compose.media.yml \
+            -f docker-compose.home.yml -f docker-compose.services.yml \
+            -f docker-compose.immich.yml -f docker-compose.nextcloud.yml \
+            -f docker-compose.homeassistant.yml \
+            config -q
+
+      # The list of compose files lives in lib/compose.sh; a new split file that
+      # nobody added there would silently be skipped by up/down (and by the
+      # check above), so assert the two lists agree.
+      - name: lib/compose.sh lists every split file
+        run: |
+          listed="$(grep -oE '^ +docker-compose\.[a-z]+\.yml$' lib/compose.sh | tr -d ' ' | sort)"
+          ondisk="$(ls docker-compose.*.yml | grep -v 'docker-compose.full.yml' | sort)"
+          diff <(printf '%s\n' "$listed") <(printf '%s\n' "$ondisk")
+
+  shell:
+    name: Shell syntax + shellcheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install shellcheck
+        run: sudo apt-get update && sudo apt-get install -y shellcheck
+      - name: bash -n every script
+        run: |
+          status=0
+          while IFS= read -r f; do
+            bash -n "$f" || { echo "::error file=$f::syntax error"; status=1; }
+          done < <(git ls-files '*.sh')
+          exit "$status"
+      - name: shellcheck (errors only)
+        run: shellcheck --severity=error $(git ls-files '*.sh')
+
+  tests:
+    name: Offline test suites
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: markets (fake upstreams, no network)
+        run: python3 markets/tests/test_server.py
+      - name: price-fetcher (stub pricehist)
+        run: sh price-fetcher/tests/test_fetch_prices.sh

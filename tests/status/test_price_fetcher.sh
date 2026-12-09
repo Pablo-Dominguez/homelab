@@ -9,7 +9,7 @@ check_container_running "price-fetcher"
 PRICES_FILE="$REPO_ROOT/bean_folder/prices.bean"
 check_file_exists "$PRICES_FILE"
 check_file_modified_within "$PRICES_FILE" 25
-check_file_owner "$PRICES_FILE" "1000\|user"
+check_file_owner "$PRICES_FILE" "1000"
 
 log_info "Checking for recent price entries..."
 if [ -f "$PRICES_FILE" ]; then

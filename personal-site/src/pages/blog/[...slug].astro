@@ -1,0 +1,166 @@
+---
+import { getCollection, render } from 'astro:content';
+import Icon from '../../components/Icon.astro';
+import { site } from '../../config/site';
+import BaseLayout from '../../layouts/BaseLayout.astro';
+import { formatDate, readingTime, toIsoDate } from '../../lib/utils';
+
+export async function getStaticPaths() {
+  // While `site.writing.published` is false no post page is generated: the MDX
+  // files stay in `src/content/blog/` (nothing is deleted), but a page that is
+  // merely unlinked is still reachable and still indexable, and the sitemap is
+  // built from the pages that exist — so not building them is what keeps the
+  // archive genuinely quiet. Flipping the flag back restores all of it.
+  const showPosts: boolean = site.writing.published;
+  if (!showPosts) return [];
+
+  const posts = await getCollection('blog', ({ data }) => {
+    const published = import.meta.env.DEV ? true : data.pubDate <= new Date();
+    return !data.draft && published;
+  });
+
+  const sorted = posts.sort((a, b) => b.data.pubDate.valueOf() - a.data.pubDate.valueOf());
+
+  return sorted.map((post, index) => ({
+    params: { slug: post.id },
+    props: {
+      post,
+      newer: sorted[index - 1] ?? null,
+      older: sorted[index + 1] ?? null,
+    },
+  }));
+}
+
+const { post, newer, older } = Astro.props;
+const { Content, headings } = await render(post);
+const minutes = readingTime(post.body);
+const toc = headings.filter((heading) => heading.depth === 2);
+---
+
+<BaseLayout
+  title={post.data.title}
+  description={post.data.description}
+  type="article"
+  image={post.data.cover}
+>
+  <article class="mx-auto max-w-3xl">
+    <nav aria-label="Breadcrumb" class="mb-8 text-xs text-ink-muted">
+      <a href="/blog" class="inline-flex items-center gap-1.5 transition-colors hover:text-brand">
+        <Icon name="arrow-right" class="size-3.5 rotate-180" />
+        All posts
+      </a>
+    </nav>
+
+    <header>
+      <div class="flex flex-wrap items-center gap-3 text-xs text-ink-muted">
+        <time datetime={toIsoDate(post.data.pubDate)} class="font-mono uppercase tracking-[0.14em]">
+          {formatDate(post.data.pubDate)}
+        </time>
+        <span class="size-1 rounded-full bg-line-strong" aria-hidden="true"></span>
+        <span class="inline-flex items-center gap-1.5">
+          <Icon name="clock" class="size-3.5" />
+          {minutes} min read
+        </span>
+        {
+          post.data.updatedDate && (
+            <>
+              <span class="size-1 rounded-full bg-line-strong" aria-hidden="true" />
+              <span>Updated {formatDate(post.data.updatedDate)}</span>
+            </>
+          )
+        }
+      </div>
+
+      <h1 class="mt-4 font-display text-[2.15rem] font-semibold leading-[1.1] tracking-[-0.03em] sm:text-[2.9rem]">
+        {post.data.title}
+      </h1>
+
+      <p class="mt-5 text-lg leading-relaxed text-ink-muted">{post.data.description}</p>
+
+      {
+        post.data.tags.length > 0 && (
+          <ul class="mt-6 flex flex-wrap gap-1.5">
+            {post.data.tags.map((tag) => (
+              <li class="chip">{tag}</li>
+            ))}
+          </ul>
+        )
+      }
+
+      <div class="mt-8 flex items-center gap-3 border-y border-line/70 py-4">
+        <span
+          class="grid size-9 place-items-center rounded-lg bg-ink text-sm font-semibold text-canvas"
+          aria-hidden="true">{site.name.slice(0, 1)}</span
+        >
+        <div class="text-sm">
+          <p class="font-medium text-ink">{site.fullName}</p>
+          <p class="text-xs text-ink-muted">{site.role}</p>
+        </div>
+      </div>
+    </header>
+
+    {
+      toc.length > 2 && (
+        <nav aria-label="On this page" class="panel glass mt-10 p-5">
+          <p class="eyebrow">On this page</p>
+          <ol class="mt-3 space-y-2 text-sm">
+            {toc.map((heading) => (
+              <li>
+                <a href={`#${heading.slug}`} class="text-ink-soft transition-colors hover:text-brand">
+                  {heading.text}
+                </a>
+              </li>
+            ))}
+          </ol>
+        </nav>
+      )
+    }
+
+    <div class="prose prose-site mt-12 max-w-none">
+      <Content />
+    </div>
+
+    <footer class="mt-16">
+      <div class="grid gap-3 sm:grid-cols-2">
+        {
+          older && (
+            <a
+              href={`/blog/${older.id}`}
+              class="group card glass p-5 transition-colors hover:border-brand/40"
+            >
+              <span class="eyebrow inline-flex items-center gap-1.5">
+                <Icon name="arrow-right" class="size-3 rotate-180" /> Older
+              </span>
+              <p class="mt-2 text-sm font-medium text-ink transition-colors group-hover:text-brand">
+                {older.data.title}
+              </p>
+            </a>
+          )
+        }
+        {
+          newer && (
+            <a
+              href={`/blog/${newer.id}`}
+              class="group card glass p-5 text-right transition-colors hover:border-brand/40 sm:col-start-2"
+            >
+              <span class="eyebrow inline-flex items-center gap-1.5">
+                Newer <Icon name="arrow-right" class="size-3" />
+              </span>
+              <p class="mt-2 text-sm font-medium text-ink transition-colors group-hover:text-brand">
+                {newer.data.title}
+              </p>
+            </a>
+          )
+        }
+      </div>
+
+      <div class="panel glass mt-6 flex flex-wrap items-center justify-between gap-3 p-5">
+        <p class="text-sm text-ink-muted">Enjoyed this? There are more notes in the archive.</p>
+        <div class="flex gap-2">
+          <a href="/blog" class="btn btn-ghost !px-4 !py-2 text-sm">All posts</a>
+          <a href="/contact" class="btn btn-primary !px-4 !py-2 text-sm">Get in touch</a>
+        </div>
+      </div>
+    </footer>
+  </article>
+</BaseLayout>

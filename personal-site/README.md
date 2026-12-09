@@ -1,0 +1,294 @@
+# personal_site
+
+Portfolio + blog, built as a fully static Astro site and shipped as two containers: **Caddy** serving
+the build, and a small **contact API** that turns form submissions into email.
+
+- **Astro 7** with MDX content collections — zero client JS unless a component needs it.
+- **Tailwind CSS v4** with OKLCH design tokens, a near-monochrome graphite palette and a light/dark
+  theme driven by a `.dark` class (no flash of the wrong theme — the choice is applied before
+  first paint).
+- **Self-hosted fonts** (Inter, Space Grotesk, JetBrains Mono via Fontsource) — no third-party
+  requests, no cookie banner.
+- **Caddy 2** serving static files with security headers, long-lived caching for hashed assets and a
+  same-origin `/api/*` proxy to the contact service.
+- **Express 5** contact API with Zod validation, a honeypot, per-IP rate limiting and SMTP delivery.
+
+## Quick start (local)
+
+```bash
+npm install
+npm run dev            # http://localhost:4321
+```
+
+The contact form posts to `/api/contact`. In development Astro proxies that path to
+`http://127.0.0.1:3000`, so to exercise the real thing:
+
+```bash
+cd contact
+npm install
+npm run dev            # http://localhost:3000, dry-run: submissions are logged, not emailed
+```
+
+Both processes can run at once: the site on 4321, the API on 3000. If the API listens elsewhere, set
+`CONTACT_DEV_URL=http://127.0.0.1:3001` before `npm run dev`.
+
+## Scripts
+
+| Command | What it does |
+| --- | --- |
+| `npm run dev` | Astro dev server with HMR on `:4321` |
+| `npm run build` | Static build into `dist/` |
+| `npm run preview` | Serve the built output locally |
+| `npm run check` | `astro check` — TypeScript + Astro diagnostics |
+| `npm run astro -- <cmd>` | Escape hatch for any Astro CLI command |
+
+## Project structure
+
+```
+.
+├── astro.config.mjs          # site URL, MDX, sitemap, Tailwind, dev API proxy
+├── Caddyfile                 # static serving + /api proxy + security headers
+├── Dockerfile                # node build stage → caddy runtime stage
+├── docker-compose.yml        # web + contact, internal network, Traefik labels (commented)
+├── .env.example              # copy to .env before `docker compose up`
+├── contact/                  # the contact API (own package, own Dockerfile)
+│   ├── src/server.js
+│   └── .env.example
+├── public/                   # favicon.svg + its generated PNG/ICO set, og.png (+ og.svg source), CV PDF, site.webmanifest
+├── tools/make-icons.py       # renders the favicon raster set from public/favicon.svg
+└── src/
+    ├── config/site.ts        # ← the one file to edit first
+    ├── content.config.ts     # schemas for the blog and projects collections
+    ├── content/
+    │   ├── blog/*.mdx        # posts
+    │   └── projects/*.mdx    # case studies
+    ├── components/           # Header, Hero, cards, ContactForm, Icon, …
+    ├── layouts/BaseLayout.astro
+    ├── lib/utils.ts
+    ├── pages/
+    │   ├── index.astro       # hero, selected work, principles, latest posts, CTA
+    │   ├── blog/index.astro  # archive grouped by year
+    │   ├── blog/[...slug].astro
+    │   ├── projects/index.astro
+    │   ├── projects/[...slug].astro
+    │   ├── about.astro
+    │   ├── contact.astro
+    │   ├── contact/thanks.astro # no-JS confirmation landing page (noindex)
+    │   ├── 404.astro
+    │   ├── robots.txt.ts     # generated from the build-time site URL
+    │   └── rss.xml.ts
+    ├── scripts/ui.ts         # theme toggle + mobile menu (works across view transitions)
+    └── styles/global.css     # tokens, components, prose styles
+```
+
+## Making it yours
+
+1. **`src/config/site.ts`** — name, role, headline, email, socials, nav, skills, experience, stats and
+   the "currently" card. Every string on the site comes from here or from content files.
+2. **Content** — add `.mdx` files to `src/content/blog/` and `src/content/projects/`. Frontmatter is
+   validated; a bad field fails the build with a useful message.
+3. **Brand** — one accent, one neutral ramp. Change the OKLCH values in `src/styles/global.css`
+   (`--brand`, `--brand-soft`, `--brand-ink`, and the graphite `--canvas` / `--ink*` steps). Both
+   palettes live in the same file: `:root` for light, `.dark` for dark.
+4. **Social image and icons** — `public/og.png` is rendered from `public/og.svg`. Edit the SVG and
+   re-export at 1200×630 (it must stay a raster format; most platforms ignore SVG). The favicon works
+   the other way round: `public/favicon.svg` is the source, and `tools/make-icons.py` paints the
+   rasters from it (`icon-192.png`, `icon-512.png`, `apple-touch-icon.png`, `maskable-512.png`,
+   `favicon.ico`, `favicon-32.png`) — SVG alone is not enough, because Safari and iOS do not render an
+   SVG favicon and an `apple-touch-icon` has to be a 180×180 PNG. Edit the SVG, run
+   `python3 tools/make-icons.py` (needs Pillow), and both stay in step.
+5. **Socials** — GitHub, LinkedIn and email (icon only) live in `site.ts` under `socials` and render
+   in the hero, the footer and the `/about` and `/contact` rails. The address itself is printed once,
+   on the `/contact` card, and everything else links there; `/rss.xml` still exists (and `<link
+   rel="alternate">` still advertises it) but there is deliberately no RSS icon anywhere.
+
+### Content conventions
+
+Five rules the code assumes, so a well-meaning edit does not undo them:
+
+- **The address appears once.** `site.email` is *printed* on `/contact` and in schema.org `Person`
+  markup; the hero, header, footer, `/about` rail, form footer and the thanks page link to `/contact`.
+  It is also the mail icon in the social row — an icon, never text.
+- **One profile card.** `/` and `/about` both render `ProfileCard.astro` (avatar, the three stats,
+  "Currently"); the rail only adds `sticky`. Edit the component, not the two pages, or the boxes drift
+  apart again.
+- **Surfaces come from `global.css`.** `.card` is a repeated grid item (radius `4xl`), `.panel` is a
+  one-off container — sticky rail, form, CTA band, notice (radius `5xl`), and both are always paired
+  with `.glass`. The principle and skill cards on `/` and `/about` are the same components
+  (`PrincipleCard.astro`, `SkillGroupCard.astro`), and every closing invitation is `CtaPanel.astro`
+  (`align="center"` on the homepage, `align="row"` at the end of a page).
+- **Professional work and personal projects are separate.** `/projects` groups by the `kind` field:
+  `professional` (default, employer/client delivery) and `personal` (the homelab). A personal build
+  must set `kind: personal` so it never reads as client experience.
+- **The writing archive can go quiet without losing anything.** `site.writing.published` (a `boolean`
+  in `site.ts`, `false` today) is the one switch: while it is off `/blog` and the homepage section
+  show `WritingNote.astro` (`site.writing.placeholder` — the quote and the "it is coming" line), the
+  post pages are not built at all, `/rss.xml` stays valid but carries no items, and the posts stay
+  untouched in `src/content/blog/`. Do not delete posts to hide them, and set the flag back to `true`
+  rather than reintroducing a second empty-state somewhere else.
+
+### Blog frontmatter
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `title` | string (≤120) | required |
+| `description` | string (≤300) | used for meta tags, cards and RSS |
+| `pubDate` | date | `2026-02-14` |
+| `updatedDate` | date | optional, shown in the article header |
+| `tags` | string[] | rendered as chips |
+| `draft` | boolean | drafts are excluded from pages, sitemap and RSS |
+| `cover` / `coverAlt` | string | optional Open Graph image override |
+
+Posts dated in the future are hidden in production builds and visible in `npm run dev`, so you can
+write ahead without publishing.
+
+### Project frontmatter
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `title` | string (≤80) | required |
+| `summary` | string (≤220) | card copy |
+| `year` | `'2025'` | four-digit string |
+| `tags` | string[] | first four are shown on the card |
+| `kind` | `professional` \| `personal` | `professional` by default; groups `/projects` |
+| `order` | number | lower first (most recent = 1); default 99 |
+| `featured` | boolean | featured projects fill the homepage grid |
+| `links` | `{ label, href }[]` | external links (demo, repo, case study) |
+| `draft` | boolean | hidden from every page |
+
+## The contact service
+
+`POST /api/contact` accepts JSON (or a plain form post from a browser without JavaScript):
+
+```jsonc
+{ "name": "...", "email": "...", "subject": "...", "message": "...", "company": "" }
+```
+
+| Response | Meaning |
+| --- | --- |
+| `200 { "ok": true }` | Delivered (or logged in dry-run mode) |
+| `400 { "error", "issues" }` | Validation failed; `issues` lists field-level messages |
+| `429 { "error" }` | Rate limited (default: 5 submissions per IP per 10 minutes) |
+| `500 { "error" }` | SMTP failure — the UI tells the visitor to email directly |
+
+A non-empty `company` field is the honeypot: the request is answered with `200` and silently dropped.
+
+Form-encoded submissions (a browser with JavaScript disabled) get a `303` instead: success redirects
+to `FORM_SUCCESS_PATH` — a static `/contact/thanks/` page, so the confirmation needs no script — and
+failure returns to `/contact/?error=1`, where the enhancement explains what went wrong.
+
+The service only listens on the compose network (`expose: 3000`); Caddy proxies `/api/*` to it, so the
+browser never talks to a second origin. Rate-limit state is in memory — it resets on restart and is
+per replica, which is the right trade-off for a single-container deployment.
+
+### Environment
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `SMTP_HOST` / `SMTP_PORT` / `SMTP_SECURE` | — / `587` / derived | SMTP server; blank means dry-run |
+| `SMTP_USER` / `SMTP_PASS` | — | Credentials, if the server needs them |
+| `MAIL_TO` | `SMTP_USER` | Where enquiries are delivered |
+| `MAIL_FROM` | `Website contact form <no-reply@example.com>` | Envelope sender |
+| `MAIL_SUBJECT_PREFIX` | `[website]` | Prepended to the subject line |
+| `REQUIRE_SMTP` | `false` | Fail to start instead of falling back to dry-run |
+| `DRY_RUN` | `false` | Force dry-run even when SMTP is configured |
+| `FORM_SUCCESS_PATH` | `/contact/thanks/` | No-JS success redirect (static confirmation page) |
+| `FORM_ERROR_PATH` | `/contact/?error=1` | No-JS failure redirect (form explains the flag) |
+| `RATE_LIMIT_WINDOW_MS` / `RATE_LIMIT_MAX` | `600000` / `5` | Rate-limit window and budget |
+| `PORT` | `3000` | Listen port inside the container |
+
+## Deploying with Docker
+
+```bash
+cp .env.example .env      # set SITE_URL, MAIL_TO and SMTP credentials
+docker compose up --build -d
+docker compose ps         # both services should report "healthy"
+```
+
+The site is then on <http://localhost:8080> (override with `WEB_PORT`). `SITE_URL` is a **build arg**:
+it is baked into canonical tags, Open Graph URLs, the sitemap and RSS, so rebuilding is required when
+it changes.
+
+### Image layout
+
+| Stage | Base | Purpose |
+| --- | --- | --- |
+| `deps` | `node:24-alpine` | `npm ci` in its own layer, cached until the lockfile changes |
+| `build` | `deps` | `npm run build` with `SITE_URL` |
+| `runtime` | `caddy:2-alpine` | ~40 MB image: Caddy config + `dist/`, no Node, no `node_modules` |
+
+Both containers run with `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges` and a writable
+`tmpfs` for scratch files. `caddy:2-alpine` ships no unprivileged account, so the Dockerfile creates
+`caddy` (uid/gid 10001) and runs the server as that user on port 8080; the contact image runs as the
+built-in `node` user on 3000. Neither needs a privileged port or a root shell.
+
+### Behind Traefik
+
+The compose file ships with the edge configuration commented out so a plain `docker compose up` works
+without extra setup. To route through an existing Traefik:
+
+1. `docker network create proxy` (once, if it does not exist).
+2. Uncomment the `proxy` network in `networks:` and under the `web` service.
+3. Uncomment the `labels:` block on `web` and set `SITE_HOST` in `.env`.
+4. Remove the `ports:` mapping — traffic should arrive through Traefik only.
+5. `docker compose up -d`.
+
+TLS terminates at Traefik; Caddy runs with `auto_https off` and trusts `X-Forwarded-For` only from
+private ranges, so the rate limiter still sees real client IPs.
+
+### Health and operations
+
+- `web`: `GET /healthz` → `200 ok`, served by Caddy itself (a container that cannot route is
+  unhealthy even if the files exist).
+- `contact`: `GET /healthz` → `{ "ok": true, "uptime": n }`.
+- `web` waits for `contact` to be healthy before starting (`depends_on: condition: service_healthy`).
+- Logs are capped at 10 MB × 3 files per service.
+
+### URL handling in Caddy
+
+- `try_files {path} {path}/index.html` resolves `/about` and `/about/` in a single hop — neither
+  redirects, so internal links stay short without costing a round trip.
+- A miss is a real `404` (there is no `/404.html` fallback inside `try_files`), which lets
+  `handle_errors` serve the styled 404 page *with* the 404 status.
+- `/_astro/*` is content-hashed and cached for a year; everything else revalidates.
+- `handle /api/*` proxies to `{$CONTACT_UPSTREAM}`, so the form is same-origin in development and
+  production alike.
+
+### Troubleshooting
+
+- **`permission denied … /var/run/docker.sock`** — your user is not in the `docker` group. Run
+  `sudo usermod -aG docker "$USER"`, then log out and back in (or `newgrp docker`) before retrying.
+- **`Bind for 0.0.0.0:8080 failed: port is already allocated`** — another process on the host already
+  owns 8080 (VS Code's local server binds `127.0.0.1:8080` on this machine; check with
+  `ss -ltnp | grep 8080`). Set `WEB_PORT=8088` in `.env`, then `docker compose up -d` again.
+- **`web` never becomes healthy** — check that `contact` is healthy first (`docker compose ps`); `web`
+  waits on it. `docker compose logs contact` shows SMTP/dry-run status at startup.
+- **Contact form validates but no mail arrives** — `SMTP_HOST` is empty, so the service is in dry-run
+  mode and only logs. Set the `SMTP_*` variables and `MAIL_TO`, or `REQUIRE_SMTP=true` to fail loudly.
+- **Canonical URLs point at `example.com`** — `SITE_URL` is a build arg; change it in `.env` and
+  `docker compose up --build`.
+
+## Accessibility and performance notes
+
+- Skip link, single `<h1>` per page, landmarks, `aria-labelledby` on every section, visible
+  `:focus-visible` rings and `prefers-reduced-motion` handled in CSS.
+- No layout shift from fonts (`font-display: swap` + matched fallback metrics via Fontsource
+  variables) and no third-party scripts at all.
+- Only three icons-worth of JS on most pages: the theme toggle, the mobile menu and the contact form.
+  Astro's `ClientRouter` keeps that state across navigations.
+- Hashed assets under `/_astro/*` are served with `Cache-Control: immutable`; HTML revalidates.
+
+## Editing the social image
+
+`public/og.png` is a raster render of `public/og.svg`. Any SVG tool can regenerate it, e.g.:
+
+```bash
+npx --yes sharp-cli -i public/og.svg -o public/og.png resize 1200 630
+```
+
+Keep the same dimensions (1200×630) and filename so `BaseLayout.astro` and the OG/Twitter tags stay
+correct.
+
+## Licence
+
+Content (posts, project write-ups, images) is © the site owner. Code is MIT — take what is useful.
