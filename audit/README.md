@@ -46,7 +46,7 @@ Scans all 17 container images for known vulnerabilities.
 | `check-image-tags.sh` | Reports which images use `:latest` vs pinned versions |
 | `parse-cve-results.sh` | Extracts structured CVE data from Trivy output |
 
-**Dependencies:** Docker, Trivy, `../scan-vulnerabilities.sh`
+**Dependencies:** Docker, Trivy, `./audit/scan-vulnerabilities.sh`
 
 ```bash
 ./audit/cve-scan.sh                    # Full scan
@@ -136,8 +136,8 @@ Maps all exposed ports and verifies access control.
 | `../vulnerabilities-report.txt` | Latest CVE scan output (Track A) |
 | `../docs/SECURITY_CVE_TRACKER.md` | Persistent CVE register + scan history |
 | `../SECURITY.md` | Overall security posture scorecard |
-| `../docs/SECURITY_AUDIT.md` | Detailed exposure analysis |
-| `../docs/VPN_PRIVACY_AUDIT.md` | Dedicated ISP privacy findings |
+| `../docs/archive/SECURITY_AUDIT.md` | Detailed exposure analysis |
+| `../docs/archive/VPN_PRIVACY_AUDIT.md` | Dedicated ISP privacy findings |
 
 ---
 

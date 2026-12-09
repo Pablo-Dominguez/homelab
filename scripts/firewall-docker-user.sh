@@ -39,13 +39,13 @@
 #   public entrypoints and are left alone.
 #
 # Usage:
-#   sudo ./firewall-docker-user.sh                   # apply the rules now
-#   ./firewall-docker-user.sh --dry-run              # print the rules, change nothing
-#   sudo ./firewall-docker-user.sh --install-system  # RECOMMENDED: deploy a root-owned
+#   sudo ./scripts/firewall-docker-user.sh                   # apply the rules now
+#   ./scripts/firewall-docker-user.sh --dry-run              # print the rules, change nothing
+#   sudo ./scripts/firewall-docker-user.sh --install-system  # RECOMMENDED: deploy a root-owned
 #                                                    # copy + persist it (systemd)
-#   sudo ./firewall-docker-user.sh --install         # persist THIS file as-is (dev only)
-#   sudo ./firewall-docker-user.sh --remove          # remove rules, unit and deployed copy
-#   sudo ./firewall-docker-user.sh --status          # rules + what the unit executes
+#   sudo ./scripts/firewall-docker-user.sh --install         # persist THIS file as-is (dev only)
+#   sudo ./scripts/firewall-docker-user.sh --remove          # remove rules, unit and deployed copy
+#   sudo ./scripts/firewall-docker-user.sh --status          # rules + what the unit executes
 #
 # DEPLOYMENT — why there are two copies of this file
 #   systemd executes this script as root on every boot. A file that an unprivileged user can
@@ -60,7 +60,7 @@
 #   directory) and points the systemd unit at THAT copy. The repo copy stays
 #   the thing you edit; the deployed copy is what root runs. After editing,
 #   redeploy with one command:
-#       sudo ./firewall-docker-user.sh --install-system
+#       sudo ./scripts/firewall-docker-user.sh --install-system
 #   `--status` reports when the deployed copy differs from the repo one, and
 #   `--install` (which keeps the unit on the repo path) only exists for the
 #   case where you cannot deploy a copy — it prints the escalation warning.
@@ -72,10 +72,10 @@
 #   when the pinned address and the detected one disagree.
 #
 # Override the allowed source ranges (e.g. a different LAN) with:
-#   sudo HOMELAB_ALLOWED_NETS="127.0.0.1/32 10.0.0.0/8" ./firewall-docker-user.sh
+#   sudo HOMELAB_ALLOWED_NETS="127.0.0.1/32 10.0.0.0/8" ./scripts/firewall-docker-user.sh
 # Override the host address the containers talk to (auto-detected from the
 # default route) or the Docker source range with:
-#   sudo HOMELAB_HOST_IP=192.168.1.100 HOMELAB_DOCKER_INPUT_NET=172.16.0.0/12 ./firewall-docker-user.sh
+#   sudo HOMELAB_HOST_IP=192.168.1.100 HOMELAB_DOCKER_INPUT_NET=172.16.0.0/12 ./scripts/firewall-docker-user.sh
 #
 # Requires: iptables + ufw; root for anything except --dry-run / --help.
 

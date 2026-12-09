@@ -19,7 +19,7 @@
 # passing scan. Source it from the scripts that need it.
 if [ -n "${BASH_VERSION:-}" ] && [ "${BASH_SOURCE[0]}" = "$0" ]; then
   echo "ERROR: audit/lib-images.sh is a library, not a program — it must be sourced." >&2
-  echo "       ./scan-vulnerabilities.sh and ./audit/check-image-tags.sh source it:" >&2
+  echo "       ./audit/scan-vulnerabilities.sh and ./audit/check-image-tags.sh source it:" >&2
   echo "         source audit/lib-images.sh && derive_images" >&2
   exit 2
 fi

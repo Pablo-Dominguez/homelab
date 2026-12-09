@@ -22,10 +22,10 @@
 #     which is why this runs as your normal user and escalates only for Docker.
 #
 # Usage:
-#   ./set-traefik-password.sh                  # prompt twice, keep the account
-#   ./set-traefik-password.sh -u admin         # change the account name too
-#   printf '%s' "$PW" | ./set-traefik-password.sh --password-stdin
-#   ./set-traefik-password.sh --dry-run        # show the plan, write nothing
+#   ./scripts/set-traefik-password.sh                  # prompt twice, keep the account
+#   ./scripts/set-traefik-password.sh -u admin         # change the account name too
+#   printf '%s' "$PW" | ./scripts/set-traefik-password.sh --password-stdin
+#   ./scripts/set-traefik-password.sh --dry-run        # show the plan, write nothing
 #
 # Options:
 #   -u, --user NAME        account name (default: the one already in .env)
@@ -44,7 +44,7 @@
 # see the change.
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
 # shellcheck source=lib/compose.sh
@@ -109,7 +109,7 @@ if [ -z "$ACCOUNT" ]; then
 fi
 if [ -z "$ACCOUNT" ]; then
   echo "ERROR: no account name found in $ENV_FILE ($KEY is missing or empty)." >&2
-  echo "       Pass one explicitly: ./set-traefik-password.sh -u NAME" >&2
+  echo "       Pass one explicitly: ./scripts/set-traefik-password.sh -u NAME" >&2
   exit 1
 fi
 case "$ACCOUNT" in

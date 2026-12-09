@@ -13,8 +13,8 @@
 # certificate automatically if an active router still requests that name.
 #
 # Usage:
-#   ./prune-stale-acme-certs.sh            # dry run, lists what would be removed
-#   sudo ./prune-stale-acme-certs.sh --apply
+#   ./scripts/prune-stale-acme-certs.sh            # dry run, lists what would be removed
+#   sudo ./scripts/prune-stale-acme-certs.sh --apply
 #
 # Backups are written outside the repository (${XDG_STATE_HOME:-$HOME/.local/state}
 # /homelab/acme-backups) because a file such as traefik/acme.json.bak would not
@@ -22,7 +22,7 @@
 # plaintext.
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
 # Overridable for tests; defaults to the live store.

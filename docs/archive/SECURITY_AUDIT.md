@@ -53,7 +53,7 @@ Host-published ports are **not LAN-only by virtue of Compose**. Their effective 
 
 ### Open
 
-- **Host-published ports:** Install with `sudo ./firewall-docker-user.sh --install-system` (deploys a root-owned copy to `/usr/local/sbin/homelab-firewall`; plain `--install` leaves root executing the user-writable repo copy), then verify its `DOCKER-USER` rules with `--status` and test from an untrusted network. Do not treat these ports as protected until host installation is confirmed. The helper restricts published host ports using conntrack's original destination port.
+- **Host-published ports:** Install with `sudo ./scripts/firewall-docker-user.sh --install-system` (deploys a root-owned copy to `/usr/local/sbin/homelab-firewall`; plain `--install` leaves root executing the user-writable repo copy), then verify its `DOCKER-USER` rules with `--status` and test from an untrusted network. Do not treat these ports as protected until host installation is confirmed. The helper restricts published host ports using conntrack's original destination port.
 - **Portainer:** Its direct Docker socket mount grants control of the Docker daemon. Keep port 9000 restricted and consider a least-privilege socket-proxy configuration.
 - **Forwarded headers:** Narrow `forwardedheaders.trustedips` from broad RFC1918 ranges to trusted upstreams/subnets; LAN clients in trusted ranges may otherwise supply forged forwarded headers.
 - **Stremio CORS:** Replace wildcard `accessControlAllowOriginList=*` with known origins and reassess `NO_CORS`.

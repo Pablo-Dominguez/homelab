@@ -6,19 +6,19 @@
 # the stack instead of going stale.
 #
 # Usage:
-#   ./scan-vulnerabilities.sh                        # All images (trivy, table)
-#   ./scan-vulnerabilities.sh --update               # Update the scanner DB first
-#   ./scan-vulnerabilities.sh --json                 # Single valid JSON document
-#   ./scan-vulnerabilities.sh -s grype               # Use grype instead of trivy
-#   ./scan-vulnerabilities.sh --severity CRITICAL,HIGH
-#   ./scan-vulnerabilities.sh --image my/custom:tag  # Scan an extra image
+#   ./audit/scan-vulnerabilities.sh                      # All images (trivy, table)
+#   ./audit/scan-vulnerabilities.sh --update             # Update the scanner DB first
+#   ./audit/scan-vulnerabilities.sh --json               # Single valid JSON document
+#   ./audit/scan-vulnerabilities.sh -s grype             # Use grype instead of trivy
+#   ./audit/scan-vulnerabilities.sh --severity CRITICAL,HIGH
+#   ./audit/scan-vulnerabilities.sh --image my/custom:tag  # Scan an extra image
 #
 # Requires: docker, and the scanner image (trivy or grype) — pulled on demand.
 # Writes:   vulnerabilities-report.txt (or .json), docs/SECURITY_CVE_TRACKER.md
 
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
 # shellcheck source=audit/lib-images.sh
@@ -56,7 +56,7 @@ while [[ $# -gt 0 ]]; do
       REPORT="$2"; shift ;;
     -h|--help)
       cat <<'EOF'
-Usage: ./scan-vulnerabilities.sh [options]
+Usage: ./audit/scan-vulnerabilities.sh [options]
 
   --update              Update the scanner's vulnerability DB before scanning.
   -s, --scanner NAME    trivy (default) or grype.

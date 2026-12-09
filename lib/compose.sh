@@ -2,8 +2,8 @@
 # lib/compose.sh — single source of truth for the split Compose project.
 #
 # Sourced, never executed, by:
-#   start-homelab.sh, stop-homelab.sh, upgrade-nextcloud.sh and
-#   audit/lib-images.sh (which scan-vulnerabilities.sh sources in turn).
+#   start-homelab.sh, stop-homelab.sh, scripts/upgrade-nextcloud.sh and
+#   audit/lib-images.sh (which audit/scan-vulnerabilities.sh sources in turn).
 #
 # The merge order below is written down exactly once. Before this file existed
 # the same nine names appeared in four scripts, so adding a compose file to one

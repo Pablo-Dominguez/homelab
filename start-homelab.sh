@@ -44,9 +44,9 @@ EOF
 done
 
 # 1. The compose file list lives in lib/compose.sh (shared with stop-homelab.sh,
-#    upgrade-nextcloud.sh and audit/lib-images.sh). Warn if a compose file was
-#    added to the checkout but not to that list, so it cannot be silently
-#    ignored by the merge below.
+#    scripts/upgrade-nextcloud.sh and audit/lib-images.sh). Warn if a compose
+#    file was added to the checkout but not to that list, so it cannot be
+#    silently ignored by the merge below.
 homelab_check_compose_files
 
 # 2. Preflight: check required tools and Docker access before making changes.

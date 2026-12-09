@@ -7,7 +7,7 @@ _Registry: updated by the periodic scan workflow (Section 4 below)_
 
 ## How to Use This Tracker
 
-This file is the persistent record of known vulnerabilities in the homelab container images. It is **not** meant to be edited by hand for every scan — the scanner (`./scan-vulnerabilities.sh`) writes the latest results to `vulnerabilities-report.txt`. When a scan surfaces a NEW high/critical CVE, add a row to the **CVE Register** below and follow the **Remediation Workflow** in Section 4.
+This file is the persistent record of known vulnerabilities in the homelab container images. It is **not** meant to be edited by hand for every scan — the scanner (`./audit/scan-vulnerabilities.sh`) writes the latest results to `vulnerabilities-report.txt`. When a scan surfaces a NEW high/critical CVE, add a row to the **CVE Register** below and follow the **Remediation Workflow** in Section 4.
 
 ---
 
@@ -83,7 +83,7 @@ This workflow applies whenever a scan (or manual review) surfaces a HIGH or CRIT
 1. **Identify** the affected image/service and CVE.
 2. **Upgrade** the image tag in the relevant `docker-compose.*.yml` (pin to a patched version if `:latest` was used).
 3. **Rebuild/recreate** the container: `./start-homelab.sh` (or `docker compose up -d <service>`) — note `.env` must be decrypted first.
-4. **Re-scan** the upgraded image with `./scan-vulnerabilities.sh` (or `trivy image <new-tag>`).
+4. **Re-scan** the upgraded image with `./audit/scan-vulnerabilities.sh` (or `trivy image <new-tag>`).
 5. **Update this tracker**: move the CVE row to **Resolved** with the date and new image tag.
 6. **Close the loop**: if the image cannot be upgraded (e.g., upstream dead), record an **Accepted Risk** row with rationale.
 
@@ -92,7 +92,7 @@ This workflow applies whenever a scan (or manual review) surfaces a HIGH or CRIT
 Add a **cron** entry (run weekly, e.g., Sunday 02:00):
 
 ```cron
-0 2 * * 0 cd /home/<user>/Documents/homelab && ./scan-vulnerabilities.sh >> /var/log/scan-vulnerabilities.log 2>&1
+0 2 * * 0 cd /home/<user>/Documents/homelab && ./audit/scan-vulnerabilities.sh >> /var/log/scan-vulnerabilities.log 2>&1
 ```
 
 The script only does the scan and report generation — it does **not** auto-apply changes; the operator reviews the diff and applies the workflow above.

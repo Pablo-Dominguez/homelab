@@ -28,7 +28,7 @@ EOF
 done
 
 # 1. The compose file list lives in lib/compose.sh (shared with
-#    start-homelab.sh, upgrade-nextcloud.sh and audit/lib-images.sh).
+#    start-homelab.sh, scripts/upgrade-nextcloud.sh and audit/lib-images.sh).
 homelab_check_compose_files
 
 # 2. Preflight: `down` needs the Docker daemon just like `up`. Report the fix

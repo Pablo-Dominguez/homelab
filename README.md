@@ -1215,10 +1215,10 @@ This repo includes a full security posture documented in three files:
 | File | Purpose |
 |------|---------|
 | [`SECURITY.md`](SECURITY.md) | Living security report — findings, mitigations, and scorecard (25 tracked items) |
-| [`docs/SECURITY_AUDIT.md`](docs/SECURITY_AUDIT.md) | Point-in-time audit (2026-10-19): service exposure, auth, remediation plan |
+| [`docs/archive/SECURITY_AUDIT.md`](docs/archive/SECURITY_AUDIT.md) | Point-in-time audit (2026-10-19): service exposure, auth, remediation plan |
 | [`docs/SECURITY_CVE_TRACKER.md`](docs/SECURITY_CVE_TRACKER.md) | CVE register + scan history + remediation workflow |
 
-Historical/one-off reports (not maintained) live in [`docs/`](docs/README.md): `AUDIT_REPORT.md`, `VPN_PRIVACY_AUDIT.md`.
+Historical/one-off reports (not maintained) live in [`docs/archive/`](docs/README.md): `AUDIT_REPORT.md`, `VPN_PRIVACY_AUDIT.md`.
 
 ### Vulnerability Scanning
 
@@ -1226,13 +1226,13 @@ Run a periodic CVE scan of all container images (Trivy by default, Grype support
 
 ```bash
 # First run (updates Trivy DB)
-./scan-vulnerabilities.sh --update
+./audit/scan-vulnerabilities.sh --update
 
 # Subsequent runs
-./scan-vulnerabilities.sh
+./audit/scan-vulnerabilities.sh
 
 # Use Grype instead
-./scan-vulnerabilities.sh -s grype
+./audit/scan-vulnerabilities.sh -s grype
 ```
 
 The scan writes `vulnerabilities-report.txt` and you should append new HIGH/CRITICAL findings to `docs/SECURITY_CVE_TRACKER.md` per the remediation workflow there.
@@ -1242,7 +1242,7 @@ The scan writes `vulnerabilities-report.txt` and you should append new HIGH/CRIT
 Weekly scan (e.g., Sunday 02:00):
 
 ```cron
-0 2 * * 0 cd /home/<user>/Documents/homelab && ./scan-vulnerabilities.sh >> /var/log/scan-vulnerabilities.log 2>&1
+0 2 * * 0 cd /home/<user>/Documents/homelab && ./audit/scan-vulnerabilities.sh >> /var/log/scan-vulnerabilities.log 2>&1
 ```
 
 ### Authentication Posture (as of 2026-07-25)
@@ -1260,7 +1260,7 @@ All Traefik-exposed routers now enforce the centralized middleware chain `crowds
 | `markets` | Portfolio & Markets dashboard | Basic Auth + IP Allowlist |
 | `personal-site` | Portfolio + contact form (public by design) | None — CrowdSec + rate limit |
 
-> ⚠️ **Remaining open items:** gluetun host ports (9117/11470/8080), AdGuard 3001, wg-easy 51821, Traefik dashboard IP allowlist, `forwardedheaders.trustedips` scope. See `docs/SECURITY_AUDIT.md §5`.
+> ⚠️ **Remaining open items:** gluetun host ports (9117/11470/8080), AdGuard 3001, wg-easy 51821, Traefik dashboard IP allowlist, `forwardedheaders.trustedips` scope. See `docs/archive/SECURITY_AUDIT.md §5`.
 
 ---
 
@@ -1407,7 +1407,7 @@ Two suites are manual by design, because both need the live host:
 tests/status/run_all.sh              # per-service health, routers, TLS, WebSockets
 tests/status/run_all.sh --service markets -v
 audit/run-all.sh                     # network exposure, DNS, firewall, config hygiene
-./firewall-docker-user.sh --status   # Docker → host INPUT rules (the UFW half)
+./scripts/firewall-docker-user.sh --status   # Docker → host INPUT rules (the UFW half)
 ```
 
 CI (`.github/workflows/ci.yml`) runs only what is offline and secret-free: the
