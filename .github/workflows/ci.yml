@@ -48,12 +48,12 @@ jobs:
             -f docker-compose.homeassistant.yml \
             config -q
 
-      # The list of compose files lives in lib/compose.sh; a new split file that
+      # The list of compose files lives in scripts/lib/compose.sh; a new split file that
       # nobody added there would silently be skipped by up/down (and by the
       # check above), so assert the two lists agree.
-      - name: lib/compose.sh lists every split file
+      - name: scripts/lib/compose.sh lists every split file
         run: |
-          listed="$(grep -oE '^ +docker-compose\.[a-z]+\.yml$' lib/compose.sh | tr -d ' ' | sort)"
+          listed="$(grep -oE '^ +docker-compose\.[a-z]+\.yml$' scripts/lib/compose.sh | tr -d ' ' | sort)"
           ondisk="$(ls docker-compose.*.yml | grep -v 'docker-compose.full.yml' | sort)"
           diff <(printf '%s\n' "$listed") <(printf '%s\n' "$ondisk")
 

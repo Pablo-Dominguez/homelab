@@ -271,10 +271,10 @@ homeassistant-local-only → crowdsec → ratelimit-gui → sec-headers
 | `ratelimit-gui` | `average=150`, `burst=300` | Sized for a cold frontend load — dozens of JS chunks in a burst, then the `/api/websocket` upgrade. The shared `ratelimit` (`average=20`) would answer that handshake `429`, exactly as it did for baobab's noVNC handshake (T6) |
 | `sec-headers` | Security headers | HSTS, nosniff, `frameDeny`, `permissionsPolicy` without geolocation/microphone/camera |
 
-- **State**: `${HOMEASSISTANT_CONFIG_DIR:-/mnt/disk1/homeassistant}` → `/config`, on the data drive and **outside the repo** — the image runs as root, and `.storage/` holds the owner account and its tokens. `./start-homelab.sh` preflights the path like the Immich ones **and** its owner: the container is root with `cap_drop: ALL`, so it has no `CAP_DAC_OVERRIDE` and needs a root-owned directory (a user-owned one gives `PermissionError: /config/.ha_run.lock` + restart loop — the 2026-11-28 first deploy).
+- **State**: `${HOMEASSISTANT_CONFIG_DIR:-/mnt/disk1/homeassistant}` → `/config`, on the data drive and **outside the repo** — the image runs as root, and `.storage/` holds the owner account and its tokens. `./scripts/start-homelab.sh` preflights the path like the Immich ones **and** its owner: the container is root with `cap_drop: ALL`, so it has no `CAP_DAC_OVERRIDE` and needs a root-owned directory (a user-owned one gives `PermissionError: /config/.ha_run.lock` + restart loop — the 2026-11-28 first deploy).
 - **Hardening**: `cap_drop: ALL` + `cap_add: NET_RAW` (ICMP-based integrations need raw sockets), `security_opt: no-new-privileges`, memory `1G`. Not privileged and not `network_mode: host`, unlike upstream's compose example. **No `init: true`**: the image is s6-overlay based and its PID-1 shim aborts with `s6-overlay-suexec: fatal: can only run as pid 1` (exit 100, restart loop) when tini owns PID 1 — verified 2026-11-28. `tests/status/test_homeassistant.sh` asserts both (no docker-init, and `Path` is the image's own `/init`).
 - **Healthcheck**: the image ships none; the compose probe reads `/manifest.json` with `python3` (the image has no reliable curl/wget) and `start_period: 120s` covers the first boot.
-- **Reverse-proxy config**: HA 2026.11 keeps its HTTP settings in `/config/.storage/http` — the `http:` YAML block is imported **once** and then ignored, and a staged config is a five-minute trial that auto-reverts. `./start-homelab.sh` writes the `stable` slot (`use_x_forwarded_for: true`, `trusted_proxies: [172.16.0.0/12]`), which is mandatory: Traefik sends `X-Forwarded-For`, and without it HA answers **every** proxied request with `400: Bad Request`. `tests/status/test_homeassistant.sh` asserts the store, not the YAML.
+- **Reverse-proxy config**: HA 2026.11 keeps its HTTP settings in `/config/.storage/http` — the `http:` YAML block is imported **once** and then ignored, and a staged config is a five-minute trial that auto-reverts. `./scripts/start-homelab.sh` writes the `stable` slot (`use_x_forwarded_for: true`, `trusted_proxies: [172.16.0.0/12]`), which is mandatory: Traefik sends `X-Forwarded-For`, and without it HA answers **every** proxied request with `400: Bad Request`. `tests/status/test_homeassistant.sh` asserts the store, not the YAML.
 - **Manual follow-ups**: `devices:` + `group_add` for a Zigbee/Z-Wave USB stick; change the HTTP settings through Settings → System → Network, never in `configuration.yaml`. See AGENTS.md.
 
 ---
@@ -428,7 +428,7 @@ See [SECURITY.md](SECURITY.md) for the full security audit. Key open items:
 9. `docker-compose.nextcloud.yml` — Starts Nextcloud (Postgres/Redis on the internal `backend-nextcloud`)
 10. `docker-compose.homeassistant.yml` — Starts Home Assistant (state on `${HOMEASSISTANT_CONFIG_DIR}`)
 
-Full start: `bash start-homelab.sh` — also generates `docker-compose.full.yml` as a merged backup.
+Full start: `bash scripts/start-homelab.sh` — also generates `docker-compose.full.yml` as a merged backup.
 
 ---
 

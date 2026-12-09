@@ -82,7 +82,7 @@ This workflow applies whenever a scan (or manual review) surfaces a HIGH or CRIT
 ### 4.3 Fix Procedure
 1. **Identify** the affected image/service and CVE.
 2. **Upgrade** the image tag in the relevant `docker-compose.*.yml` (pin to a patched version if `:latest` was used).
-3. **Rebuild/recreate** the container: `./start-homelab.sh` (or `docker compose up -d <service>`) — note `.env` must be decrypted first.
+3. **Rebuild/recreate** the container: `./scripts/start-homelab.sh` (or `docker compose up -d <service>`) — note `.env` must be decrypted first.
 4. **Re-scan** the upgraded image with `./audit/scan-vulnerabilities.sh` (or `trivy image <new-tag>`).
 5. **Update this tracker**: move the CVE row to **Resolved** with the date and new image tag.
 6. **Close the loop**: if the image cannot be upgraded (e.g., upstream dead), record an **Accepted Risk** row with rationale.

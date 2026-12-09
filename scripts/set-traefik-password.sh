@@ -48,7 +48,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
 # shellcheck source=lib/compose.sh
-source "$REPO_ROOT/lib/compose.sh"
+source "$REPO_ROOT/scripts/lib/compose.sh"
 
 ENV_FILE="${ENV_FILE:-$REPO_ROOT/.env}"
 KEY="TRAEFIK_BASIC_AUTH_USERS"
@@ -323,7 +323,7 @@ if [ "$RECREATE" -eq 0 ]; then
   echo
   echo "Skipped the recreate (--no-recreate), so the running traefik still serves"
   echo "the old password. Apply it with:"
-  echo "  source lib/compose.sh && sudo docker compose \"\${HOMELAB_COMPOSE_ARGS[@]}\" \\"
+  echo "  source scripts/lib/compose.sh && sudo docker compose \"\${HOMELAB_COMPOSE_ARGS[@]}\" \\"
   echo "    up -d --force-recreate traefik"
   exit 0
 fi

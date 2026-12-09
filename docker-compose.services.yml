@@ -141,7 +141,7 @@ services:
   # The source lives in the checkout at ./personal-site (copied from the
   # standalone project, which ships the same two containers). `up` only builds a
   # service whose image is absent, so a code change needs
-  #   ./start-homelab.sh                     (rebuilds anything missing)
+  #   ./scripts/start-homelab.sh  (rebuilds anything missing)
   # or an explicit build of these two services with the nine -f flags.
   personal-site-web:
     container_name: personal-site-web
@@ -156,7 +156,7 @@ services:
         # sitemap and the RSS feed are generated from it, so the value must be
         # the public URL and a change requires a rebuild (not a restart).
         # PERSONAL_SITE_URL and PERSONAL_SITE_DOMAIN are kept in step by
-        # ./start-homelab.sh, which warns when they disagree.
+        # ./scripts/start-homelab.sh, which warns when they disagree.
         SITE_URL: ${PERSONAL_SITE_URL:-https://${PERSONAL_SITE_DOMAIN:-user.${STREAMING_DOMAIN:?Streaming domain not set}}}
     restart: unless-stopped
     depends_on:

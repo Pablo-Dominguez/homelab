@@ -6,7 +6,7 @@
 # below are relative to the repo root).
 #
 # Exposes:
-#   COMPOSE_FILES[] — the split compose files, from lib/compose.sh (the merge
+#   COMPOSE_FILES[] — the split compose files, from scripts/lib/compose.sh (the merge
 #                     order lives there; docker-compose.full.yml is generated
 #                     by start-homelab.sh and deliberately excluded).
 #   LOCAL_BUILDS[]  — locally built images (they have a `build:` stanza) and
@@ -24,10 +24,10 @@ if [ -n "${BASH_VERSION:-}" ] && [ "${BASH_SOURCE[0]}" = "$0" ]; then
   exit 2
 fi
 
-# The list itself lives in lib/compose.sh so `up`, `down`, the Nextcloud
+# The list itself lives in scripts/lib/compose.sh so `up`, `down`, the Nextcloud
 # upgrade and this scan can never disagree about which files make up the stack.
-# shellcheck source=../lib/compose.sh
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/lib/compose.sh"
+# shellcheck source=../scripts/lib/compose.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/scripts/lib/compose.sh"
 COMPOSE_FILES=( "${HOMELAB_COMPOSE_FILES[@]}" )
 
 # Locally built images. `markets` deliberately needs no entry here: its compose

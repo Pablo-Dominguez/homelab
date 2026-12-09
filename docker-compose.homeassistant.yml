@@ -10,7 +10,7 @@ services:
     # digest sha256:fbbd521b…). Home Assistant ships breaking changes every
     # month and does not support downgrades, so an unattended `stable` jump can
     # break automations on an ordinary restart. Bump the tag deliberately, read
-    # the release notes first, then run ./start-homelab.sh.
+    # the release notes first, then run ./scripts/start-homelab.sh.
     image: ghcr.io/home-assistant/home-assistant:2026.11.3
     restart: unless-stopped
     # Do NOT set `init: true` here. The official image is built on s6-overlay and
@@ -36,7 +36,7 @@ services:
       # the adguardhome note in docker-compose.home.yml). Being outside the
       # checkout also means the auth store and the database can never be
       # committed, so they need neither a .gitignore entry nor git-crypt.
-      # ./start-homelab.sh preflights this path like the Immich upload root: it
+      # ./scripts/start-homelab.sh preflights this path like the Immich upload root: it
       # must exist and sit on the mounted drive, otherwise Docker would create
       # it on the root filesystem after an unmounted backup. It must also be
       # owned by root: cap_drop below removes CAP_DAC_OVERRIDE, so a directory
@@ -131,7 +131,7 @@ services:
       # trusted, so this is required, not a logging nicety. Since 2026.11 the
       # setting lives in /config/.storage/http — the YAML `http:` block is
       # imported once and then ignored, and a staged config is a five-minute
-      # trial — so ./start-homelab.sh writes the stable slot with
+      # trial — so ./scripts/start-homelab.sh writes the stable slot with
       #   use_x_forwarded_for: true
       #   trusted_proxies: [172.16.0.0/12]
       # and tests/status/test_homeassistant.sh asserts it.

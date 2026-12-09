@@ -14,10 +14,10 @@ GLUETUN_CONTAINER="gluetun"
 VPN_SERVICES=("stremio-server" "jackett")
 
 # AdGuard's address: LOCAL_DNS_IP from the environment wins, otherwise read from
-# .env (through lib/compose.sh, which is safe when the repository is locked),
+# .env (through scripts/lib/compose.sh, which is safe when the repository is locked),
 # otherwise the documented placeholder.
-# shellcheck source=../lib/compose.sh
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/compose.sh"
+# shellcheck source=../scripts/lib/compose.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../scripts/lib/compose.sh"
 ADGUARD_IP="${LOCAL_DNS_IP:-$(homelab_env_address LOCAL_DNS_IP 192.168.1.100)}"
 
 red()   { echo -e "\033[31m$*\033[0m"; }

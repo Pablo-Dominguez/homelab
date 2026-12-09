@@ -46,7 +46,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
 # shellcheck source=lib/compose.sh
-source "$REPO_ROOT/lib/compose.sh"
+source "$REPO_ROOT/scripts/lib/compose.sh"
 
 NC_COMPOSE="docker-compose.nextcloud.yml"
 FULL_COMPOSE="docker-compose.full.yml"
