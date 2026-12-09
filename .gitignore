@@ -40,3 +40,7 @@ __pycache__/
 # start-homelab.sh renders docker-compose.full.yml through a mktemp file in the
 # repo root and moves it into place; an interrupted run leaves one behind.
 docker-compose.full.yml.tmp.*
+# set-traefik-password.sh does the same for .env (.env.traefik.XXXXXX). The temp
+# file holds a password hash and, unlike .env, matches no git-crypt attribute, so
+# a killed run must not become an accidental `git add`.
+.env.traefik.*

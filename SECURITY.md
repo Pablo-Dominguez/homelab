@@ -86,11 +86,21 @@ copied into a password manager and deleted). `.env` keeps the Compose-doubled
 (`dotenv/parser.go`, `expandEscapes`) — a single-`$` hash would be
 indistinguishable to the parser only by accident, and the doubling is the
 documented shape (`env.example`). Verified against `docker compose config`: the
-label renders `liluni:$$2b$$…` in the *printed* config, which is the renderer
+label renders `user:$$2b$$…` in the *printed* config, which is the renderer
 re-escaping the single-`$` value the container actually receives. The hash only
 matters when the container is recreated, so `traefik` and `wg-easy` must be
 `up -d --force-recreate`d before the old values stop working; the previous
 passwords keep working in a running container until then.
+
+The plaintext password exists **only** in that note — `.env` holds a bcrypt hash,
+which is not reversible — so a lost Traefik password means rotating, not
+recovering. That is now one command: `./set-traefik-password.sh` (bcrypt cost 10,
+every `$` doubled for Compose, `.env` rewritten atomically at mode 600 and read
+back, `up -d --force-recreate traefik`, then a `401`/`2xx` probe of
+`adguard.<ADMIN_DOMAIN>`); the by-hand equivalent is
+`htpasswd -nbB -C 10 <user> '<password>'` with the `$`s doubled manually, which
+is exactly where the escaping mistakes come from. `WG_PASSWORD_HASH` is still
+manual: set it, then `up -d --force-recreate wg-easy`.
 
 | Pass | Rule | Effect |
 |---|---|---|
