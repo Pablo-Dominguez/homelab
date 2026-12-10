@@ -2,11 +2,11 @@
 # Script to start the full homelab setup
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
 # shellcheck source=lib/compose.sh
-source "$REPO_ROOT/lib/compose.sh"
+source "$REPO_ROOT/scripts/lib/compose.sh"
 
 # 0. Options
 PULL_IMAGES=1   # fetch newer images from registries before starting
@@ -17,7 +17,7 @@ for arg in "$@"; do
     --no-prune) PRUNE_IMAGES=0 ;;
     -h|--help)
       cat <<'EOF'
-Usage: ./start-homelab.sh [--no-pull] [--no-prune]
+Usage: ./scripts/start-homelab.sh [--no-pull] [--no-prune]
 
   --no-pull   Skip pulling images from registries (use images on disk only).
   --no-prune  Skip pruning dangling images after the stack starts.
@@ -43,10 +43,10 @@ EOF
   esac
 done
 
-# 1. The compose file list lives in lib/compose.sh (shared with stop-homelab.sh,
-#    upgrade-nextcloud.sh and audit/lib-images.sh). Warn if a compose file was
-#    added to the checkout but not to that list, so it cannot be silently
-#    ignored by the merge below.
+# 1. The compose file list lives in scripts/lib/compose.sh (shared with stop-homelab.sh,
+#    scripts/upgrade-nextcloud.sh and audit/lib-images.sh). Warn if a compose
+#    file was added to the checkout but not to that list, so it cannot be
+#    silently ignored by the merge below.
 homelab_check_compose_files
 
 # 2. Preflight: check required tools and Docker access before making changes.
@@ -60,12 +60,12 @@ if ! docker info >/dev/null 2>&1; then
   echo "ERROR: cannot access the Docker daemon." >&2
   echo "       Start Docker and ensure this user can run 'docker'." >&2
   echo "       On hosts where only root can use the socket, run:" >&2
-  echo "         sudo ./start-homelab.sh" >&2
+  echo "         sudo ./scripts/start-homelab.sh" >&2
   exit 1
 fi
 
 # Read a single known, non-secret path value from .env without printing any
-# other environment values (homelab_env_value in lib/compose.sh handles the
+# other environment values (homelab_env_value in scripts/lib/compose.sh handles the
 # `export KEY=` prefix, inline comments and quotes).
 env_value() {
   homelab_env_value "$1"
@@ -302,7 +302,7 @@ script: !include scripts.yaml
 scene: !include scenes.yaml
 HA_CONFIG
   then
-    echo "ERROR: cannot write $HA_CONFIG_FILE (run ./start-homelab.sh with sudo)." >&2
+    echo "ERROR: cannot write $HA_CONFIG_FILE (run ./scripts/start-homelab.sh with sudo)." >&2
     exit 1
   fi
   echo "INFO: created $HA_CONFIG_FILE (Home Assistant's default template)."
@@ -386,7 +386,7 @@ if ! python3 -c "$HA_HTTP_PY" "$HA_HTTP_STORE" check; then
     docker stop homeassistant >/dev/null
   fi
   if ! HA_HTTP_VERDICT="$(python3 -c "$HA_HTTP_PY" "$HA_HTTP_STORE" write)"; then
-    echo "ERROR: could not write $HA_HTTP_STORE (run ./start-homelab.sh with sudo)." >&2
+    echo "ERROR: could not write $HA_HTTP_STORE (run ./scripts/start-homelab.sh with sudo)." >&2
     exit 1
   fi
   echo "INFO: Home Assistant HTTP config: $HA_HTTP_VERDICT"
@@ -472,7 +472,7 @@ if [ -d "$MARKETS_LEDGER" ]; then
   echo "       Docker created it because the file was missing when the stack was" >&2
   echo "       started; price-fetcher cannot write there and the fund charts lose" >&2
   echo "       their history. Remove it and restart the price-fetcher:" >&2
-  echo "         sudo rmdir '$MARKETS_LEDGER' && ./start-homelab.sh" >&2
+  echo "         sudo rmdir '$MARKETS_LEDGER' && ./scripts/start-homelab.sh" >&2
   exit 1
 elif [ ! -e "$MARKETS_LEDGER" ]; then
   if : >"$MARKETS_LEDGER" 2>/dev/null; then

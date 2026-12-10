@@ -12,7 +12,7 @@ services:
     # git-crypt and git keep working, and no host-side chown can be undone by
     # the next save.
     # Consequence: adguard/conf and adguard/work must be uid-1000-owned;
-    # ./start-homelab.sh refuses to start otherwise, because a leftover
+    # ./scripts/start-homelab.sh refuses to start otherwise, because a leftover
     # root-owned config would make AdGuard abort while parsing it (no LAN DNS).
     user: "1000:1000"
     # uid 1000 still binds :53 and :80 inside its own network namespace. Moby
@@ -194,7 +194,7 @@ services:
       # one device, so GUI rescans descend into them normally. Not :ro on
       # purpose: Docker has to create the bind targets (/storage/home/<tree>, …)
       # inside it. It is root-owned 0755, so uid 1000 cannot write there
-      # anyway, and ./start-homelab.sh refuses to start unless it exists, sits
+      # anyway, and ./scripts/start-homelab.sh refuses to start unless it exists, sits
       # on the home filesystem and holds only the bind targets listed here —
       # nothing of the host beyond the mounts below is reachable through /storage.
       - /srv/baobab:/storage

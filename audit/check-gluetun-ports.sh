@@ -14,10 +14,10 @@
 set -euo pipefail
 
 # Host address to probe: HOST_IP from the environment wins, otherwise
-# HOMELAB_HOST_IP from .env (read through lib/compose.sh, which is safe when the
+# HOMELAB_HOST_IP from .env (read through scripts/lib/compose.sh, which is safe when the
 # repository is locked), otherwise the documented placeholder.
-# shellcheck source=../lib/compose.sh
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/compose.sh"
+# shellcheck source=../scripts/lib/compose.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../scripts/lib/compose.sh"
 HOST_IP="${HOST_IP:-$(homelab_env_address HOMELAB_HOST_IP 192.168.1.100)}"
 GLUETUN_PORTS=(11470 9117)
 

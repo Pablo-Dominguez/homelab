@@ -188,7 +188,7 @@ if (( FAIL > 0 )); then
   echo ""
   echo "For detailed findings, see:"
   echo "  ../SECURITY.md          — Overall security posture"
-  echo "  ../docs/SECURITY_AUDIT.md — Detailed exposure analysis"
+  echo "  ../docs/archive/SECURITY_AUDIT.md — Detailed exposure analysis"
   echo "  ../docs/SECURITY_CVE_TRACKER.md — CVE tracking"
   echo "  ../vulnerabilities-report.txt — Latest CVE scan"
   exit 1

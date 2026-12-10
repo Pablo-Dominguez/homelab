@@ -162,7 +162,7 @@ else:
     elif [ "$ha_http_conf" = "ok" ]; then
         log_pass "HTTP config trusts Traefik's X-Forwarded-For (stable slot, not a trial)"
     else
-        log_fail "HTTP config does not trust Traefik's X-Forwarded-For ($ha_http_conf) — every proxied request is answered 400; rerun ./start-homelab.sh"
+        log_fail "HTTP config does not trust Traefik's X-Forwarded-For ($ha_http_conf) — every proxied request is answered 400; rerun ./scripts/start-homelab.sh"
     fi
 fi
 
@@ -193,7 +193,7 @@ ha_api_status="$(printf '%s\n' "$ha_api_headers" | head -1 | awk '{print $2}')"
 if [ -z "$ha_api_status" ]; then
     log_skip "No HTTP basic-auth challenge — nothing answered at ${HA_URL}/api/ (cannot verify)"
 elif [ "$ha_api_status" = "400" ]; then
-    log_fail "${HA_URL}/api/ → 400 — Home Assistant rejected the proxy headers; its HTTP config does not trust X-Forwarded-For (rerun ./start-homelab.sh)"
+    log_fail "${HA_URL}/api/ → 400 — Home Assistant rejected the proxy headers; its HTTP config does not trust X-Forwarded-For (rerun ./scripts/start-homelab.sh)"
 elif [ "$ha_api_status" != "401" ]; then
     log_fail "${HA_URL}/api/ → $ha_api_status, not 401 — the request is not reaching Home Assistant's own login"
 elif printf '%s\n' "$ha_api_headers" | grep -qi '^www-authenticate:'; then
@@ -280,7 +280,7 @@ log_info "access ${HA_URL} from mobile data without the VPN to see it."
 log_info "NOTE: sec-headers blocks browser geolocation and microphone, so Assist"
 log_info "voice input and iframe-embedded dashboards do not work from a browser."
 log_info "NOTE: http: use_x_forwarded_for/trusted_proxies lives in /config/.storage/http"
-log_info "(the YAML http: block is imported once and then ignored); ./start-homelab.sh"
+log_info "(the YAML http: block is imported once and then ignored); ./scripts/start-homelab.sh"
 log_info "writes the stable slot - without it every proxied request is answered 400."
 
 print_summary

@@ -17,7 +17,7 @@
 # See: https://github.com/nextcloud/server/wiki/Maintenance-and-Release-Schedule
 #
 # Usage:
-#   ./upgrade-nextcloud.sh [TARGET_MAJOR] [options]
+#   ./scripts/upgrade-nextcloud.sh [TARGET_MAJOR] [options]
 #
 # Options:
 #   -y, --yes        Do not ask for confirmation
@@ -42,11 +42,11 @@
 
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
 # shellcheck source=lib/compose.sh
-source "$REPO_ROOT/lib/compose.sh"
+source "$REPO_ROOT/scripts/lib/compose.sh"
 
 NC_COMPOSE="docker-compose.nextcloud.yml"
 FULL_COMPOSE="docker-compose.full.yml"
@@ -59,7 +59,7 @@ TARGET_MAJOR=""
 
 usage() {
   cat <<'EOF'
-Usage: ./upgrade-nextcloud.sh [TARGET_MAJOR] [options]
+Usage: ./scripts/upgrade-nextcloud.sh [TARGET_MAJOR] [options]
 
 Stepwise major upgrade of the Nextcloud container. Nextcloud only supports
 upgrading ONE major version at a time, so the script hops
@@ -169,7 +169,7 @@ if [ "$TARGET_MAJOR" -lt "$CURRENT_MAJOR" ]; then
 fi
 if [ "$TARGET_MAJOR" -eq "$CURRENT_MAJOR" ]; then
   echo "Already pinned to Nextcloud $CURRENT_MAJOR — nothing to do."
-  echo "Pass a higher TARGET_MAJOR, e.g.: ./upgrade-nextcloud.sh 35"
+  echo "Pass a higher TARGET_MAJOR, e.g.: ./scripts/upgrade-nextcloud.sh 35"
   exit 0
 fi
 

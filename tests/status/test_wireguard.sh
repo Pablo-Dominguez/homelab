@@ -79,7 +79,7 @@ else
             | grep -Eq -- "--dport ${port}( |\$)"; then
             log_pass "UFW allows Docker -> ${LOCAL_DNS_IP} ${spec} (WireGuard path)"
         else
-            log_fail "UFW blocks Docker -> ${LOCAL_DNS_IP} ${spec} — run: sudo ./firewall-docker-user.sh --install-system"
+            log_fail "UFW blocks Docker -> ${LOCAL_DNS_IP} ${spec} — run: sudo ./scripts/firewall-docker-user.sh --install-system"
         fi
     done
 fi

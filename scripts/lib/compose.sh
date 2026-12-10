@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# lib/compose.sh — single source of truth for the split Compose project.
+# scripts/lib/compose.sh — single source of truth for the split Compose project.
 #
-# Sourced, never executed, by:
-#   start-homelab.sh, stop-homelab.sh, upgrade-nextcloud.sh and
-#   audit/lib-images.sh (which scan-vulnerabilities.sh sources in turn).
+# Sourced, never executed, by the entrypoints next to it — start-homelab.sh,
+# stop-homelab.sh, upgrade-nextcloud.sh and set-traefik-password.sh — and by
+# audit/lib-images.sh (which audit/scan-vulnerabilities.sh sources in turn).
 #
 # The merge order below is written down exactly once. Before this file existed
 # the same nine names appeared in four scripts, so adding a compose file to one
@@ -27,20 +27,20 @@
 
 # --- Guard: a library, not a program ---------------------------------------
 # Executing this file defines a few arrays/functions and exits 0, which reads
-# exactly like a successful check (`bash lib/compose.sh`, or `./lib/compose.sh`
+# exactly like a successful check (`bash scripts/lib/compose.sh`, or `./scripts/lib/compose.sh`
 # after a future chmod +x). Sourcing leaves BASH_SOURCE[0] pointing at this
 # file while $0 stays with the caller, so the two can be compared.
 if [ -n "${BASH_VERSION:-}" ] && [ "${BASH_SOURCE[0]}" = "$0" ]; then
-  echo "ERROR: lib/compose.sh is a library, not a program — it must be sourced." >&2
+  echo "ERROR: scripts/lib/compose.sh is a library, not a program — it must be sourced." >&2
   echo "       For example:" >&2
-  echo "         source lib/compose.sh && docker compose \"\${HOMELAB_COMPOSE_ARGS[@]}\" config -q" >&2
-  echo "         source lib/compose.sh && homelab_check_compose_files" >&2
-  echo "       ./start-homelab.sh and ./stop-homelab.sh use it for you." >&2
+  echo "         source scripts/lib/compose.sh && docker compose \"\${HOMELAB_COMPOSE_ARGS[@]}\" config -q" >&2
+  echo "         source scripts/lib/compose.sh && homelab_check_compose_files" >&2
+  echo "       ./scripts/start-homelab.sh and ./scripts/stop-homelab.sh use it for you." >&2
   exit 2
 fi
 
 _HOMELAB_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-HOMELAB_REPO_ROOT="$(cd "$_HOMELAB_LIB_DIR/.." && pwd)"
+HOMELAB_REPO_ROOT="$(cd "$_HOMELAB_LIB_DIR/../.." && pwd)"
 
 HOMELAB_COMPOSE_FILES=(
   docker-compose.base.yml
@@ -127,7 +127,7 @@ homelab_check_compose_files() {
     case " ${HOMELAB_COMPOSE_FILES[*]} " in
       *" $base "*) ;;
       *)
-        echo "WARNING: $base exists but is not listed in lib/compose.sh;" >&2
+        echo "WARNING: $base exists but is not listed in scripts/lib/compose.sh;" >&2
         echo "         it will NOT be loaded (add it there in merge order)." >&2
         ;;
     esac
