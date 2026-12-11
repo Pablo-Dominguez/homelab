@@ -54,7 +54,7 @@ Both processes can run at once: the site on 4321, the API on 3000. If the API li
 ├── contact/                  # the contact API (own package, own Dockerfile)
 │   ├── src/server.js
 │   └── .env.example
-├── public/                   # favicon.svg + its generated PNG/ICO set, og.png (+ og.svg source), CV PDF, site.webmanifest
+├── public/                   # favicon.svg + its generated PNG/ICO set, og.png (+ og.svg source), site.webmanifest, cv.pdf (unlinked — the CV is sent on request, see `site.contactTopics`)
 ├── tools/make-icons.py       # renders the favicon raster set from public/favicon.svg
 └── src/
     ├── config/site.ts        # ← the one file to edit first
@@ -104,7 +104,7 @@ Both processes can run at once: the site on 4321, the API on 3000. If the API li
 
 ### Content conventions
 
-Five rules the code assumes, so a well-meaning edit does not undo them:
+Six rules the code assumes, so a well-meaning edit does not undo them:
 
 - **The address appears once.** `site.email` is *printed* on `/contact` and in schema.org `Person`
   markup; the hero, header, footer, `/about` rail, form footer and the thanks page link to `/contact`.
@@ -117,6 +117,13 @@ Five rules the code assumes, so a well-meaning edit does not undo them:
   with `.glass`. The principle and skill cards on `/` and `/about` are the same components
   (`PrincipleCard.astro`, `SkillGroupCard.astro`), and every closing invitation is `CtaPanel.astro`
   (`align="center"` on the homepage, `align="row"` at the end of a page).
+- **The CV is a request, not a file.** `/about` renders a button to `/contact?topic=cv` instead of
+  linking `public/cv.pdf`; `site.contactTopics` (one `{ id, subject, message }` per enquiry type) is
+  serialised into the form's `data-topic-prefills` and filled in by `ContactForm`'s script, which only
+  touches empty fields so an edited draft survives. Adding an enquiry type is one entry there plus a
+  link to `?topic=<id>` — do not hardcode the copy in a page, and keep `message` above the API's
+  20-character minimum. `public/cv.pdf` is left unlinked: delete it if the PDF should not be
+  downloadable at all.
 - **Professional work and personal projects are separate.** `/projects` groups by the `kind` field:
   `professional` (default, employer/client delivery) and `personal` (the homelab). A personal build
   must set `kind: personal` so it never reads as client experience.
@@ -197,6 +204,94 @@ per replica, which is the right trade-off for a single-container deployment.
 | `RATE_LIMIT_WINDOW_MS` / `RATE_LIMIT_MAX` | `600000` / `5` | Rate-limit window and budget |
 | `PORT` | `3000` | Listen port inside the container |
 
+### Delivering the form by email (SMTP)
+
+Out of the box **nothing is emailed**: with `SMTP_HOST` empty the service runs in **dry-run**
+(nodemailer's `jsonTransport`) and only logs the submission —
+
+```
+[contact] DRY_RUN — message not delivered: [website] CV request
+```
+
+— which is what lets `docker compose up` (or `./scripts/start-homelab.sh`) work before any
+credentials exist. The form still validates, still answers `200 { "ok": true }` and still redirects
+to `/contact/thanks/`, so a dry-run stack *looks* like a working contact form. Turning it into real
+mail is four steps.
+
+**1. Create an app password, not the account password.** Almost every provider refuses plain SMTP
+logins, and an app password can be revoked on its own:
+
+| Provider | Where | Host / port |
+| --- | --- | --- |
+| Gmail / Google Workspace | 2-Step Verification on, then <https://myaccount.google.com/apppasswords> (16 chars, strip the spaces) | `smtp.gmail.com` `587` (STARTTLS) or `465` (implicit TLS) |
+| Fastmail | Settings → Privacy & Security → App passwords | `smtp.fastmail.com` `465` |
+| Microsoft 365 | MFA on → Security → Additional security options → App passwords (often disabled by tenant policy; an SMTP relay is usually the way out) | `smtp.office365.com` `587` |
+| Mailjet / Brevo / Postmark / SES (relay) | dashboard → SMTP credentials (user + token) | usually `587` |
+
+**2. Put the values in `.env`.** The process reads the unprefixed `SMTP_*`/`MAIL_*` names; in the
+homelab stack the `PERSONAL_SITE_*` names are mapped onto them in `docker-compose.services.yml`.
+
+```bash
+PERSONAL_SITE_SMTP_HOST=smtp.gmail.com
+PERSONAL_SITE_SMTP_PORT=587
+PERSONAL_SITE_SMTP_SECURE=false          # true only for implicit TLS on 465
+PERSONAL_SITE_SMTP_USER=you@example.com
+PERSONAL_SITE_SMTP_PASS="abcd efgh ijkl mnop"   # quote it: app passwords contain spaces
+PERSONAL_SITE_MAIL_TO=you@example.com    # defaults to SMTP_USER
+PERSONAL_SITE_MAIL_FROM="Website <you@example.com>"
+PERSONAL_SITE_MAIL_SUBJECT_PREFIX="[website]"
+PERSONAL_SITE_DRY_RUN=false              # env.example ships true: it forces dry-run by itself
+PERSONAL_SITE_REQUIRE_SMTP=true          # a typo now fails at startup instead of dry-running
+```
+
+Four rules cover almost every "it validates but no mail arrives":
+
+- **`DRY_RUN` wins over everything.** `DRY_RUN=true` forces dry-run even with perfect credentials,
+  and `env.example` ships it as `true` on purpose (a fresh deploy must not try to send), so flipping
+  it to `false` is a real step, not a formality.
+- `MAIL_FROM` must be an address the account is allowed to send **as**. Gmail rewrites or rejects
+  anything else (`550`/`553` in the log), and a custom domain must first be verified with the relay —
+  a `no-reply@<your-own-domain>` sender on a Gmail account is refused, however plausible it looks.
+- `REQUIRE_SMTP=true` is the switch that turns a bad host or password into a startup failure. Leave
+  it off while experimenting, turn it on once a test message has arrived.
+- `SMTP_SECURE` is not "use TLS". When it is unset the service derives it from the port (`465` ⇒
+  `true`); on `587` nodemailer upgrades with STARTTLS by itself, so forcing `true` there fails the
+  handshake, and on `465` leaving it `false` fails the same way. In the homelab stack the compose file
+  always passes the variable (default `false`), so the derived default never applies there — set
+  `PERSONAL_SITE_SMTP_SECURE=true` yourself when you move to `465`.
+
+**3. Recreate the container** — the transport is built at startup, so a config change needs a
+recreate, not a restart:
+
+```bash
+docker compose up -d --force-recreate contact   # standalone project (service `contact`)
+./scripts/start-homelab.sh                      # in the homelab stack (service `personal-site-contact`)
+```
+
+**4. Verify, in this order.**
+
+```bash
+docker logs personal-site-contact | head -5
+# [contact] listening on :3000 (production)   ← without ", dry run", SMTP is live
+```
+
+Then submit the real form at `https://<your site>/contact` (the `?topic=cv` prefill on `/about` is a
+convenient body of text) and check three things: the inline status reads "Thanks — your message is
+on its way", the log shows no `delivery failed`, and the mail arrives at `MAIL_TO` — look in spam
+once, because a first message from a new sending domain often lands there.
+
+Failure signatures, from the log:
+
+| Log | Meaning |
+| --- | --- |
+| `Invalid login` / `535` | Wrong user or app password, or plain-password SMTP refused |
+| `553` / `550 … not allowed` | `MAIL_FROM` is not the authenticated account (or an unverified domain) |
+| `ECONNREFUSED` / `ETIMEDOUT` | Wrong port, or the container cannot reach the internet (it has egress by design — see the network notes) |
+| `[contact] DRY_RUN — …` | `SMTP_HOST` is still empty, or `DRY_RUN=true` forces it |
+
+The submission itself is never retried: a `500` is answered as "email me directly", which is why
+`REQUIRE_SMTP=true` plus one successful test message is worth more than any amount of validation.
+
 ## Deploying with Docker
 
 ```bash
@@ -265,6 +360,8 @@ private ranges, so the rate limiter still sees real client IPs.
   waits on it. `docker compose logs contact` shows SMTP/dry-run status at startup.
 - **Contact form validates but no mail arrives** — `SMTP_HOST` is empty, so the service is in dry-run
   mode and only logs. Set the `SMTP_*` variables and `MAIL_TO`, or `REQUIRE_SMTP=true` to fail loudly.
+  [Delivering the form by email](#delivering-the-form-by-email-smtp) has the provider list and the
+  log signatures.
 - **Canonical URLs point at `example.com`** — `SITE_URL` is a build arg; change it in `.env` and
   `docker compose up --build`.
 

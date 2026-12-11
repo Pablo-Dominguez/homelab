@@ -902,6 +902,15 @@ are **not** used by this stack):
   API is in **dry-run** (nodemailer `jsonTransport`: the submission is logged, nothing is
   sent); set `PERSONAL_SITE_REQUIRE_SMTP=true` once real credentials exist so a typo fails
   at startup instead of silently dropping mail.
+- **Turning delivery on** (short version; [the full recipe with the per-provider table and the log
+  signatures](personal-site/README.md#delivering-the-form-by-email-smtp)): an **app password**
+  from the mail provider, the five `PERSONAL_SITE_SMTP_*` values in `.env`,
+  `PERSONAL_SITE_DRY_RUN=false` (**`env.example` ships `true`**, and `DRY_RUN=true` forces dry-run
+  even with perfect credentials — the most common "it validates but nothing is sent"),
+  `PERSONAL_SITE_MAIL_FROM` set to an address that account may really send as (Gmail answers
+  `553`/`550` for a sender it does not own, e.g. `no-reply@<own domain>`), then `./scripts/start-homelab.sh`
+  (a restart would not do: the transport is built at startup). `docker logs personal-site-contact | head -3`
+  must show `listening on :3000 (production)` *without* `, dry run` before a test submission means anything.
 - **`SITE_URL` is a build arg** — it feeds canonical/OG URLs, the sitemap and the RSS
   feed, so changing it needs a **rebuild**, not a restart. `./scripts/start-homelab.sh` warns
   when `PERSONAL_SITE_URL` and the router hostname disagree.
@@ -927,12 +936,15 @@ are **not** used by this stack):
   this limiter, not a fault.
 - **Content** lives in `personal-site/src/config/site.ts` and
   `personal-site/src/content/{blog,projects}/*.mdx` (frontmatter is validated by
-  `src/content.config.ts`). Three deliberate conventions: the email address is *printed* only on
+  `src/content.config.ts`). Conventions that are easy to undo: the email address is *printed* only on
   `/contact` — the hero, header, footer and `/about` link there instead, and the social row carries a
   mail *icon*, not the text — there is no RSS icon anywhere, while `/rss.xml` is still built, still
   advertised with `<link rel="alternate">` and still asserted by the status test, so remove the icon,
   never the route, and `/projects` splits by the `kind` frontmatter field into employer/client work and
   personal projects (the homelab is `kind: personal`, so it never reads as professional experience).
+  The CV is not a download either: `/about` links `/contact?topic=cv`, and `ContactForm` prefills the
+  subject and message from `site.contactTopics`, so the PDF is sent by reply (the homepage hero's second
+  button is "More about me" → `/about`, not `/blog`).
   The hero card and the `/about` rail are the same component (`ProfileCard.astro`), which is what keeps
   the two boxes identical. The writing archive is a placeholder for now (`site.writing.published:
   false`): `/blog` and the homepage section render `WritingNote.astro` instead of a list, the post
@@ -943,7 +955,8 @@ are **not** used by this stack):
   leaves Safari and iOS without an icon.
 - **Verify** with `bash tests/status/test_personal_site.sh` (containers, users, no published
   ports, network placement, hardening, router `200` without a `WWW-Authenticate`,
-  Caddy headers, `/healthz`, `robots.txt`, `rss.xml`, canonical URL, `404` status,
+  Caddy headers, `/healthz`, `robots.txt`, `rss.xml`, canonical URL, the CV-request link plus the
+  form's prefill payload, `404` status,
   `/_astro/*` cache headers, contact POST probes, TLS).
 
 ---
