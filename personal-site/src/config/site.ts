@@ -31,6 +31,20 @@ export interface Role {
   stack?: string[];
 }
 
+/**
+ * A prefilled enquiry: `/contact?topic=<id>` fills the subject and the message, so a
+ * button elsewhere on the site starts a conversation instead of a blank form. The
+ * client script only fills empty fields, which is why an edited draft survives.
+ */
+export interface ContactTopic {
+  /** Query-string value: `/contact?topic=<id>`. */
+  id: string;
+  /** Prefilled subject line. */
+  subject: string;
+  /** Prefilled message body; the API rejects anything shorter than 20 characters. */
+  message: string;
+}
+
 const fallbackUrl = 'https://example.com';
 /** The one address: printed on /contact, and the mail icon in the social row. */
 const email = 'pabdom03@ucm.es';
@@ -73,7 +87,20 @@ export const site = {
   email,
   /** Shown as a status pill in the hero. Set to '' to hide. */
   availability: 'Open to senior AI & data engineering roles',
-  resumeUrl: '/cv.pdf', // drop the PDF in public/
+  /**
+   * Prefilled enquiry types for the contact form. The CV is deliberately **not** a
+   * public download: the button on /about links to `/contact?topic=cv`, which fills in
+   * the subject and the message below, so the visitor only adds a name and an address
+   * and the PDF is sent by reply. Adding a topic is one entry here plus the link.
+   */
+  contactTopics: [
+    {
+      id: 'cv',
+      subject: 'CV request',
+      message:
+        'Hi Pablo,\n\nCould you send me your CV? I would like to read it before we talk.\n\nA line or two about the role, the team and the timeline helps me reply properly:\n',
+    },
+  ] satisfies ContactTopic[],
 
   /** Used by <meta> tags, Open Graph and the RSS feed. */
   seo: {

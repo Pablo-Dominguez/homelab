@@ -185,6 +185,30 @@ check_http "$PERSONAL_SITE_URL/rss.xml" "200"
 # another origin.
 check_http_body_contains "$PERSONAL_SITE_URL" "rel=\"canonical\" href=\"https://${PERSONAL_SITE_DOMAIN}"
 
+# The CV is not a public download any more: the /about button opens the contact
+# form prefilled (`?topic=cv`, filled in by `site.contactTopics`), so it must
+# point at /contact and the form must carry the prefill payload. Asserting both
+# halves is the point — the link alone would pass with the script gone.
+check_http "$PERSONAL_SITE_URL/about" "200"
+check_http_body_contains "$PERSONAL_SITE_URL/about" 'href="/contact?topic=cv"'
+check_http "$PERSONAL_SITE_URL/contact" "200"
+check_http_body_contains "$PERSONAL_SITE_URL/contact" "data-topic-prefills"
+
+# The hero's second CTA is "More about me" → /about. It used to be "Read the
+# notes" → /blog, which `site.writing.published: false` leaves as a placeholder.
+# The homepage CTA panel repeats the label with the same classes, so a body-wide
+# match alone cannot prove the hero changed: pin the label/href pair *and* the
+# disappearance of the old CTA.
+check_http_body_contains "$PERSONAL_SITE_URL" 'href="/about" class="btn btn-ghost">More about me'
+homepage_body="$(curl -s -k --connect-timeout 10 --max-time 15 "$PERSONAL_SITE_URL" 2>/dev/null)"
+if [ -z "$homepage_body" ]; then
+    log_skip "\"Read the notes\" absence — homepage body empty (cannot check)"
+elif printf '%s' "$homepage_body" | grep -q 'Read the notes'; then
+    log_fail "The homepage still offers the old \"Read the notes\" hero CTA"
+else
+    log_pass "The homepage hero no longer offers \"Read the notes\""
+fi
+
 # A miss must be a real 404 (the site's own error page, status preserved), not
 # the index served with 200 — that is what handle_errors plus try_files is for.
 # The body needle is a sentence from src/pages/404.astro, *not* the bare "404":

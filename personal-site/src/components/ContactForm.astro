@@ -1,4 +1,5 @@
 ---
+import { site } from '../config/site';
 import Icon from './Icon.astro';
 
 interface Props {
@@ -8,10 +9,18 @@ interface Props {
 }
 
 const { class: className = '', endpoint = '/api/contact' } = Astro.props;
+
+/**
+ * The prefill templates ride along as a data attribute instead of being imported by
+ * the client script, so `site.ts` stays a server-only config and the copy is defined
+ * exactly once.
+ */
+const topicPrefills = JSON.stringify(site.contactTopics);
 ---
 
 <form
   data-contact-form
+  data-topic-prefills={topicPrefills}
   action={endpoint}
   method="post"
   class:list={['panel glass p-6 sm:p-8', className]}
@@ -119,6 +128,8 @@ const { class: className = '', endpoint = '/api/contact' } = Astro.props;
     if (form.dataset.bound === 'true') return;
     form.dataset.bound = 'true';
 
+    applyTopicPrefill(form);
+
     const status = form.querySelector<HTMLElement>('[data-status]');
     const submit = form.querySelector<HTMLButtonElement>('[data-submit]');
 
@@ -165,6 +176,42 @@ const { class: className = '', endpoint = '/api/contact' } = Astro.props;
         submit.removeAttribute('aria-busy');
       }
     });
+  }
+
+  /**
+   * `/contact?topic=cv` (the CV button on /about) starts from a template instead of a
+   * blank form: the subject and the message come from `site.contactTopics`, which the
+   * server rendered into `data-topic-prefills`. Only empty fields are filled, so a
+   * draft the browser restored after a failed submit wins over the template.
+   */
+  function applyTopicPrefill(form: HTMLFormElement) {
+    const topicId = new URLSearchParams(window.location.search).get('topic');
+    if (!topicId) return;
+
+    let topics: { id?: string; subject?: string; message?: string }[] = [];
+    try {
+      const parsed: unknown = JSON.parse(form.dataset.topicPrefills ?? '[]');
+      if (Array.isArray(parsed)) topics = parsed;
+    } catch {
+      return;
+    }
+
+    const topic = topics.find((entry) => entry.id === topicId);
+    if (!topic) return;
+
+    const subject = form.querySelector<HTMLInputElement>('input[name="subject"]');
+    const message = form.querySelector<HTMLTextAreaElement>('textarea[name="message"]');
+    if (subject && !subject.value) subject.value = topic.subject ?? '';
+    if (message && !message.value) message.value = topic.message ?? '';
+
+    const status = form.querySelector<HTMLElement>('[data-status]');
+    if (status) {
+      setStatus(
+        status,
+        `Request prefilled${topic.subject ? ` (${topic.subject})` : ''} — add your name and email, edit the message as you like, then send.`,
+        'info',
+      );
+    }
   }
 
   function initForms() {
