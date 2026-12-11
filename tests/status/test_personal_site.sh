@@ -308,6 +308,30 @@ check_file_exists "$REPO_ROOT/personal-site/contact/src/server.js"
 
 check_tls_cert "$PERSONAL_SITE_DOMAIN" 443
 
+# --- Alternate hostname (PERSONAL_SITE_ALT_DOMAIN) --------------------------
+# Optional second name on *the same router*, so it must answer exactly like the
+# primary (same middlewares) with its own certificate. The router and body
+# probes pin SNI/Host to $HOST_IP (check_router, then --resolve), so they test
+# the label on its own; check_tls_cert resolves the name in public DNS like the
+# primary's does, i.e. it also proves the record is live. The canonical tag
+# stays on SITE_URL, so serving a second name must not move the canonical origin.
+if [ -n "${PERSONAL_SITE_ALT_DOMAIN:-}" ]; then
+    log_info ""
+    log_info "--- Alternate hostname: ${PERSONAL_SITE_ALT_DOMAIN} ---"
+    check_router "$PERSONAL_SITE_ALT_DOMAIN" "200"
+    check_tls_cert "$PERSONAL_SITE_ALT_DOMAIN" 443
+    check_http_body_contains "https://${PERSONAL_SITE_ALT_DOMAIN}" \
+        "rel=\"canonical\" href=\"https://${PERSONAL_SITE_DOMAIN}" \
+        --resolve "${PERSONAL_SITE_ALT_DOMAIN}:443:${HOST_IP}"
+    # Same-origin form: Caddy proxies /api/*, so the contact API answers on the
+    # alternate name too, without a second Traefik route (a GET on the POST-only
+    # route is Express's catch-all, i.e. proof the hop reached the container).
+    check_http "https://${PERSONAL_SITE_ALT_DOMAIN}/api/contact" "404" \
+        --resolve "${PERSONAL_SITE_ALT_DOMAIN}:443:${HOST_IP}"
+else
+    log_info "PERSONAL_SITE_ALT_DOMAIN unset — the router serves a single hostname"
+fi
+
 log_info ""
 log_info "NOTE: this service is deliberately reachable from the WAN (no allowlist)."
 log_info "Check it from mobile data: curl -sI ${PERSONAL_SITE_URL} | head -3"

@@ -117,6 +117,11 @@ HOMEASSISTANT_DOMAIN="${HOMEASSISTANT_DOMAIN:-homeassistant.${STREAMING_DOMAIN}}
 # user.<STREAMING_DOMAIN>; PERSONAL_SITE_URL (a build arg, so the canonical/OG/
 # sitemap URLs) has to be https://<this name>.
 PERSONAL_SITE_DOMAIN="${PERSONAL_SITE_DOMAIN:-user.${STREAMING_DOMAIN}}"
+# Optional second hostname on the same personal-site router (compose default:
+# unset, which resolves to $PERSONAL_SITE_DOMAIN so the rule stays
+# `Host(a) || Host(a)` and requests no extra certificate). The test probes it
+# only when .env names one, so a public A record is not required for the check.
+PERSONAL_SITE_ALT_DOMAIN="${PERSONAL_SITE_ALT_DOMAIN:-}"
 # The admin UIs (adguard/portainer/komga/wg) are routed as <name>.$ADMIN_DOMAIN,
 # and the compose files default that to $STREAMING_DOMAIN. AdGuard rewrites only
 # *.<STREAMING_DOMAIN> to this host: <name>.${DOMAIN} resolves to the WAN IP from

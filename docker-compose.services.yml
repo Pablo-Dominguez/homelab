@@ -210,7 +210,26 @@ services:
       # name works on both sides and the certificate comes from the existing
       # resolver. Do not move it to a subdomain of ${DOMAIN}: only that bare
       # apex is rewritten, so LAN clients would hairpin through the WAN.
-      - traefik.http.routers.personal-site.rule=Host(`${PERSONAL_SITE_DOMAIN:-user.${STREAMING_DOMAIN:?Streaming domain not set}}`)
+      #
+      # The second Host() is an *optional* alternate name on the SAME router
+      # (PERSONAL_SITE_ALT_DOMAIN, e.g. a registered is-a.dev subdomain whose
+      # CNAME points at the DuckDNS name): same entrypoint, same certresolver,
+      # same middlewares, so both names answer 200. Canonical/OpenGraph/sitemap/
+      # RSS stay on PERSONAL_SITE_URL (the SITE_URL build arg), which makes the
+      # alternate name "also reachable at", not a migration -- moving the
+      # canonical origin means changing PERSONAL_SITE_URL and rebuilding the
+      # image, not this line.
+      #
+      # While the variable is unset the fallback chain resolves to the primary
+      # host, so the rule reads `Host(a) || Host(a)` and requests no extra
+      # certificate. That is the point: Traefik asks Let's Encrypt for a
+      # certificate for every host in the rule, and a name whose DNS does not
+      # reach this host only collects failed validations (five per hostname per
+      # hour) until the record is live. A `:?` must not be nested two levels
+      # deep -- Compose evaluates it as required even when the outer variable is
+      # set (verified 2026-12-10) -- so the innermost fallback has none; the
+      # primary's own `${STREAMING_DOMAIN:?}` already refuses to start without it.
+      - traefik.http.routers.personal-site.rule=Host(`${PERSONAL_SITE_DOMAIN:-user.${STREAMING_DOMAIN:?Streaming domain not set}}`) || Host(`${PERSONAL_SITE_ALT_DOMAIN:-${PERSONAL_SITE_DOMAIN:-user.${STREAMING_DOMAIN}}}`)
       - traefik.http.routers.personal-site.entrypoints=websecure
       - traefik.http.routers.personal-site.tls=true
       - traefik.http.routers.personal-site.tls.certresolver=letsencrypt

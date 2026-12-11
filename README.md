@@ -881,6 +881,19 @@ are **not** used by this stack):
 - **No `sec-headers`:** the `Caddyfile` already sends HSTS, `X-Frame-Options: DENY`,
   `Referrer-Policy: strict-origin-when-cross-origin` and a `Permissions-Policy`; the
   shared middleware would loosen them. `tests/status/test_personal_site.sh` pins them.
+- **Alternate hostname (optional):** `PERSONAL_SITE_ALT_DOMAIN` adds a second name to
+  the *same* router (`Host(primary) || Host(alt)`), so both answer with the same
+  middlewares and a certificate from the same resolver — e.g. a free `*.is-a.dev`
+  subdomain (register it with a PR that adds `domains/<name>.json` to `is-a-dev/register`)
+  whose `CNAME` points at the DuckDNS name. Leave it unset until that name resolves to
+  this host: Traefik requests a certificate for every host in the rule, and a name Let's
+  Encrypt cannot validate only collects failed validations (five per hostname per hour).
+  Canonical/OG/sitemap/RSS stay on `PERSONAL_SITE_URL`, so the alternate name is "also
+  reachable at" — making it the canonical origin means changing `PERSONAL_SITE_URL` and
+  rebuilding. From the LAN such a name is not covered by AdGuard's
+  `*.<STREAMING_DOMAIN>` rewrite, so it hairpins through the WAN unless an exact
+  rewrite for it is added there. `./scripts/start-homelab.sh` warns when its public `A`
+  record disagrees with the primary's.
 - **`.env` knobs** (`PERSONAL_SITE_*`): `PERSONAL_SITE_DOMAIN`, `PERSONAL_SITE_URL`,
   `PERSONAL_SITE_SMTP_{HOST,PORT,SECURE,USER,PASS}`, `PERSONAL_SITE_MAIL_{TO,FROM}`,
   `PERSONAL_SITE_MAIL_SUBJECT_PREFIX`, `PERSONAL_SITE_DRY_RUN` and

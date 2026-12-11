@@ -34,6 +34,10 @@ rewrites stay readable by git), the baobab scan anchor (/srv/baobab) exists
 on the home filesystem holding only the bind-mount targets Docker creates, and
 the markets state directory is writable by uid 10001 (warns only: the dashboard
 records its own chart history there because Onvista closed its chart endpoint).
+It also warns when PERSONAL_SITE_URL disagrees with the router host, and when an
+alternate personal-site hostname (PERSONAL_SITE_ALT_DOMAIN) does not resolve to
+the same public address as the primary one -- Traefik would request a
+certificate for it and only collect failed Let's Encrypt validations.
 The script reports permission fixes; it does not chmod files.
 EOF
       exit 0 ;;
@@ -172,6 +176,32 @@ if [ -n "$site_url" ] && [ -n "$site_domain" ] && [ "$site_url" != "https://$sit
   echo "         router host (https://$site_domain). SITE_URL is a build arg baked" >&2
   echo "         into canonical/OpenGraph/sitemap/RSS URLs, so the site would link" >&2
   echo "         to the wrong origin. Align them, then rebuild personal-site-web." >&2
+fi
+
+# An alternate hostname on the personal-site router (PERSONAL_SITE_ALT_DOMAIN)
+# makes Traefik ask the same letsencrypt resolver for a certificate for it.
+# HTTP-01 can only succeed while the name resolves to this host, so a name that
+# is still missing (or still answering a registrar's/Cloudflare placeholder)
+# just collects failed validations -- five per hostname per hour -- while the
+# site keeps serving the primary name. Compare the two public A records and
+# warn: the fix is a DNS change or dropping the variable, not a restart.
+site_alt_domain="$(env_value PERSONAL_SITE_ALT_DOMAIN)"
+if [ -n "$site_alt_domain" ] && [ -n "$site_domain" ] && command -v dig >/dev/null 2>&1; then
+  # Only a real IPv4 answer counts: `dig +short` writes resolver errors
+  # (";; communications error ...") to stdout too, and comparing those two
+  # strings would warn about a DNS outage as if it were a wrong record.
+  primary_public_ip="$(dig +short +time=3 +tries=1 @1.1.1.1 "$site_domain" A 2>/dev/null \
+    | grep -m1 -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || true)"
+  alt_public_ip="$(dig +short +time=3 +tries=1 @1.1.1.1 "$site_alt_domain" A 2>/dev/null \
+    | grep -m1 -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || true)"
+  if [ -n "$primary_public_ip" ] && [ "$alt_public_ip" != "$primary_public_ip" ]; then
+    echo "WARNING: $site_alt_domain resolves to ${alt_public_ip:-nothing}, but" >&2
+    echo "         $site_domain resolves to $primary_public_ip. Traefik requests a" >&2
+    echo "         certificate for every host on that router, and Let's Encrypt" >&2
+    echo "         cannot validate a name that does not reach this host (five failed" >&2
+    echo "         validations per hostname per hour). Publish the record, or drop" >&2
+    echo "         PERSONAL_SITE_ALT_DOMAIN from .env." >&2
+  fi
 fi
 
 # Immich starts its Redis with --requirepass. Refuse to start without a
