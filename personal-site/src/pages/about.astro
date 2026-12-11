@@ -36,7 +36,7 @@ const cvRequest = site.contactTopics.find((topic) => topic.id === 'cv');
       }
 
       <div class="mt-8 flex flex-wrap items-center gap-3">
-        <a href="/projects" class="btn btn-ghost">See the work</a>
+        <a href="/projects" class="btn btn-primary">See the work</a>
         {
           cvRequest && (
             <a href={`/contact?topic=${cvRequest.id}`} class="btn btn-ghost">
@@ -46,11 +46,6 @@ const cvRequest = site.contactTopics.find((topic) => topic.id === 'cv');
           )
         }
       </div>
-
-      <p class="mt-3 text-xs leading-relaxed text-ink-muted">
-        The CV goes out by email: the request opens the contact form prefilled, so you only add your
-        name and a line about the role.
-      </p>
 
       <div class="mt-8 flex flex-wrap items-center gap-x-6 gap-y-3 border-t border-line/70 pt-6">
         <SocialLinks />

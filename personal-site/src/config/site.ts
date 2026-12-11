@@ -98,7 +98,7 @@ export const site = {
       id: 'cv',
       subject: 'CV request',
       message:
-        'Hi Pablo,\n\nCould you send me your CV? I would like to read it before we talk.\n\nA line or two about the role, the team and the timeline helps me reply properly:\n',
+        'Hi Pablo,\n\nCould you send me your CV? I would like to read it before we talk.\n\nHere are a line or two about the role, the team and/or the timeline:\n',
     },
   ] satisfies ContactTopic[],
 
