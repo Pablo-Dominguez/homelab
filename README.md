@@ -925,6 +925,10 @@ are **not** used by this stack):
     build personal-site-web personal-site-contact
   ./scripts/start-homelab.sh
   ```
+
+  A stale image is the usual reason a committed edit is invisible in the browser: nothing here rebuilds
+  on `up`, so `sudo docker images --format '{{.Repository}} {{.CreatedAt}}' | grep personal-site` must
+  show a build time newer than the commit you are looking at.
 - **Dependency advisories** are not a build-log decoration. Both Dockerfiles install quietly
   (`npm ci --no-audit --no-fund` plus `NPM_CONFIG_UPDATE_NOTIFIER=false`, so no funding line, no npm
   release notice and no advisory summary), and the check is a deliberate step run in the same image —

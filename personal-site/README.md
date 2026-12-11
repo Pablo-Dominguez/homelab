@@ -328,15 +328,18 @@ That is deliberate: none of the three changes what gets installed, and the advic
 is a step of its own instead, run in the same image so the host needs no Node:
 
 ```bash
-cd personal-site
+# Resolve the tree instead of trusting the shell's cwd — pointing `-v` at the repo root
+# fails with "Could not read package.json: … /app/package.json".
+SITE="$(git rev-parse --show-toplevel)/personal-site"
+
 # report — reads the lockfile, writes nothing
-sudo docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD":/app -w /app node:24-alpine \
-  npm run audit
+sudo docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$SITE":/app -w /app \
+  node:24-alpine npm run audit
 
 # fix within the declared ranges, then review the lockfile like any other change
-sudo docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD":/app -w /app node:24-alpine \
-  npm run audit:fix
-git diff --stat package-lock.json
+sudo docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$SITE":/app -w /app \
+  node:24-alpine npm run audit:fix
+git diff --stat personal-site/package-lock.json
 ```
 
 `-u "$(id -u):$(id -g)"` and `-e HOME=/tmp` are load-bearing: without them the container leaves a
@@ -344,8 +347,9 @@ root-owned `package-lock.json` behind (and npm, finding no writable cache, can f
 an ownership change no later `git add` repairs quietly. `npm run audit:fix` may create a `node_modules/`
 in the checkout — gitignored, and excluded from both images by `.dockerignore`.
 
-The contact service has its own tree, its own lockfile and its own `npm run audit` (`--omit=dev`, run
-from `contact/`). To make a **build** prove the tree is clean, switch the gate on — it fails while npm
+The contact service has its own tree, its own lockfile and its own `npm run audit`
+(`--omit=dev`) — run the same command with `-v "$SITE/contact":/app`. To make a **build** prove the
+tree is clean, switch the gate on — it fails while npm
 reports anything at moderate or above:
 
 ```bash
@@ -404,6 +408,12 @@ private ranges, so the rate limiter still sees real client IPs.
   mode and only logs. Set the `SMTP_*` variables and `MAIL_TO`, or `REQUIRE_SMTP=true` to fail loudly.
   [Delivering the form by email](#delivering-the-form-by-email-smtp) has the provider list and the
   log signatures.
+- **Edits are not visible after a deploy** — `docker compose up` only *builds* an image that does not
+  exist yet, so an `up` happily reuses the previous build and serves the old `dist/`. Build explicitly
+  first (`docker compose build web contact` here, or the equivalent `build personal-site-web
+  personal-site-contact` from the root checkout), then `up`. In the root stack,
+  `sudo docker images --format '{{.Repository}} {{.CreatedAt}}' | grep personal-site` shows when each
+  image was built; if that predates your last commit, that is the whole explanation.
 - **Canonical URLs point at `example.com`** — `SITE_URL` is a build arg; change it in `.env` and
   `docker compose up --build`.
 
