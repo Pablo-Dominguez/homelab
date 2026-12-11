@@ -40,6 +40,8 @@ Both processes can run at once: the site on 4321, the API on 3000. If the API li
 | `npm run build` | Static build into `dist/` |
 | `npm run preview` | Serve the built output locally |
 | `npm run check` | `astro check` — TypeScript + Astro diagnostics |
+| `npm run audit` | `npm audit` against the lockfile (triage; see *Dependency installs and advisories*) |
+| `npm run audit:fix` | `npm audit fix` — patches the lockfile within the declared ranges, never `--force` |
 | `npm run astro -- <cmd>` | Escape hatch for any Astro CLI command |
 
 ## Project structure
@@ -316,6 +318,46 @@ Both containers run with `read_only: true`, `cap_drop: [ALL]`, `no-new-privilege
 `tmpfs` for scratch files. `caddy:2-alpine` ships no unprivileged account, so the Dockerfile creates
 `caddy` (uid/gid 10001) and runs the server as that user on port 8080; the contact image runs as the
 built-in `node` user on 3000. Neither needs a privileged port or a root shell.
+
+### Dependency installs and advisories
+
+Both Dockerfiles install with `npm ci --no-audit --no-fund` and `NPM_CONFIG_UPDATE_NOTIFIER=false`, so a
+build log no longer prints the funding line, npm's "new major version" notice or an advisory summary.
+That is deliberate: none of the three changes what gets installed, and the advice the summary gives —
+`npm audit fix --force` — resolves to major bumps, and an `astro`/`vite` major is not a patch. The check
+is a step of its own instead, run in the same image so the host needs no Node:
+
+```bash
+cd personal-site
+# report — reads the lockfile, writes nothing
+sudo docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD":/app -w /app node:24-alpine \
+  npm run audit
+
+# fix within the declared ranges, then review the lockfile like any other change
+sudo docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD":/app -w /app node:24-alpine \
+  npm run audit:fix
+git diff --stat package-lock.json
+```
+
+`-u "$(id -u):$(id -g)"` and `-e HOME=/tmp` are load-bearing: without them the container leaves a
+root-owned `package-lock.json` behind (and npm, finding no writable cache, can fail outright), which is
+an ownership change no later `git add` repairs quietly. `npm run audit:fix` may create a `node_modules/`
+in the checkout — gitignored, and excluded from both images by `.dockerignore`.
+
+The contact service has its own tree, its own lockfile and its own `npm run audit` (`--omit=dev`, run
+from `contact/`). To make a **build** prove the tree is clean, switch the gate on — it fails while npm
+reports anything at moderate or above:
+
+```bash
+sudo docker build --build-arg AUDIT=1 -t site-check personal-site              # web
+sudo docker build --build-arg AUDIT=1 -t contact-check personal-site/contact   # contact
+```
+
+It is off by default because `./scripts/start-homelab.sh` builds these images on an ordinary `up`, and
+a fresh advisory must not be able to break the stack. The two trees are not equally exposed: the web
+image copies only `dist/` into the runtime stage, so no `node_modules` from it ever ships (an advisory
+there is build-toolchain, not exploitable on the server), while the contact image ships `node_modules`
+— which is why its audit is `--omit=dev` and its gate is the one worth watching.
 
 ### Behind Traefik
 

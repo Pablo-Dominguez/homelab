@@ -12,6 +12,8 @@
     "build": "astro build",
     "preview": "astro preview",
     "check": "astro check",
+    "audit": "npm audit",
+    "audit:fix": "npm audit fix",
     "astro": "astro"
   },
   "dependencies": {

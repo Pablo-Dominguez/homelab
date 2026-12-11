@@ -3,9 +3,29 @@
 # ---- dependencies -----------------------------------------------------------
 # Separate layer so `docker build` reuses it until package-lock.json changes.
 FROM node:24-alpine AS deps
+
+# A build log is not an audit report. Left alone, `npm ci` prints three blocks that
+# change nothing about what gets installed and bury the real build output: the
+# "N packages are looking for funding" line (`--no-fund`), npm's own "new major
+# version available" notice (the update notifier), and an advisory summary whose own
+# advice — `npm audit fix --force` — jumps majors and can break the Astro build.
+# `--no-audit` also drops a registry round-trip per build. Triage is a deliberate
+# step instead: `npm run audit` / `npm run audit:fix` (see README), or the gate below.
+ENV NPM_CONFIG_UPDATE_NOTIFIER=false \
+    NPM_CONFIG_FUND=false
+
 WORKDIR /app
 COPY package.json package-lock.json ./
-RUN npm ci
+RUN npm ci --no-audit --no-fund
+
+# Opt-in gate: `--build-arg AUDIT=1` fails the build while npm reports an advisory
+# for the resolved tree, so a release build can prove the log is clean. Off by
+# default because `up` builds this image and a fresh advisory must not be able to
+# break `./scripts/start-homelab.sh`. Note what this can and cannot mean: the runtime
+# stage below copies `dist/` only, so no `node_modules` from this tree ever ships —
+# an advisory here is a build-toolchain issue, not a runtime one.
+ARG AUDIT=0
+RUN if [ "$AUDIT" = "1" ]; then npm audit --audit-level=moderate; fi
 
 # ---- build ------------------------------------------------------------------
 FROM deps AS build

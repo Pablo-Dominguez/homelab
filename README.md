@@ -925,6 +925,14 @@ are **not** used by this stack):
     build personal-site-web personal-site-contact
   ./scripts/start-homelab.sh
   ```
+- **Dependency advisories** are not a build-log decoration. Both Dockerfiles install quietly
+  (`npm ci --no-audit --no-fund` plus `NPM_CONFIG_UPDATE_NOTIFIER=false`, so no funding line, no npm
+  release notice and no advisory summary), and the check is a deliberate step run in the same image —
+  the host has no Node: `npm run audit` / `npm run audit:fix` from `personal-site/`, per
+  [Dependency installs and advisories](personal-site/README.md#dependency-installs-and-advisories).
+  `npm audit fix --force` is never the answer (it jumps majors, and an `astro`/`vite` major is not a
+  patch); a build proves the tree is clean with `--build-arg AUDIT=1`, off by default so a fresh
+  advisory cannot break `./scripts/start-homelab.sh`.
 - **Hardening:** both containers are `read_only` (only `/tmp` is writable),
   `cap_drop: ALL`, `no-new-privileges`, `deploy.resources.limits.memory`
   `256M`/`192M`, run as `caddy` (uid 10001) and `node`, and publish no ports. The

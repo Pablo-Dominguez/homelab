@@ -2,10 +2,23 @@
 
 # ---- dependencies -----------------------------------------------------------
 FROM node:24-alpine AS deps
+
+# Same quiet build as the web image (see ../Dockerfile for the reasoning): the funding
+# line, the update-notifier notice and the advisory summary are noise in a build log.
+ENV NPM_CONFIG_UPDATE_NOTIFIER=false \
+    NPM_CONFIG_FUND=false
+
 WORKDIR /app
 COPY package.json package-lock.json* ./
 # `--omit=dev` keeps the production image free of anything unneeded; there is no build step.
-RUN npm ci --omit=dev || npm install --omit=dev
+RUN npm ci --omit=dev --no-audit --no-fund || npm install --omit=dev --no-audit --no-fund
+
+# Opt-in gate (same contract as the web image): `--build-arg AUDIT=1` fails on an
+# advisory at moderate or above. It matters more here than there — this stage's
+# `node_modules` is copied into the runtime image, so these modules are the ones
+# actually exposed — which is also why the audit is `--omit=dev`.
+ARG AUDIT=0
+RUN if [ "$AUDIT" = "1" ]; then npm audit --omit=dev --audit-level=moderate; fi
 
 # ---- runtime ----------------------------------------------------------------
 FROM node:24-alpine AS runtime
