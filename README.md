@@ -902,9 +902,19 @@ are **not** used by this stack):
   API is in **dry-run** (nodemailer `jsonTransport`: the submission is logged, nothing is
   sent); set `PERSONAL_SITE_REQUIRE_SMTP=true` once real credentials exist so a typo fails
   at startup instead of silently dropping mail.
-- **Turning delivery on** (short version; [the full recipe with the per-provider table and the log
-  signatures](personal-site/README.md#delivering-the-form-by-email-smtp)): an **app password**
-  from the mail provider, the five `PERSONAL_SITE_SMTP_*` values in `.env`,
+- **Turning delivery on** — one command, or by hand.
+
+  ```bash
+  ./scripts/set-personal-site-smtp.sh --provider gmail --user you@gmail.com \
+    --from 'Your Name <you@gmail.com>' --require-smtp --test
+  ```
+
+  That prompts for the app password, writes the `PERSONAL_SITE_*` keys (mode 600, atomic), forces
+  `PERSONAL_SITE_DRY_RUN=false`, recreates **only** `personal-site-contact` and reads the container's
+  startup line back (`--dry-run` prints the plan; `--pass-stdin` is the non-interactive form; `--provider`
+  also knows `fastmail`, `brevo`, `smtp2go` and `custom`). By hand it is
+  ([full recipe with the per-provider table and the log signatures](personal-site/README.md#delivering-the-form-by-email-smtp)):
+  an **app password** from the mail provider, the five `PERSONAL_SITE_SMTP_*` values in `.env`,
   `PERSONAL_SITE_DRY_RUN=false` (**`env.example` ships `true`**, and `DRY_RUN=true` forces dry-run
   even with perfect credentials — the most common "it validates but nothing is sent"),
   `PERSONAL_SITE_MAIL_FROM` set to an address that account may really send as (Gmail answers
@@ -1038,6 +1048,7 @@ before doing anything, so all of them run from **any** working directory — and
 | `./scripts/stop-homelab.sh` | `down --remove-orphans` over the same nine files in the same order — volumes and data are kept | unlocked `.env`, Docker access |
 | `./scripts/upgrade-nextcloud.sh [TARGET_MAJOR]` | Nextcloud major upgrade one hop at a time (default `35`), waiting for each `occ upgrade` to finish | unlocked `.env`, sudo |
 | `./scripts/set-traefik-password.sh [-u NAME] [--password-stdin]` | rotates the shared HTTP basic-auth password (bcrypt cost 10) behind the `auth` middleware, rewrites `TRAEFIK_BASIC_AUTH_USERS` in `.env`, recreates `traefik`, then probes the result; also `--dry-run`, `--no-recreate` | `python3` + `bcrypt` or `htpasswd`, sudo for the recreate |
+| `./scripts/set-personal-site-smtp.sh --provider gmail --user you@example.com` | turns the contact form's dry-run into real email: provider presets (`gmail`/`fastmail`/`brevo`/`smtp2go`/`custom`), app-password prompt (never echoed), atomic `.env` rewrite at mode 600 with `PERSONAL_SITE_DRY_RUN=false`, recreate of `personal-site-contact` **only**, then the container's own startup line is read back; `--require-smtp`, `--from`, `--to`, `--pass-stdin`, `--test`, `--dry-run`, `--no-recreate` | `python3`, sudo for the recreate |
 | `./scripts/prune-stale-acme-certs.sh [--apply]` | removes only **expired** certificates from `traefik/acme.json` (dry-run by default; backups go outside the repo) | sudo + docker for `--apply` |
 | `./scripts/firewall-docker-user.sh [--dry-run\|--status\|--install-system]` | the DOCKER-USER chains plus the UFW INPUT half that Docker → host traffic needs; `--install-system` deploys the root-owned copy and its systemd unit | root (except `--dry-run`/`--help`) |
 | `bash tests/status/run_all.sh [--service NAME] [-v\|--verbose]` | per-service health, router, TLS and WebSocket checks | live stack |

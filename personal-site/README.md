@@ -220,6 +220,21 @@ credentials exist. The form still validates, still answers `200 { "ok": true }` 
 to `/contact/thanks/`, so a dry-run stack *looks* like a working contact form. Turning it into real
 mail is four steps.
 
+In the homelab checkout one command does all four (it prompts for the app password, writes the
+`PERSONAL_SITE_*` keys atomically, recreates only `personal-site-contact`, then reads the container's
+own log back — the steps below stay as the reference, and apply as written to a standalone checkout):
+
+```bash
+./scripts/set-personal-site-smtp.sh --provider gmail --user you@gmail.com    # smtp.gmail.com:587
+./scripts/set-personal-site-smtp.sh --provider brevo --user you@example.com \
+  --from 'Portfolio <you@example.com>' --require-smtp --test
+./scripts/set-personal-site-smtp.sh --dry-run     # print the plan; touch nothing
+```
+
+`--provider` covers `gmail`, `fastmail`, `brevo`, `smtp2go` and `custom` (then `--host/--port`); the
+password is never echoed and never printed back, and a literal `$` is stored as `$$` so Compose's
+dotenv does not interpolate it.
+
 **1. Create an app password, not the account password.** Almost every provider refuses plain SMTP
 logins, and an app password can be revoked on its own:
 
@@ -362,6 +377,41 @@ a fresh advisory must not be able to break the stack. The two trees are not equa
 image copies only `dist/` into the runtime stage, so no `node_modules` from it ever ships (an advisory
 there is build-toolchain, not exploitable on the server), while the contact image ships `node_modules`
 — which is why its audit is `--omit=dev` and its gate is the one worth watching.
+
+**Current disposition (checked 2026-12-11).** `npm run audit` reports **7 moderate** findings, and
+`npm run audit:fix` cannot clear them — it is not a matter of running it again:
+
+| Package | Installed | Advisories | Pinned by |
+| --- | --- | --- | --- |
+| `css-what` | `7.0.0` | GHSA-4x64-245j-54h4, GHSA-2xp8-p559-r942, GHSA-9j36-46c5-8qff | `svgo@4.1.0` (latest) → `css-what@^7.0.0`, and `css-select@6.0.0` → `css-what@^7.0.0`. `7.0.0` is the **only** 7.x release: the fix is `css-what@8`, which neither parent allows. |
+| `postcss-selector-parser` | `6.0.10` | GHSA-rj75-hqrm-r3gf | `@tailwindcss/typography@0.5.20` (latest) pins it **exactly** (`"6.0.10"`, no caret). |
+
+The tree resolves `css-what` twice (under `svgo` and under `css-select`), which is how three advisories
+become six counts; plus that one `postcss-selector-parser` node, that is npm's "7 moderate". So the only
+levers are `npm audit fix --force` or an `overrides` block, and both break a declared range:
+`css-what@8` under `svgo`/`css-select` is a semver-major API change that nothing on this host can
+verify offline. Leaving them is the defensible outcome *because of what they are*: all of it is
+build-time (the web image copies only `dist/`, no `node_modules` ships), and the inputs are the SVGs and
+CSS in this repository — the advisories are about parsing attacker-controlled selectors, which no
+visitor can inject here. The contact tree, whose `node_modules` really is in the image, audits **clean**
+(0 findings, `--omit=dev`).
+
+What ends this: a `svgo` release depending on `css-what@^8` (the blocker; `postcss-selector-parser`
+follows `@tailwindcss/typography`). If an override is wanted anyway, the experiment is reversible —
+the build is the test:
+
+```bash
+SITE="$(git rev-parse --show-toplevel)/personal-site"
+# 1. add "overrides": { "css-what": "^8.0.0", "postcss-selector-parser": "^6.1.6" } to $SITE/package.json
+sudo docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$SITE":/app -w /app \
+  node:24-alpine npm install --package-lock-only
+sudo docker build --build-arg AUDIT=1 -t site-check personal-site    # must still build
+git checkout -- personal-site/package.json personal-site/package-lock.json   # rollback
+```
+
+`npm run audit:fix` is still worth running after a dependency bump: on 2026-12-11 it moved `astro`
+7.4.14 → 7.5.0 plus 25 in-range packages (compiler bindings, `@astrojs/mdx`, shiki) — a real change that
+needs the build to prove it, and a separate commit from any code edit.
 
 ### Behind Traefik
 
