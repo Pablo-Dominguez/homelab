@@ -22,6 +22,16 @@ export async function getStaticPaths() {
 const { project, previous, next } = Astro.props;
 const { Content } = await render(project);
 
+/**
+ * The closing band invites a second click on the pages that actually carry public
+ * code — the research repos and the homelab — but not on client work, where there
+ * is nothing to browse. Read from `site.socials`, never repeated as a literal.
+ */
+const githubHref =
+  project.data.kind === 'professional'
+    ? null
+    : (site.socials.find((social) => social.icon === 'github')?.href ?? null);
+
 const schema = {
   '@context': 'https://schema.org',
   '@type': 'CreativeWork',
@@ -53,7 +63,11 @@ const schema = {
       <div class="flex flex-wrap items-center gap-3 text-xs text-ink-muted">
         <span class="chip chip-brand">{project.data.year}</span>
         <span class="chip">
-          {project.data.kind === 'personal' ? 'Personal project' : 'Client work'}
+          {project.data.kind === 'personal'
+            ? 'Personal project'
+            : project.data.kind === 'research'
+              ? 'Research'
+              : 'Client work'}
         </span>
         {project.data.featured && <span class="chip">Featured</span>}
       </div>
@@ -133,10 +147,25 @@ const schema = {
 
     <div class="panel glass mt-6 flex flex-wrap items-center justify-between gap-3 p-5">
       <p class="text-sm text-ink-muted">Building something similar? I would love to hear about it.</p>
-      <a href="/contact" class="btn btn-primary !px-4 !py-2 text-sm">
-        Get in touch
-        <Icon name="arrow-right" class="size-4" />
-      </a>
+      <div class="flex flex-wrap items-center gap-2">
+        {
+          githubHref && (
+            <a
+              href={githubHref}
+              target="_blank"
+              rel="me noopener noreferrer"
+              class="btn btn-ghost !px-4 !py-2 text-sm"
+            >
+              <Icon name="github" class="size-4" />
+              More on GitHub
+            </a>
+          )
+        }
+        <a href="/contact" class="btn btn-primary !px-4 !py-2 text-sm">
+          Get in touch
+          <Icon name="arrow-right" class="size-4" />
+        </a>
+      </div>
     </div>
   </article>
 </BaseLayout>

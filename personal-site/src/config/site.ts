@@ -75,7 +75,7 @@ export const site = {
   headlineAccent: 'survive production',
   /** 1–2 sentences. Also used as the default meta description. */
   tagline:
-    'Six years turning messy data into pipelines, models and interfaces people actually use — Python, Spark and SQL on Azure, with Databricks and Snowflake carrying the weight.',
+    'Six years turning messy data into pipelines, models and interfaces people actually use — Python, Spark and SQL on Azure, Databricks and Snowflake, with mixed-integer models when the question is really an optimisation one.',
   location: 'Granada, Spain',
   timezone: 'Europe/Madrid',
   /**
@@ -151,6 +151,7 @@ export const site = {
     paragraphs: [
       'Most of my work sits between a model and a person — an agent that turns a question into SQL, a retrieval service that answers from documents, a pipeline that someone else has to run at three in the morning. The interesting part is rarely the model.',
       'I studied Mathematics in Seville and Granada, where Haskell was the main programming language on the syllabus. Everything I know about software engineering is self-taught — learned by reading other people’s code, shipping to production, and fixing what broke. Today, I spend much of my week on design and implementation, testing, creating documentation and mentoring.',
+      'Between 2020 and 2023 I went back to university: a master’s in advanced mathematics, another in mathematics teaching, and the first year of a doctorate in optimisation. That detour is where the mixed-integer programming comes from, and it is public rather than a line on a CV — a supply-chain model re-released on open solvers, a timetabling prototype that documents exactly where its exact formulation breaks, and a CTL model checker published on Hackage.',
       'The rest of the time I run the infrastructure this site lives on: a single Linux host with two dozen containerised services behind one Traefik edge, DNS filtering for the whole house, a VPN, and a firewall I have written down. Writing the status tests for it taught me more about production than most of the tooling I have been paid to use.',
     ],
     principles: [
@@ -187,6 +188,10 @@ export const site = {
       items: ['Ragas', 'LangSmith', 'Arize Phoenix', 'MLflow'],
     },
     {
+      title: 'Optimisation',
+      items: ['MILP', 'Gurobi', 'PuLP', 'HiGHS', 'CBC', 'Genetic algorithms'],
+    },
+    {
       title: 'Platform',
       items: [
         'Azure',
@@ -202,7 +207,7 @@ export const site = {
     },
     {
       title: 'Foundations',
-      items: ['Mathematics', 'Statistics', 'Haskell', 'R', 'Scala'],
+      items: ['Mathematics', 'Statistics', 'Model checking', 'Haskell', 'R', 'Scala'],
     },
     {
       title: 'Practice',
@@ -251,6 +256,19 @@ export const site = {
         'Kept improving retrieval based on the evidence — which questions it answered poorly, and why — rather than optimizing for the demo.',
       ],
       stack: ['RAG', 'Python', 'Azure', 'Docker'],
+    },
+    {
+      company: 'University',
+      role: 'Master’s degrees and a research year',
+      period: 'Jul 2020 — May 2023',
+      summary:
+        'A deliberate detour back into mathematics: an MSc in advanced mathematics and a master’s in mathematics teaching, alongside the first year of doctoral research into the design of farm-to-biomethane supply chains.',
+      highlights: [
+        'The supply-chain work became a mixed-integer program over four commodity layers — slurry, dried product, methane and fertiliser — solved with Gurobi on the university licence, with a fixed-cost sweep over 81 parameter combinations to see where the network reorganises.',
+        'The dissertation project was a CTL model checker in Haskell; it is on Hackage as FSM, with known-answer tables and QuickCheck properties over the labelling algorithm.',
+        'Came out of it with the habit that stuck: write the formulation down, document exactly where it stops scaling, and make the experiments reproducible by someone who does not hold your solver licence.',
+      ],
+      stack: ['Gurobi', 'PuLP', 'HiGHS', 'Haskell', 'Python'],
     },
     {
       company: 'KPMG Spain',

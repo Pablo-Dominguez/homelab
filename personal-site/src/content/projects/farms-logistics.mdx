@@ -1,0 +1,85 @@
+---
+title: Designing a supply chain a solver can argue with
+summary: A mixed-integer program that decides where to open drying and biomethane plants, and how four commodity layers travel between farms, plants and the pipeline.
+year: '2023'
+tags: ['MILP', 'Gurobi', 'PuLP', 'HiGHS']
+kind: research
+order: 8
+links:
+  - label: Code on GitHub
+    href: https://github.com/Pablo-Dominguez/farms-logistics
+---
+
+Slurry is a waste problem on the farm and a fuel once it reaches a pipeline. Between the two sit two
+decisions that cost money up front and four flows that cost money per tonne-kilometre, and that is a
+mixed-integer program — the one I spent my doctoral research on, built and solved in Gurobi under the
+university licence and later re-released so that it can be re-run without a commercial solver.
+
+## The model
+
+Four sets: farms, candidate drying plants, candidate biomethane plants and pipeline injection points.
+Two families of binary decisions — open a drying plant, open a biomethane plant — and four continuous
+flows:
+
+- **slurry** from the farms to the drying plants,
+- **dried product** from the drying plants to the biomethane plants,
+- **methane** from the biomethane plants to the injection points,
+- **fertiliser** back from the biomethane plants to the farms.
+
+The objective is the sum of the fixed opening costs and the four transport terms. Every capacity
+constraint ties a flow to its opening binary, so an unopened plant carries nothing, and one rule — on by
+default — forbids opening a drying and a biomethane plant on the same site. With `n` farms and `n`
+candidates of each kind the model has `2n + 4n²` variables and `7n` constraints: small enough to write
+down on a page, and big enough that the interesting question is not whether it solves, but where the
+cost curve bends.
+
+```python
+import farms_logistics as fl
+
+instance = fl.Instance(10, prod_min=1_000, prod_max=10_000)   # 10 farms
+model = fl.build_model(instance)                              # PuLP MILP
+solution = fl.solve(model, solver="highs", time_limit=60)
+
+print(solution.status, solution.objective)
+print(solution.cost_breakdown())
+solution.flows().head()
+```
+
+## The instances
+
+Two kinds, both reproducible. The random generator places `n` farms uniformly on a 100 x 100 km square
+and draws each farm's slurry production between two integer bounds; every farm is also a candidate site
+for both plant types, so the four sets share one set of `n` locations. The random stream is consumed in
+a fixed order, so the default seed (1998) reproduces the instances of the original thesis runs bit for
+bit. The province instances come from the Spanish livestock census — farms, heads of cattle, sheep,
+goats and pigs per size stratum, for Andalucía and Cataluña and their constituent provinces — with
+manure yields of 7.3 t/head/year for cattle and 0.5, 0.5 and 1.6 for sheep, goats and pigs.
+
+## What the sweep is for
+
+The computational study varies the two fixed-cost orders over a 9 x 9 grid, for 50, 75 and 100 farms
+and each production range, recording runtime, MIP gap and the number of open plants. That table is the
+point of the work: the network does not change gradually as fixed costs move, it reorganises, and the
+interesting sentences are the ones about *where*.
+
+## Re-released so it can be re-run
+
+- **Gurobi replaced by open solvers.** HiGHS by default, CBC as a fallback, with time limits, MIP gaps
+  and honest status reporting — and the suite checks that both reach the same optimum on the same
+  instance.
+- **Pickled artefacts replaced by versioned JSON**, so an instance or a solution written today can still
+  be read in ten years, and can be shared without executing anyone's pickle.
+- **Notebooks re-authored** with outputs stripped and plotly loaded from a CDN rather than embedded: the
+  original experiment notebook carried 15 MB of it.
+- **A benchmark CLI** that reproduces the fixed-cost sweeps and writes the same wide tables the write-up
+  used, on top of a 63-test pytest suite running on Python 3.10 to 3.13.
+- **A `thesis` branch that keeps the research code as it was written**, commercial solver and all, so the
+  packaged layout and the original artefacts both exist and neither pretends to be the other.
+
+## What I learned
+
+Timings are not results. The original Gurobi tables live in the repository for reference and are
+explicitly not regression targets — a different solver, version or machine moves them — while the
+instance generator and the optimal solutions of the smaller cases reproduce exactly. Keeping those two
+claims apart was the most useful part of the re-release: an experiment nobody else can run is an
+anecdote with a heat map.

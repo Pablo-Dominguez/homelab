@@ -1,6 +1,7 @@
 ---
 import { getCollection } from 'astro:content';
 import CtaPanel from '../../components/CtaPanel.astro';
+import Icon from '../../components/Icon.astro';
 import ProjectCard from '../../components/ProjectCard.astro';
 import SectionHeading from '../../components/SectionHeading.astro';
 import { site } from '../../config/site';
@@ -11,17 +12,40 @@ const projects = (await getCollection('projects', ({ data }) => !data.draft)).so
 );
 
 /**
- * Client/employer delivery and personal projects are shown apart: the homelab is
- * not professional experience, and mixing it into the case studies flattens both.
- * The split is driven by `kind` in each file's frontmatter.
+ * The GitHub profile already lives in `site.socials`, so the CTAs below read it from
+ * there instead of repeating the URL as a literal (one place to change, one place to
+ * get it wrong).
  */
-const groups = [
+const githubHref = site.socials.find((social) => social.icon === 'github')?.href;
+
+interface Group {
+  id: string;
+  eyebrow: string;
+  title: string;
+  description: string;
+  /**
+   * Outbound link rendered next to the section heading. Only the research group has
+   * one: its cards are public repositories, so the section also points at the profile
+   * they all live in.
+   */
+  cta: { label: string; href: string } | null;
+  projects: typeof projects;
+}
+
+/**
+ * Client/employer delivery, personal projects and research software are shown
+ * apart: the homelab is not professional experience, and mixing it — or the
+ * open-source research repos — into the case studies flattens both. The split is
+ * driven by `kind` in each file's frontmatter, and an empty group is dropped.
+ */
+const groups: Group[] = [
   {
     id: 'professional',
     eyebrow: 'Client & employer work',
     title: 'Delivered inside a team',
     description:
       'Systems built for an employer or a client, with the constraint that made them interesting — and what changed once they were running.',
+    cta: null,
     projects: projects.filter((project) => project.data.kind === 'professional'),
   },
   {
@@ -30,7 +54,17 @@ const groups = [
     title: 'Built for myself',
     description:
       'Things I run, break and document on my own time. Same standards, nobody to blame.',
+    cta: null,
     projects: projects.filter((project) => project.data.kind === 'personal'),
+  },
+  {
+    id: 'research',
+    eyebrow: 'Research & open source',
+    title: 'Models anyone can re-run',
+    description:
+      'The optimisation and formal-methods work, released with its source: open solvers instead of a licence, a documented dead end where the formulation does not scale, and a package you can install. Every repository below is public — and so is the rest of the account.',
+    cta: null,
+    projects: projects.filter((project) => project.data.kind === 'research'),
   },
 ].filter((group) => group.projects.length > 0);
 
@@ -47,10 +81,10 @@ const allTags = [...new Set(projects.flatMap((project) => project.data.tags))].s
       Selected <span class="accent-text">work</span>
     </h1>
     <p class="mt-5 text-[1.02rem] leading-relaxed text-ink-soft">
-      Systems I have designed and shipped: agents, retrieval pipelines, computer vision, and the
-      platform work that keeps them reproducible. Each one notes the constraint that made it
-      interesting — and what actually changed afterwards. The projects I build for myself are listed
-      separately, further down.
+      Systems I have designed and shipped: agents, retrieval pipelines, computer vision, the
+      platform work that keeps them reproducible — and the optimisation models underneath the
+      maths degree. Each one notes the constraint that made it interesting, and what actually
+      changed afterwards. Personal builds and research code are listed separately, further down.
     </p>
     <p class="mt-4 flex flex-wrap items-center gap-2 text-xs text-ink-muted">
       <span class="chip chip-brand">{projects.length} projects</span>
@@ -74,9 +108,24 @@ const allTags = [...new Set(projects.flatMap((project) => project.data.tags))].s
           description={group.description}
         >
           <Fragment slot="action">
-            <span class="chip shrink-0">
-              {group.projects.length} {group.projects.length === 1 ? 'project' : 'projects'}
-            </span>
+            <div class="flex shrink-0 flex-wrap items-center gap-2">
+              <span class="chip shrink-0">
+                {group.projects.length} {group.projects.length === 1 ? 'project' : 'projects'}
+              </span>
+              {
+                group.cta && (
+                  <a
+                    href={group.cta.href}
+                    target="_blank"
+                    rel="me noopener noreferrer"
+                    class="btn btn-ghost text-sm"
+                  >
+                    <Icon name="github" class="size-4" />
+                    {group.cta.label}
+                  </a>
+                )
+              }
+            </div>
           </Fragment>
         </SectionHeading>
 
@@ -109,8 +158,9 @@ const allTags = [...new Set(projects.flatMap((project) => project.data.tags))].s
     <CtaPanel primaryLabel="Get in touch" primaryHref="/contact">
       <Fragment slot="title">Something missing?</Fragment>
       <Fragment slot="body">
-        Most of this was built inside client teams, so the write-ups describe the problem and the
-        decisions rather than the code. Happy to go deeper in a call.
+        Most of the client work was built inside teams, so those write-ups describe the problem and
+        the decisions rather than the code. The personal and research projects link straight to
+        their repositories — and I am happy to go deeper on any of them in a call.
       </Fragment>
     </CtaPanel>
   </div>

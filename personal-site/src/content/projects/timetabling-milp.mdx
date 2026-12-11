@@ -1,0 +1,70 @@
+---
+title: The timetabling model that had to fail
+summary: An ITC2019 timetabling prototype — an exact MILP that reaches 459 million binaries on one real university instance, the analysis of why, and the genetic algorithm designed to replace it.
+year: '2024'
+tags: ['MILP', 'Genetic algorithms', 'Scheduling']
+kind: research
+order: 7
+links:
+  - label: Code on GitHub
+    href: https://github.com/Pablo-Dominguez/GenTT
+---
+
+Portfolios tend to show the model that worked. This one publishes the model that did not, because the
+number it produced is the result: a formulation that is correct, complete, and hopeless on a real
+instance at the same time.
+
+## The instance
+
+`agh-fis-spr17` is a real-world instance from the International Timetabling Competition 2019, bundled as
+the original 15 MB XML file so every figure below can be reproduced rather than trusted: 340 courses
+split into 665 subparts and **1 239 classes**, 1 641 students filing 13 415 course requests, 80 rooms
+with 2 602 travel-time entries, over 16 weeks of 2 016 fifteen-minute slots each.
+
+## Model 0, and the number
+
+One binary per instructor, timeslot and section, with an objective that weights time, room, distribution
+and student penalties. Flattening the instance gives 569 instructors, 1 005 timeslots and 1 239 sections
+— 804 of them after the prototype's overflow rule drops what does not fit — so the formulation needs:
+
+```text
+569 x 1 005 x 804 = 459 763 380 binary variables
+```
+
+That line is the finding. The formulation is not badly tuned; the representation is wrong for the size,
+and no amount of solver tuning recovers it. The trimming rule that shrinks the instance also makes it
+infeasible in places, and the model says so instead of hiding it.
+
+## What is published, and what is not
+
+Three steps were attempted, and the repository states which parts exist:
+
+1. **Read real data.** The ITC2019 XML parser and the ETL that turns it into a normalised schedule are
+   implemented and tested on the full instance. CI runs that suite on Python 3.10 to 3.13, with no
+   solver licence required.
+2. **Model it exactly.** Model 0 is written down in full, with its size analysis and its limits.
+3. **Scale heuristically.** The genetic algorithm exists as a design — encoding, decoder, penalised
+   fitness, operators, feasibility repair — plus an exploratory notebook and a typed skeleton behind
+   the draft API in `drafts/ga/` that raises `NotImplementedError`. The fix-and-optimise matheuristic
+   that should follow it, in the spirit of the ITC2019 runner-up, is specified in the same document.
+
+```bash
+python scripts/describe_instance.py ETL/agh-fis-spr17.xml   # the table above, from the data
+make test                                                   # parser and ETL, no Gurobi needed
+```
+
+## Provenance
+
+This is a public copy of a private research prototype built in 2023–2024 with Jorge Balbás: the commit
+history of the prototype branch is preserved and co-authored commits keep their author. The ITC2019
+instance is third-party benchmark data, the GPL-3.0 licence is inherited unchanged from the original
+repository, and anything that needs Gurobi says so in `docs/06-limitations.md` rather than failing
+somewhere in a notebook.
+
+## What I learned
+
+A negative result is only useful if it is specific. "The model does not scale" is an opinion; 459
+million binaries on a named instance, with the trimming rule and the resulting infeasibility documented
+next to it, is a result someone can build on — and the method that follows from it can be reviewed
+before a line of it runs. The habit that stuck is to write the limitation into the repository and not
+into the retelling: `docs/06-limitations.md` is the file people actually read.

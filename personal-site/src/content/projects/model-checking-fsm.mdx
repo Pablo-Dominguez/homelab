@@ -1,0 +1,65 @@
+---
+title: Asking every state the same question
+summary: A CTL model checker over finite state machines in Haskell — automaton, labelling and the backward fixpoint algorithm, published on Hackage as a package anyone can install.
+year: '2020'
+tags: ['Haskell', 'Model checking', 'Formal methods']
+kind: research
+order: 9
+links:
+  - label: Code on GitHub
+    href: https://github.com/Pablo-Dominguez/my-stack-fsm-package
+  - label: Package on Hackage
+    href: https://hackage.haskell.org/package/FSM
+---
+
+A finite state machine says what a system *can* do; temporal logic says what it *must* do. Model
+checking closes that gap mechanically, and it was the practical half of my dissertation: a small
+Haskell library that answers CTL formulas over an explicit automaton.
+
+## Three layers
+
+- **`FSM.Automata`** — the machine itself: number of states, alphabet, initial state, a transition
+  matrix and the accepting states. `createAutomata` validates all of it and reports an error rather than
+  building an inconsistent automaton, and the rest of the module is total accessors and editors
+  (outgoing and incoming states, deadlocks, isolated states, adding and deleting states).
+- **`FSM.States`** — the labelling, kept in a `Data.Map` and deliberately independent of the automaton:
+  an `AutomataInfo` can be built for a machine that does not exist yet, and a state may carry any number
+  of atomic propositions of any type.
+- **`FSM.Logic`** — the CTL language (`EX`, `AX`, `EF`, `AF`, `EG`, `AG`, `EU`, `AU`, the boolean
+  connectives and the two implication arrows it also carries) and the algorithm that evaluates it.
+
+## The algorithm
+
+The classical backward, fixpoint-based labelling of Queille, Sifakis, Clarke, Emerson and Sistla: `EX`
+and `EU` are solved by walking predecessors, `AU` additionally keeps — for every state — a count of the
+successors that cannot yet satisfy the formula, and everything else is reduced to those
+(`AF p` is `AU CTrue p`, `EG p` is `Not (AF (Not p))`, `AX p` is `Not (EX (Not p))`). The result comes
+back as a map from state to boolean, computed for every state at once, so a single run also tells you
+which states *would* satisfy the formula if they were the initial one — `checkCTL` returns the map,
+`modelsCTL` looks the initial state up in it, and `checkFormulas` folds the two over a list of formulas.
+
+```haskell
+import qualified Data.Matrix as M
+
+machine :: Automata
+machine = createAutomata 3 "ab" 1 (M.fromLists [[2,3],[1,0],[0,0]]) [1]
+
+>>> modelsCTL (EG (Atom "p")) machine info        -- the p-cycle can be kept forever
+True
+>>> checkCTL (AG (Atom "p")) machine info         -- but state 1 can still escape to 3
+fromList [(1,False),(2,False),(3,False)]
+```
+
+## What shipping it taught me
+
+- **Semantics first, then code.** The example program prints the satisfying states for every operator,
+  and reading that table is how the mistakes surfaced: `EG` holding on a cycle while `AG` fails on the
+  same cycle because one escape transition exists, `AX` holding vacuously in a dead end, `AU` failing
+  wherever the cycle can repeat forever. The tests are known-answer tables for exactly those cases, plus
+  QuickCheck properties — double negation, `And` and `Or` as intersection and union of state sets, and
+  `checkCTL` agreeing with `modelsCTL`.
+- **A library has to be total.** Validation at construction, and accessors that cannot fail, turned out
+  to matter far more than speed for a package meant to be read.
+- **Publishing is part of the work.** It is on Hackage as `FSM` — version 1.0.1, BSD-3-Clause, four
+  dependencies, GHC 8.8 onwards, CI on GHC 9.6 — so the dissertation has an artefact anyone can
+  `cabal install` instead of a PDF nobody opens.

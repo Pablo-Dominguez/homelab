@@ -102,7 +102,10 @@ Both processes can run at once: the site on 4321, the API on 3000. If the API li
 5. **Socials** — GitHub, LinkedIn and email (icon only) live in `site.ts` under `socials` and render
    in the hero, the footer and the `/about` and `/contact` rails. The address itself is printed once,
    on the `/contact` card, and everything else links there; `/rss.xml` still exists (and `<link
-   rel="alternate">` still advertises it) but there is deliberately no RSS icon anywhere.
+   rel="alternate">` still advertises it) but there is deliberately no RSS icon anywhere. The GitHub
+   entry is read again — never re-typed as a literal — by the two profile CTAs: the button beside the
+   `research` section heading on `/projects`, and the `More on GitHub` button in the closing band of
+   every research and personal project page (client work has no public code, so it gets neither).
 
 ### Content conventions
 
@@ -126,9 +129,17 @@ Six rules the code assumes, so a well-meaning edit does not undo them:
   link to `?topic=<id>` — do not hardcode the copy in a page, and keep `message` above the API's
   20-character minimum. `public/cv.pdf` is left unlinked: delete it if the PDF should not be
   downloadable at all.
-- **Professional work and personal projects are separate.** `/projects` groups by the `kind` field:
-  `professional` (default, employer/client delivery) and `personal` (the homelab). A personal build
-  must set `kind: personal` so it never reads as client experience.
+- **Professional work, personal projects and research are separate.** `/projects` groups by the
+  `kind` field: `professional` (default, employer/client delivery), `personal` (the homelab) and
+  `research` (the open-source repos — `farms-logistics`, `GenTT`, `FSM`). A personal build must set
+  `kind: personal` so it never reads as client experience, and research software must set
+  `kind: research` so it is not read as delivered client work; the detail page labels the three
+  `Client work` / `Personal project` / `Research`. Four entries carry `links`, which render as
+  buttons under the summary: the homelab and the three research repos, with Hackage added for `FSM`.
+  The same split decides who gets a profile CTA: the `research` group heading carries a
+  `GitHub profile` button, and the detail page of every `research`/`personal` entry ends with
+  `More on GitHub` beside `Get in touch` — a `professional` page has no code to browse, so it shows
+  only the contact button. Both read the URL from `site.socials`.
 - **The writing archive can go quiet without losing anything.** `site.writing.published` (a `boolean`
   in `site.ts`, `false` today) is the one switch: while it is off `/blog` and the homepage section
   show `WritingNote.astro` (`site.writing.placeholder` — the quote and the "it is coming" line), the
@@ -159,7 +170,7 @@ write ahead without publishing.
 | `summary` | string (≤220) | card copy |
 | `year` | `'2025'` | four-digit string |
 | `tags` | string[] | first four are shown on the card |
-| `kind` | `professional` \| `personal` | `professional` by default; groups `/projects` |
+| `kind` | `professional` \| `personal` \| `research` | `professional` by default; groups `/projects` |
 | `order` | number | lower first (most recent = 1); default 99 |
 | `featured` | boolean | featured projects fill the homepage grid |
 | `links` | `{ label, href }[]` | external links (demo, repo, case study) |

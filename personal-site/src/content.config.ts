@@ -27,11 +27,13 @@ const projects = defineCollection({
     year: z.string().regex(/^\d{4}$/, 'Use a 4-digit year'),
     tags: z.array(z.string()).default([]),
     /**
-     * Professional delivery (an employer or client) vs. something built for
-     * myself. /projects renders the two as separate sections, so a personal
-     * project is never mixed into the client work.
+     * Professional delivery (an employer or client), something built for myself,
+     * or research and open-source work — the public repos behind the writing.
+     * /projects renders the three as separate sections, so a personal build is
+     * never mixed into the client work, and client work is never mistaken for
+     * research software.
      */
-    kind: z.enum(['professional', 'personal']).default('professional'),
+    kind: z.enum(['professional', 'personal', 'research']).default('professional'),
     /** Sort order on /projects — lower numbers come first. Keep the most recent project at 1. */
     order: z.number().default(99),
     featured: z.boolean().default(false),
@@ -39,7 +41,8 @@ const projects = defineCollection({
       .array(
         z.object({
           label: z.string(),
-          href: z.string().url(),
+          /** Absolute URL, e.g. a repository or package page. */
+          href: z.url(),
         }),
       )
       .default([]),
