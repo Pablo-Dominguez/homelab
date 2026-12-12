@@ -6,6 +6,8 @@
  * every client-side view transition (no duplicate listeners, no double toggles).
  */
 
+import { canvasColor } from '../config/palette';
+
 type Theme = 'light' | 'dark';
 
 const STORAGE_KEY = 'theme';
@@ -50,16 +52,24 @@ function hasTextSelection(): boolean {
   return selection.toString().trim().length > 0;
 }
 
-function applyTheme(theme: Theme): void {
-  const root = document.documentElement;
+/**
+ * The palette decision, applied to any root element. Split out of `applyTheme`
+ * so `astro:before-swap` can stamp it onto the *incoming* document (which is
+ * still detached from the DOM at that point) as well as onto the live one.
+ */
+function stampTheme(root: HTMLElement, theme: Theme): void {
   root.classList.toggle('dark', theme === 'dark');
   root.style.colorScheme = theme;
+}
+
+function applyTheme(theme: Theme): void {
+  stampTheme(document.documentElement, theme);
   document
     .querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]')
     .forEach((meta) => {
       const media = meta.getAttribute('media') ?? '';
-      if (theme === 'dark' && media.includes('dark')) meta.content = '#1a1b1d';
-      if (theme === 'light' && media.includes('light')) meta.content = '#fafafa';
+      if (theme === 'dark' && media.includes('dark')) meta.content = canvasColor.dark;
+      if (theme === 'light' && media.includes('light')) meta.content = canvasColor.light;
     });
   syncToggles();
 }
@@ -152,10 +162,17 @@ function bind(): void {
 
   /**
    * ClientRouter swaps in statically built markup, which carries no `dark` class
-   * and no `color-scheme` inline style. Re-assert the theme after the swap (it
-   * runs before paint, so there is no flash) and again once the page is live for
-   * full loads and back/forward cache restores.
+   * and no `color-scheme` inline style. Stamp the palette onto the *incoming*
+   * document first: `astro:before-swap` hands us `ev.newDocument` before it is
+   * inserted and before the new snapshot is taken, so the incoming page is
+   * already dark at its first paint instead of being corrected afterwards.
+   * `astro:after-swap` re-applies it to the live root (and fixes up the
+   * theme-color metas and the toggles), `astro:page-load`/`pageshow` cover full
+   * loads and back/forward-cache restores.
    */
+  document.addEventListener('astro:before-swap', (event) => {
+    stampTheme(event.newDocument.documentElement, preferredTheme());
+  });
   document.addEventListener('astro:after-swap', () => {
     applyTheme(preferredTheme());
     closeMenu();

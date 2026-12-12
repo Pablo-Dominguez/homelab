@@ -101,6 +101,15 @@
   }
 
   html {
+    /* The canvas colour belongs on the root, not only on <body>: this is what
+       the browser paints behind the document (and what a view-transition
+       snapshot uses as its backdrop), so it is already themed before the body
+       exists. BaseLayout.astro inlines the same two properties as critical CSS
+       for the window before this stylesheet is parsed, in which the canvas is
+       whatever the UA paints — white in a light scheme, and in a dark one a
+       near-black of its own choosing (measured #121212 in Chromium, #1c1b22 in
+       Firefox). Do not move this to `body` alone. */
+    background-color: var(--canvas);
     scroll-behavior: smooth;
     -webkit-tap-highlight-color: transparent;
   }
@@ -167,6 +176,27 @@
       transition-duration: 0.01ms !important;
       scroll-behavior: auto !important;
     }
+  }
+}
+
+/* ---------------------------------------------------------------------------
+   Client-side navigation (ClientRouter / View Transitions API)
+   Astro cross-fades `::view-transition-old(root)` and `-new(root)` for 250 ms.
+   Two things keep that cross-fade from ever showing a white frame:
+     - the group carries the canvas colour, so the snapshots composite onto the
+       palette instead of onto whatever the browser has behind the top layer. A
+       snapshot with transparent areas (a page shorter than the viewport, a
+       frame taken before the incoming body has painted) then reveals the
+       canvas — never the UA's white backdrop.
+     - the blending is left at the UA default (`plus-lighter`), which is a real
+       cross-fade *inside* the isolated `::view-transition-image-pair(root)`.
+       Overriding it to `normal` would make each snapshot fade over the group's
+       background instead of over its sibling, i.e. dip through the canvas
+       mid-transition.
+   --------------------------------------------------------------------------- */
+@layer base {
+  ::view-transition-group(root) {
+    background-color: var(--canvas);
   }
 }
 

@@ -209,6 +209,62 @@ else
     log_pass "The homepage hero no longer offers \"Read the notes\""
 fi
 
+# Anti-flash invariants (2026-12-12). Three failures look identical in a browser
+# — a full-screen flash of a canvas the palette never chose — and all of them are
+# invisible to every other check here (the page renders, the HTML is valid, the
+# build is green):
+#   1. the canvas: `html` must carry an *author* background, including a copy
+#      inlined in <head> that exists before the stylesheet is parsed. Until then
+#      the UA paints its own surface — measured with every stylesheet blocked,
+#      white in a light scheme and `#121212` (Chromium) / `#1c1b22` (Firefox) for
+#      a dark one, i.e. engine-specific and never this palette's `#111314` — so
+#      a cold load over a slow link flashes a foreign colour for as long as
+#      global.css takes. The document Astro parses for a client-side navigation
+#      does not even run the inline theme script, so it starts at the initial
+#      `color-scheme: normal`, i.e. white, until `astro:before-swap` stamps it;
+#   2. the cross-fade: `::view-transition-group(root)` must carry the canvas
+#      colour, or the 250 ms ClientRouter transition composites a snapshot with
+#      transparent areas onto that same UA backdrop.
+# The inlined rule and the two stylesheet rules are asserted against the deployed
+# bytes (the served HTML and the emitted stylesheet), not the sources, so a
+# refactor that drops any of them fails here.
+site_css_path="$(printf '%s' "$homepage_body" | grep -oE '/_astro/[A-Za-z0-9._-]+\.css' | head -1)"
+if [ -z "$homepage_body" ]; then
+    log_skip "Anti-flash critical CSS — homepage body empty (cannot check)"
+else
+    # Both palettes: the dark rule is the one that prevents the white flash for a
+    # dark-theme visitor, the light rule is what keeps a light-theme visitor from
+    # getting the dark fallback (the pinned fallbacks are the only values that
+    # work before --canvas exists).
+    site_flash_missing=""
+    for site_needle in \
+        '<style>html{background-color:var(--canvas' \
+        'html.dark{background-color:var(--canvas'; do
+        printf '%s' "$homepage_body" | grep -qF "$site_needle" \
+            || site_flash_missing="$site_flash_missing [$site_needle]"
+    done
+    if [ -z "$site_flash_missing" ]; then
+        log_pass "Inlined critical CSS themes the canvas before the stylesheet parses"
+    else
+        log_fail "Inlined critical CSS is missing or incomplete:$site_flash_missing — the canvas stays the UA's own (white, or a near-black this palette never chose) until global.css arrives (flash)"
+    fi
+fi
+if [ -z "$site_css_path" ]; then
+    log_skip "Canvas / view-transition rules — no stylesheet referenced by the homepage"
+else
+    site_css="$(curl -s -k --connect-timeout 10 --max-time 20 "$PERSONAL_SITE_URL$site_css_path" 2>/dev/null)"
+    if printf '%s' "$site_css" | grep -Eq 'html\{[^}]*background-color:var\(--canvas\)'; then
+        log_pass "The stylesheet paints the canvas on <html>, not only on <body>"
+    else
+        log_fail "$site_css_path has no 'html{…background-color:var(--canvas)}' — the canvas falls back to the UA surface behind the body"
+    fi
+    if printf '%s' "$site_css" | grep -q '::view-transition-group(root){background-color:var(--canvas)}'; then
+        log_pass "::view-transition-group(root) carries the canvas colour (no white frame mid-transition)"
+    else
+        log_fail "$site_css_path does not set a background on ::view-transition-group(root) — a page transition can composite onto white"
+    fi
+fi
+
 # A miss must be a real 404 (the site's own error page, status preserved), not
 # the index served with 200 — that is what handle_errors plus try_files is for.
 # The body needle is a sentence from src/pages/404.astro, *not* the bare "404":

@@ -60,6 +60,7 @@ Both processes can run at once: the site on 4321, the API on 3000. If the API li
 ├── tools/make-icons.py       # renders the favicon raster set from public/favicon.svg
 └── src/
     ├── config/site.ts        # ← the one file to edit first
+    ├── config/palette.ts      # the two canvas colours, before/outside the stylesheet (see "No white flash")
     ├── content.config.ts     # schemas for the blog and projects collections
     ├── content/
     │   ├── blog/*.mdx        # posts
@@ -91,7 +92,8 @@ Both processes can run at once: the site on 4321, the API on 3000. If the API li
    validated; a bad field fails the build with a useful message.
 3. **Brand** — one accent, one neutral ramp. Change the OKLCH values in `src/styles/global.css`
    (`--brand`, `--brand-soft`, `--brand-ink`, and the graphite `--canvas` / `--ink*` steps). Both
-   palettes live in the same file: `:root` for light, `.dark` for dark.
+   palettes live in the same file: `:root` for light, `.dark` for dark. The two canvas values are
+   mirrored as literals in `src/config/palette.ts` — change both together; see "No white flash" below.
 4. **Social image and icons** — `public/og.png` is rendered from `public/og.svg`. Edit the SVG and
    re-export at 1200×630 (it must stay a raster format; most platforms ignore SVG). The favicon works
    the other way round: `public/favicon.svg` is the source, and `tools/make-icons.py` paints the
@@ -487,6 +489,42 @@ private ranges, so the rate limiter still sees real client IPs.
 - Only three icons-worth of JS on most pages: the theme toggle, the mobile menu and the contact form.
   Astro's `ClientRouter` keeps that state across navigations.
 - Hashed assets under `/_astro/*` are served with `Cache-Control: immutable`; HTML revalidates.
+
+### No white flash (dark theme)
+
+Three separate things keep a visitor from ever seeing a canvas the palette did not choose, and each
+one covers a case the others cannot. They are easy to undo by "tidying up", so they are pinned by
+`tests/status/test_personal_site.sh` against the deployed bytes:
+
+1. **The canvas is painted on `<html>`, not only on `<body>`** (`@layer base` in `global.css`).
+   Without an author background on the root, the browser paints its own surface behind the document:
+   white in a light scheme, and in a dark one a near-black of its own choosing — measured with every
+   stylesheet blocked, `#121212` in Chromium and `#1c1b22` in Firefox, two different colours and
+   neither of them `--canvas`. The root rule is also what a view-transition snapshot composites onto,
+   so it is what a semi-transparent snapshot reveals.
+2. **A copy of that rule is inlined into `<head>`** (`criticalCss` in `BaseLayout.astro`), before the
+   stylesheet is even requested. `global.css` is a 55 kB render-blocking file (≈12 kB over the wire,
+   compressed), so on a cold load over a slow link there is a window in which *no* stylesheet has been
+   applied — measured as `html`/`body` computing to `rgba(0,0,0,0)` for the full 2 s of an artificial
+   CSS delay, in both Chromium and Firefox. The inline rule themes the canvas in that window. It reads
+   `var(--canvas)` and only falls back to the literals from `src/config/palette.ts`, which are the
+   tokens' exact sRGB (`#f9fafb` / `#111314`), so the hand-over to the stylesheet is pixel-identical
+   and the stylesheet stays the source of truth once parsed.
+3. **`::view-transition-group(root)` carries the canvas colour** (`global.css`). `ClientRouter`
+   cross-fades two snapshots of the root for 250 ms; a snapshot with transparent areas composites onto
+   whatever is behind the top layer — the UA's own backdrop — unless the group supplies the palette.
+   The blend mode is left at the UA default (`plus-lighter`) on purpose: overriding it to `normal`
+   makes each snapshot fade *over the group's background* instead of over its sibling, which dips
+   through the canvas mid-transition.
+
+The theme itself is applied by the inline script in `<head>` (before first paint), by
+`astro:before-swap` onto the incoming document (`ev.newDocument.documentElement`), and again by
+`astro:after-swap` on the live document. The middle one is not redundant: Astro builds the incoming
+document with `DOMParser`, which never runs the inline theme script in its head, so it arrives with
+`class=""`/`style=""` and therefore at the initial `color-scheme: normal` — a white canvas — until it
+is stamped. Measured on both builds at `astro:before-swap`: the incoming `<html>` is
+`class="scroll-pt-24" style=""` before the fix and `class="scroll-pt-24 dark" style="color-scheme: dark;"`
+after it, for every navigation, in Chromium and Firefox alike.
 
 ## Editing the social image
 

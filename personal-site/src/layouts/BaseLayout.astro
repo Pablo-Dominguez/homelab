@@ -8,6 +8,7 @@ import { ClientRouter } from 'astro:transitions';
 import Background from '../components/Background.astro';
 import Footer from '../components/Footer.astro';
 import Header from '../components/Header.astro';
+import { canvasColor } from '../config/palette';
 import { site } from '../config/site';
 
 interface Props {
@@ -39,6 +40,37 @@ const pageTitle = title
 const canonical = new URL(Astro.url.pathname, site.url).href;
 const socialImage = new URL(image, site.url).href;
 
+/**
+ * Critical CSS, inlined into <head>. Until an *author* background exists on
+ * <html> the canvas is whatever the UA paints behind the document, and that is
+ * not this palette: white in a light scheme, and in a dark one a near-black of
+ * the engine's own choosing — measured with every stylesheet blocked, `#121212`
+ * in Chromium and `#1c1b22` in Firefox, i.e. two different colours, neither of
+ * them `--canvas` (`#111314`). Measured on the built site with a 2 s artificial
+ * CSS delay, `html`/`body` computed to `rgba(0,0,0,0)` for the whole 2 s in both
+ * engines, so that is what a cold load showed. With these two rules inlined the
+ * canvas is `rgb(17, 19, 20)` / `rgb(249, 250, 251)` from the first frame for as
+ * long as the delay lasts, pixel-identical to what global.css paints once it
+ * arrives.
+ *
+ * `html` also carries the canvas colour permanently (see the base layer in
+ * global.css), because that is what a view-transition snapshot paints as its
+ * backdrop; and the same two rules matter again on a *client-side* navigation,
+ * where the incoming document has neither the `dark` class nor the
+ * `color-scheme` inline style until `astro:before-swap` stamps them (Astro
+ * parses it with `DOMParser`, which does not run the inline script in its head).
+ *
+ * The literals come from `config/palette.ts`; they are the only values that can
+ * work *before* `--canvas` is defined, so they must equal the tokens exactly —
+ * an approximation is a visible step when the stylesheet takes over — and both
+ * rules are needed so that a light-theme visitor does not inherit the dark
+ * fallback.
+ */
+const criticalCss = [
+  `html{background-color:var(--canvas,${canvasColor.light});color-scheme:light}`,
+  `html.dark{background-color:var(--canvas,${canvasColor.dark});color-scheme:dark}`,
+].join('\n');
+
 const personSchema = {
   '@context': 'https://schema.org',
   '@type': 'Person',
@@ -63,8 +95,8 @@ const personSchema = {
 
     <meta name="generator" content={Astro.generator} />
     <meta name="author" content={site.fullName} />
-    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#fafafa" />
-    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#1a1b1d" />
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content={canvasColor.light} />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content={canvasColor.dark} />
 
     <!-- The vector stays sharp at every size and is what modern browsers use, but
          Safari and iOS do not render an SVG favicon and an apple-touch-icon has
@@ -94,6 +126,10 @@ const personSchema = {
     <meta name="twitter:description" content={description} />
     <meta name="twitter:image" content={socialImage} />
     <meta name="twitter:site" content={site.seo.twitterHandle} />
+
+    <!-- Critical, inline and unhashed so it is parsed with the HTML itself:
+         theme the canvas before the stylesheet arrives (see `criticalCss`). -->
+    <style is:inline set:html={criticalCss}></style>
 
     <!-- Set the theme before first paint to avoid a flash of the wrong palette. -->
     <script is:inline>
