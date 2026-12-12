@@ -256,7 +256,7 @@ fava-local-only → auth → sec-headers → crowdsec
 
 | Service | Image | Container | Exposure | Ports | Purpose |
 |---------|-------|-----------|----------|-------|---------|
-| **Home Assistant** | `ghcr.io/home-assistant/home-assistant:2026.11.3` (pinned) | `homeassistant` | LAN + WireGuard only (Traefik, own login) | `:8123` (internal) | Home automation hub: dashboards, automations, integrations |
+| **Home Assistant** | `ghcr.io/home-assistant/home-assistant:2026.12.2` (pinned) | `homeassistant` | LAN + WireGuard only (Traefik, own login) | `:8123` (internal) | Home automation hub: dashboards, automations, integrations |
 
 #### Home Assistant Access Control
 

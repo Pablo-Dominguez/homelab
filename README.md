@@ -841,11 +841,12 @@ the window selected in the header (`1W … MAX`). The browser refreshes every
   then pair the companion apps. There is no Traefik basic auth **on purpose**: the
   iOS/Android apps cannot answer a basic-auth challenge, so `auth` would break
   them while the browser kept working.
-- The image is **pinned** (`2026.11.3`, the release `stable` resolved to on
-  2026-11-28) because HA ships breaking changes every month and cannot be
-  downgraded: bump it deliberately, read the release notes, then
-  `./scripts/start-homelab.sh` (a new `-f` file means the generated
-  `docker-compose.full.yml` has to be regenerated too — the script does that).
+- The image is **pinned** (`2026.12.2`, the release `stable` resolved to on
+  2026-12-11 — bumped from `2026.11.3` for the `orjson` security advisory)
+  because HA ships breaking changes every month and cannot be downgraded: bump it
+  deliberately, read the release notes, then `./scripts/start-homelab.sh` (a new
+  `-f` file means the generated `docker-compose.full.yml` has to be regenerated
+  too — the script does that).
 - Hardening: `cap_drop: ALL` + `NET_RAW` only, `no-new-privileges`,
   memory `1G`, no published port, not privileged and not `network_mode: host`.
   Do **not** add `init: true`: the image is s6-overlay based and its PID-1 shim

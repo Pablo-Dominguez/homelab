@@ -6,12 +6,31 @@ services:
   homeassistant:
     container_name: homeassistant
     # Pinned to the release `stable` resolves to today, not to `stable` itself
-    # (verified on ghcr 2026-11-28: `stable` and `2026.11.3` share the amd64
-    # digest sha256:fbbd521b…). Home Assistant ships breaking changes every
+    # (verified on ghcr 2026-12-11: `stable` and `2026.12.2` share the index
+    # digest sha256:03c0f60f…). Home Assistant ships breaking changes every
     # month and does not support downgrades, so an unattended `stable` jump can
     # break automations on an ordinary restart. Bump the tag deliberately, read
     # the release notes first, then run ./scripts/start-homelab.sh.
-    image: ghcr.io/home-assistant/home-assistant:2026.11.3
+    #
+    # Bumped 2026.11.3 → 2026.12.2 on 2026-12-11 for the `orjson` advisory, not
+    # for features: Trail of Bits disclosed unpatched critical orjson issues on
+    # 2026-12-10 (arbitrary code execution when serializing untrusted data, plus
+    # a cache-poisoning deserialization bug that lets an attacker alter what is
+    # parsed — CVE-2026-111182/-111186/-111189, CVE-2026-120505/-120506). orjson
+    # has no fixed upstream release; 2026.12.2 replaces it with `meteorjson`,
+    # Trail of Bits' fork. Every Core release up to and including 2026.12.1 is
+    # affected, and this host ran 2026.11.3. HA surfaces the advisory through the
+    # `homeassistant_alerts` integration as repair `orjson.markdown_homeassistant`
+    # (alerts id `orjson`, resolved_in_version 2026.12.2).
+    # The 2026.12 backward-incompatible list was checked before bumping and does
+    # not apply here: the configured integrations are only analytics, backup,
+    # go2rtc, google_translate, marketplace, radio_browser, shopping_list, sun
+    # and the tuya_local custom component (already at upstream's 2026.11.2, which
+    # declares no Core version constraint); the recorder keeps its default SQLite
+    # path (the SQLAlchemy URL-decoding change only hits URLs containing `%XX`);
+    # and 2026.12 does not touch the `http:` store, so the use_x_forwarded_for
+    # preflight in ./scripts/start-homelab.sh stays valid.
+    image: ghcr.io/home-assistant/home-assistant:2026.12.2
     restart: unless-stopped
     # Do NOT set `init: true` here. The official image is built on s6-overlay and
     # its PID-1 shim refuses to run anywhere else:
