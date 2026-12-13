@@ -12,6 +12,13 @@ type Theme = 'light' | 'dark';
 
 const STORAGE_KEY = 'theme';
 
+/**
+ * Marks a root element whose page arrived through a client-side navigation.
+ * Only CSS reads it (entrance animations off — see `global.css`); it is never
+ * removed, because the whole visit is client-side from here on.
+ */
+const CLIENT_NAV_CLASS = 'is-client-nav';
+
 declare global {
   interface Window {
     __siteUiBound?: boolean;
@@ -116,15 +123,35 @@ function bind(): void {
   window.__siteUiBound = true;
 
   /**
-   * Selecting text and releasing the mouse over a link (the navbar is the usual
-   * suspect) still dispatches a `click` at the nearest common ancestor, which used
-   * to navigate away mid-selection. Swallow pointer clicks while a selection is
-   * live: `detail === 0` means the click came from the keyboard, so let it through.
+   * A drag that ends over a link must not navigate — the visitor is selecting
+   * text, not opening a page — but a *click* is not a drag, and swallowing one
+   * breaks the site for anybody who holds a selection: with the earlier "any
+   * click while a selection exists" guard, a navbar link did nothing at all, and
+   * because `preventDefault()` cancelled the default action along with the
+   * navigation the selection was not even collapsed, so the only way out was to
+   * click an empty area. Both of those are the browser's job. The guard is
+   * therefore scoped to what it was written for: a pointer that went down, moved
+   * further than DRAG_SLOP and left a selection behind. `detail === 0` is a
+   * keyboard activation (or a scripted click), which never drags.
    */
+  const DRAG_SLOP = 4;
+  let press: { x: number; y: number } | null = null;
+
+  document.addEventListener(
+    'pointerdown',
+    (event) => {
+      press = { x: event.clientX, y: event.clientY };
+    },
+    true,
+  );
+
   document.addEventListener(
     'click',
     (event) => {
-      if (event.detail === 0 || !hasTextSelection()) return;
+      const start = press;
+      press = null;
+      if (!start || event.detail === 0 || !hasTextSelection()) return;
+      if (Math.hypot(event.clientX - start.x, event.clientY - start.y) <= DRAG_SLOP) return;
       event.preventDefault();
       event.stopPropagation();
     },
@@ -171,10 +198,18 @@ function bind(): void {
    * loads and back/forward-cache restores.
    */
   document.addEventListener('astro:before-swap', (event) => {
-    stampTheme(event.newDocument.documentElement, preferredTheme());
+    const root = event.newDocument.documentElement;
+    stampTheme(root, preferredTheme());
+    // Entrance animations are for a page load, not a navigation: the dissolve is
+    // the entrance here (see the note next to `.is-client-nav` in global.css).
+    // Set on the *incoming* root so it is in place before the new snapshot is
+    // captured — the snapshot is where a replayed hero fade-up would show up.
+    root.classList.add(CLIENT_NAV_CLASS);
   });
   document.addEventListener('astro:after-swap', () => {
     applyTheme(preferredTheme());
+    // Idempotent, and covers a swap path that does not carry root attributes.
+    document.documentElement.classList.add(CLIENT_NAV_CLASS);
     closeMenu();
   });
   document.addEventListener('astro:page-load', () => {

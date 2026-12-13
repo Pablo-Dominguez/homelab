@@ -110,6 +110,33 @@
        near-black of its own choosing (measured #121212 in Chromium, #1c1b22 in
        Firefox). Do not move this to `body` alone. */
     background-color: var(--canvas);
+    /* Reserved, not `auto`. The vertical scrollbar is part of the layout width,
+       and a client-side navigation swaps one page for another: `/` is 4325px
+       tall at a 1500x1400 viewport and scrolls, `/blog` is 1400px and does not,
+       so as the scrollbar left the layout the header bar grew 1485 -> 1500px and
+       the centred container moved 166.5 -> 174px while every line re-wrapped. A
+       180ms dissolve across that change slides and re-wraps the entire page as
+       it fades, which is what "flickering" looks like in practice — and it stays
+       invisible in a headless run, because Playwright launches Chromium with
+       `--hide-scrollbars`. With the gutter always reserved the geometry is
+       identical on both pages, and it is the geometry a scrolling page already
+       has, so only short pages gain a 15px strip of canvas on the right.
+       (Measured 2026-12-13 against the deployed build: clientWidth is *not* the
+       metric for this — Chromium keeps reporting 1500 on the short page even
+       while the content is pinned at 1485 — compare the header's rect instead.)
+       Also inlined in BaseLayout.astro so the gutter exists before this file
+       parses. */
+    scrollbar-gutter: stable;
+    /* Stays, and deliberately (settled 2026-12-12 by measurement). A
+       client-side navigation is *not* animated by this: Astro's
+       `moveToLocation` calls `scrollTo({ behavior: "instant" })` inside the
+       update callback, and an explicit `instant` overrides `scroll-behavior`,
+       so a nav click from the bottom of a page reaches the top of the next one
+       within 252–285 ms with `smooth`, with `auto`, or with a `:has(:target)`
+       variant alike (the intermediate offsets in that measurement are the
+       shorter page's own clamp). What the rule actually drives is an in-page
+       `#hash` jump: a ~900 ms glide here, a teleport at 127 ms with `auto`.
+       The reduced-motion block below forces `auto` again. */
     scroll-behavior: smooth;
     -webkit-tap-highlight-color: transparent;
   }
@@ -181,23 +208,109 @@
 
 /* ---------------------------------------------------------------------------
    Client-side navigation (ClientRouter / View Transitions API)
-   Astro cross-fades `::view-transition-old(root)` and `-new(root)` for 250 ms.
-   Two things keep that cross-fade from ever showing a white frame:
-     - the group carries the canvas colour, so the snapshots composite onto the
-       palette instead of onto whatever the browser has behind the top layer. A
-       snapshot with transparent areas (a page shorter than the viewport, a
-       frame taken before the incoming body has painted) then reveals the
-       canvas — never the UA's white backdrop.
-     - the blending is left at the UA default (`plus-lighter`), which is a real
-       cross-fade *inside* the isolated `::view-transition-image-pair(root)`.
-       Overriding it to `normal` would make each snapshot fade over the group's
-       background instead of over its sibling, i.e. dip through the canvas
-       mid-transition.
+   A navigation *dissolves* the incoming page over the outgoing one.
+
+   What went wrong before, and why this exact shape is the fix. Astro hands the
+   navigation to `document.startViewTransition`, and with nothing animated here
+   the UA's own cross-fade runs: `::view-transition-old(root)` fades out with
+   `plus-lighter` — an *additive* blend — while `-new(root)` fades in, so for
+   ~300 ms both snapshots are composited on top of each other at partial alpha
+   and the result is lighter than either page. Measured per-frame over four
+   route pairs in both themes: 1.4–2.0 % of the pixels up to 50/255 brighter,
+   4.4–5.1 % of the sticky header — the "white blip" between clicks (in dark
+   theme, a washed-out frame). Animating nothing at all removes the blip but
+   turns the navigation into a hard cut, which is too abrupt.
+
+   Fading only `-new(root)` in cannot reproduce the blip: one opaque layer is
+   always behind it, so every frame is a convex combination of the two
+   snapshots and can never leave the [old, new] brightness envelope. Two parts
+   are load-bearing — `mix-blend-mode: normal` on *both* pseudo-elements (their
+   UA default is `plus-lighter`, which adds instead of blending) and leaving
+   `-old(root)` fully opaque (the moment both layers are semi-transparent the
+   canvas shows through and the blip is back). Measured with the same harness:
+   0.00 % of pixels outside the envelope in every frame, whole page and header
+   strip, both themes, and also when the click starts from a scrolled page;
+   each frame is explained by `(1-a)·old + a·new` to within JPEG noise
+   (residual ≤ 0.9 of 255). 180 ms `ease-out` reads as one motion rather than a
+   wait — it is the only thing animating, the group carries no animation.
    --------------------------------------------------------------------------- */
 @layer base {
+  @keyframes vt-dissolve {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  ::view-transition-old(root) {
+    animation: none;
+    mix-blend-mode: normal;
+  }
+
+  ::view-transition-new(root) {
+    animation: 180ms ease-out both vt-dissolve;
+    mix-blend-mode: normal;
+  }
+
   ::view-transition-group(root) {
+    animation: none;
+    /* Fallback, not the mechanism: with `-old(root)` opaque there is nothing
+       to see through, but a snapshot with transparent areas (a page shorter
+       than the viewport) can only reveal the palette. */
     background-color: var(--canvas);
   }
+
+  /* The bar is identical on every page, so blending it is pure ghosting: it is
+     translucent and blurred, so the outgoing snapshot shows the *old* page's ink
+     blurred through it while the incoming one shows the new page's, and a
+     `backdrop-filter` layer is exactly the thing a compositor is most likely to
+     sample differently inside a snapshot (that is the "the navbar changed" half
+     of the old blip report). It gets a snapshot of its own instead, and a static
+     one: with no animation on either side the incoming header paints over the
+     outgoing one instantly, which is invisible because the only difference
+     between the two is the active-link pill. The content below still dissolves.
+     `view-transition-name` must be unique per document — it is set on the one
+     <header> in Header.astro. */
+  header.site-header {
+    view-transition-name: site-header;
+  }
+
+  ::view-transition-group(site-header),
+  ::view-transition-old(site-header),
+  ::view-transition-new(site-header) {
+    animation: none;
+    mix-blend-mode: normal;
+  }
+
+  /* The dissolve is decoration; a reduced-motion visitor gets the swap. The
+     universal rule above cannot do this: `*` does not match view-transition
+     pseudo-elements. */
+  @media (prefers-reduced-motion: reduce) {
+    ::view-transition-old(root),
+    ::view-transition-new(root),
+    ::view-transition-group(root) {
+      animation: none;
+    }
+  }
+}
+
+/* ---------------------------------------------------------------------------
+   Entrance animations belong to a page *load*, not to a navigation
+   `.animate-fade-up` (the home hero) is static markup, so Astro re-creates it
+   on every swap and the 450ms fade-up replays — from opacity 0, inside the
+   incoming snapshot, which is captured after the DOM update. The dissolve was
+   therefore fading in a home page whose hero had not arrived yet, and the hero
+   then faded up on its own on top of it: two motions where there should be one,
+   on the page a visitor lands on most, which reads as content flickering in.
+   ui.ts puts `is-client-nav` on the *incoming* root in `astro:before-swap` (so
+   it is there before the snapshot is taken) and keeps it there for the visit.
+   Deliberately *unlayered*: `.animate-fade-up` is a generated utility, and a
+   layered rule would lose to it whatever its specificity.
+   --------------------------------------------------------------------------- */
+.is-client-nav .animate-fade-up {
+  animation: none;
 }
 
 /* ---------------------------------------------------------------------------

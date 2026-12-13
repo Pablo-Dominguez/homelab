@@ -65,10 +65,16 @@ const socialImage = new URL(image, site.url).href;
  * an approximation is a visible step when the stylesheet takes over — and both
  * rules are needed so that a light-theme visitor does not inherit the dark
  * fallback.
+ *
+ * `scrollbar-gutter: stable` rides along for the same reason: reserving the
+ * vertical scrollbar's width is a layout decision, and taking it only when
+ * global.css parses would reflow the page once at startup — and again on every
+ * client-side navigation, where one page may scroll and the next may not (see
+ * the base layer in global.css for the measurement).
  */
 const criticalCss = [
-  `html{background-color:var(--canvas,${canvasColor.light});color-scheme:light}`,
-  `html.dark{background-color:var(--canvas,${canvasColor.dark});color-scheme:dark}`,
+  `html{background-color:var(--canvas,${canvasColor.light});color-scheme:light;scrollbar-gutter:stable}`,
+  `html.dark{background-color:var(--canvas,${canvasColor.dark});color-scheme:dark;scrollbar-gutter:stable}`,
 ].join('\n');
 
 const personSchema = {
