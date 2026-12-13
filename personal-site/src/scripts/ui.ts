@@ -200,10 +200,11 @@ function bind(): void {
   document.addEventListener('astro:before-swap', (event) => {
     const root = event.newDocument.documentElement;
     stampTheme(root, preferredTheme());
-    // Entrance animations are for a page load, not a navigation: the dissolve is
-    // the entrance here (see the note next to `.is-client-nav` in global.css).
-    // Set on the *incoming* root so it is in place before the new snapshot is
-    // captured — the snapshot is where a replayed hero fade-up would show up.
+    // Entrance animations are for a page load, not a navigation: the arrival
+    // animation on `main` is the entrance here (see the note next to
+    // `.is-client-nav` in global.css). Set on the *incoming* root so it is in
+    // place before the new snapshot is captured — the snapshot is where a
+    // replayed hero fade-up would show up.
     root.classList.add(CLIENT_NAV_CLASS);
   });
   document.addEventListener('astro:after-swap', () => {

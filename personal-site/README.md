@@ -520,9 +520,8 @@ one covers a case the others cannot. They are easy to undo by "tidying up", so t
 3. **`::view-transition-group(root)` carries the canvas colour** (`global.css`). `ClientRouter` runs a
    view transition per navigation, and a snapshot with transparent areas composites onto whatever is
    behind the top layer — the UA's own backdrop — unless the group supplies the palette. A navigation
-   dissolves the incoming page over the outgoing one (below), which keeps the outgoing snapshot opaque,
-   so in practice nothing shows through; the group keeps the colour as a fallback for a snapshot with
-   transparent areas (a page shorter than the viewport).
+   is a swap here (below), so in practice nothing shows through; the group keeps the colour as a
+   fallback for a snapshot with transparent areas (a page shorter than the viewport).
 
 The theme itself is applied by the inline script in `<head>` (before first paint), by
 `astro:before-swap` onto the incoming document (`ev.newDocument.documentElement`), and again by
@@ -533,83 +532,121 @@ is stamped. Measured on both builds at `astro:before-swap`: the incoming `<html>
 `class="scroll-pt-24" style=""` before the fix and `class="scroll-pt-24 dark" style="color-scheme: dark;"`
 after it, for every navigation, in Chromium and Firefox alike.
 
-### Navigation dissolves the incoming page over the outgoing one
+### A navigation is a swap, and the motion is the incoming page arriving
 
-Clicking a nav link used to dissolve one page into the next by accident: Astro hands the navigation to
+Clicking a nav link used to flash a near-white frame: Astro hands the navigation to
 `document.startViewTransition` and the stylesheet animated nothing, so the browser's own cross-fade ran
 (`-ua-view-transition-fade-out` / `-fade-in` on `::view-transition-old/new(root)`, ~306 ms). That is not
 a plain dissolve — the UA fades the old snapshot out with `plus-lighter`, an *additive* blend — so
-half-way through, both snapshots are composited on top of each other at partial alpha and the result is
-*brighter* than either page: a near-white frame in the light theme (the "white blip" between clicks), a
-washed-out one in the dark theme. The sticky header dimmed or brightened with it because its blurred
-backdrop is part of the snapshot that fades, which is what made the flicker look like a navbar problem
-when it was the whole page.
+half-way through, both snapshots are composited at partial alpha and the result is *brighter* than
+either page: a near-white frame in the light theme (the "white blip" between clicks), a washed-out one
+in the dark theme. The sticky header brightened with it because its blurred backdrop is part of the
+snapshot that fades, which is what made the flicker look like a navbar problem when it was the whole
+page.
 
-Animating nothing removes the blip but makes the navigation a hard cut — correct, and too abrupt. The
-fix is a dissolve in which only the incoming page is translucent:
+Three shapes have shipped here, in this order, and the third is the one that works:
+
+1. **Nothing declared** — the UA cross-fade above. The blip.
+2. **Nothing animated at all** — a hard cut. The visitor confirmed this one as *clean*, and it is the
+   fallback that any bug here must be judged against; it just reads as abrupt.
+3. **A root dissolve** — `-old(root)` opaque and static, `-new(root)` fading in (`vt-dissolve`, 180 ms).
+   This was the attempt at "clean *and* animated", and it is **the wrong answer**: every frame is a
+   convex combination of the two snapshots, so it genuinely never leaves the [old, new] brightness
+   envelope, the harness measured 0.00 % of pixels outside it, and it still looked **worse** than
+   either of the others. What a dissolve of two different pages is, physically: for its whole length
+   both layouts are on screen at partial alpha. The incoming text is read through the outgoing page's
+   lines and is misregistered against them (double exposure), and because the incoming page starts
+   semi-transparent its text is washed out precisely while it is moving. The mirror image is no better:
+   fading content in *from transparent* ramps it through the canvas colour — a white dip in the light
+   theme, i.e. the blip in slow motion. **Do not re-add it**: the pixel metrics below cannot tell you
+   why it looks wrong, because it is not a brightness bug.
+
+What ships is (2) plus motion that cannot be a snapshot blend: the swap is left alone and the *real*
+page animates in.
 
 ```css
-::view-transition-old(root) {
+/* the transition: no snapshot animates, on either side */
+::view-transition-old(root), ::view-transition-new(root) {
   animation: none;
   mix-blend-mode: normal;
 }
-
-::view-transition-new(root) {
-  animation: 180ms ease-out both vt-dissolve; /* opacity 0 → 1 */
-  mix-blend-mode: normal;
+::view-transition-group(root) {
+  animation: none;
+  background-color: var(--canvas);
 }
+
+/* the motion: one real, fully painted layer over the page's own canvas */
+@keyframes nav-arrive {
+  from { opacity: 0.97; transform: translateY(6px); }
+  to   { opacity: 1;    transform: none; }
+}
+.is-client-nav main { animation: nav-arrive 200ms cubic-bezier(0.22, 1, 0.36, 1) both; }
 ```
 
-Both parts are load-bearing. `mix-blend-mode: normal` on *both* pseudo-elements turns the composition
-into a blend instead of an addition (their UA default is `plus-lighter`), and leaving `-old(root)`
-opaque means one full page is always underneath, so every frame is a convex combination of the two
-snapshots and can never be brighter or darker than both. Give the old snapshot a fade-out as well and the
-blip returns, because the moment both layers are semi-transparent the canvas shows through.
+`mix-blend-mode: normal` is a guard, not the mechanism: with nothing animated the two snapshots are
+never composited together, but if a UA or an extension animates them anyway, the explicit `normal`
+keeps the UA default `plus-lighter` from adding two half-transparent layers into a frame brighter than
+either page. `--canvas` on the group is the fallback for a snapshot with transparent areas (a page
+shorter than the viewport).
 
-Measured with a per-frame screencast over four route pairs in both themes (short→tall, tall→short,
-home→about, blog→projects), every frame classified pixel-by-pixel against a shot of the page before the
-click and one after it settled — a frame is "off-envelope" where a pixel is brighter than the brighter
-reference or darker than the darker one:
+The arrival's `0.97` is deliberate rather than a starting point to "improve": a fade from 0 ramps the
+content through the canvas colour, which is the blip, only slower. It is the 6 px settle the eye reads
+as motion, and the 3 % floor is invisible. Wanting a stronger effect is a `nav-arrive` edit (raise the
+translate, not the transparency) — and any change has to be re-measured, because "looks like a fade" is
+exactly how the dissolve got shipped once.
+
+`prefers-reduced-motion: reduce` drops the arrival as well (`.is-client-nav main { animation: none }`);
+the universal duration rule in `global.css` would cover `main` anyway, but it cannot cover
+view-transition pseudo-elements, because `*` does not match them — hence the explicit `animation: none`
+above.
+
+Measured, per frame, against a shot of the page before the click and one after it settled (a pixel is
+"off-envelope" where it is brighter than the brighter reference or darker than the darker one):
 
 | | transition | frames off-envelope | worst pixel |
 |---|---|---|---|
 | UA cross-fade | ~306 ms | 1.4–2.0 % of the page, 4.4–5.1 % of the header | +42…+50 of 255 |
-| swap (`animation: none` everywhere) | 41–96 ms | 0 | 0 |
-| this dissolve | 169–254 ms | 0 | 0 |
+| swap (this) | 41–96 ms | 0 | 0 |
+| root dissolve (rejected) | 169–254 ms | 0 | 0 — and still wrong to the eye |
 
-The dissolve frames are also each explained by `(1-a)·old + a·new` with a residual of ≤0.9/255 (JPEG
-noise) and a monotonic `a`, so nothing but a blend of the two pages is ever on screen — including when
-the click starts from a scrolled page (Astro resets the offset inside the update callback, before the
-incoming snapshot is taken, so the dissolve runs from where the visitor was to the top of the next page).
-`prefers-reduced-motion: reduce` drops back to the swap; the universal duration rule in `global.css`
-cannot do that, because `*` does not match view-transition pseudo-elements.
+The arrival is checked the same way, with one extra rule: the comparison has to allow for its own 6 px
+offset (compare each frame against every shifted version of the new page). Without that, displaced
+dark text in a light theme counts as "darker than both pages" and displaced light text in a dark theme
+counts as "brighter than both", i.e. the metric invents flashes. With it, on the freshly built site:
 
-`::view-transition-group(root)` keeps the canvas colour as a fallback for snapshots with transparent
-areas (a page shorter than the viewport), not as the mechanism — with the outgoing snapshot opaque there
-is nothing to see through.
+- **Animation state** (the decisive check): `document.getAnimations()` lists no animation on any
+  `::view-transition*` pseudo-element in any frame — neither our rules nor the UA's cross-fade — and
+  `main` runs `nav-arrive` with `opacity` 0.970 → 1.000 and `matrix(1,0,0,1,0,6)` → `matrix(1,0,0,1,0,0)`.
+- **Chromium, both themes, 1×**: ≤0.45 % of the pixel population that differs between the pages is
+  closer to the *old* page after the swap (the hard-cut baseline scores the same 0.51 % — it is JPEG
+  noise at the frame edges), and ≤0.55 % of the ink pixels are brighter than anything either page has
+  within the 6 px offset (baseline 0.03 %).
+- **Chromium, both themes, real 2×** (`--force-device-scale-factor=2`, full-resolution
+  `Page.captureScreenshot` frames): 0.00 % and 0.00 %.
+- **Firefox, both themes**: 0.00 % and 0.00 %, with the same `nav-arrive` ramp.
 
-#### Nothing may move or replay while it dissolves
+#### Nothing may move or replay while the arrival runs
 
-Two side effects of the swap were still visible *during* the 180 ms blend, and neither is a compositing
-bug — both are ordinary layout/animation work happening while a snapshot of it fades:
+Two side effects of a swap were visible against it, and neither is a compositing bug — both are ordinary
+layout/animation work that happens at the same moment:
 
 - **The scrollbar.** `/` is 4325 px tall at a 1500×1400 viewport and scrolls; `/blog` is 1400 px and does
   not. As the scrollbar left the layout the header bar grew 1485 → 1500 px and the centred container
-  moved 166.5 → 174 px, re-wrapping every line — mid-dissolve, so the page appeared to slide and shimmer
-  as it faded. `html { scrollbar-gutter: stable }` (also inlined in the critical CSS, so the width is
-  settled before the stylesheet parses) pins the geometry: identical on both pages, and equal to what a
+  moved 166.5 → 174 px, re-wrapping every line — so the page slid and re-wrapped while it was still
+  fading. `html { scrollbar-gutter: stable }` (also inlined in the critical CSS, so the width is settled
+  before the stylesheet parses) pins the geometry: identical on both pages, and equal to what a
   scrolling page already shows, so only short pages gain a 15 px strip of canvas on the right. Measure
   the header's rect, not `clientWidth`: Chromium keeps reporting 1500 on the short page even when the
   content is pinned at 1485.
 - **The hero's entrance animation.** `.animate-fade-up` is static markup, so Astro re-creates it on every
-  swap and the 450 ms fade-up starts over — inside the incoming snapshot, which is captured after the DOM
-  update. Measured on the deployed build, arriving at `/` from `/about`: the hero is at `opacity: 0` on
-  the first frame after the swap and ramps to 1 over ~880 ms while the dissolve runs, i.e. the dissolve
-  faded in a home page with no hero and the hero then faded up on its own. `ui.ts` adds `is-client-nav`
-  to the *incoming* root in `astro:before-swap`, and
-  `.is-client-nav .animate-fade-up { animation: none }` makes the dissolve the only entrance. The rule is
-  deliberately unlayered in `global.css`: `.animate-fade-up` is a generated utility, and a layered rule
-  loses to it whatever its specificity. A first load still animates — only a swap sets the class.
+  swap and the 450 ms fade-up starts over — inside the incoming page, which is captured after the DOM
+  update. Measured on an earlier build, arriving at `/` from `/about`: the hero is at `opacity: 0` on
+  the first frame after the swap and ramps to 1 over ~880 ms, i.e. the navigation lands on a home page
+  whose hero has not arrived yet and then animates it separately — two motions where there should be
+  one. `ui.ts` adds `is-client-nav` to the *incoming* root in `astro:before-swap`, and
+  `.is-client-nav .animate-fade-up { animation: none }` leaves the arrival as the only entrance. The rule
+  is deliberately unlayered in `global.css`: `.animate-fade-up` is a generated utility, and a layered
+  rule loses to it whatever its specificity. A first load still animates — only a swap sets the class.
 
 Playwright masks the first one completely: it launches Chromium with `--hide-scrollbars`, so every
 headless probe reports an unchanged width. Pass
@@ -628,35 +665,38 @@ pixelated`/`crisp-edges` on the snapshot changes nothing in either setup and sho
 compositor texture, not a replaced element, so CSS never touches it. Measure crispness only in a window
 whose scale factor comes from the display.
 
-The header is a snapshot of its own instead — `header.site-header { view-transition-name: site-header }`,
-with `animation: none` and `mix-blend-mode: normal` on `::view-transition-old/new/group(site-header)`.
-Left inside the root snapshot the bar is the one element that cannot dissolve cleanly: it is translucent
-(`--glass-strong` is 0.88) and blurred, so the outgoing snapshot shows the *old* page's ink through it
-while the incoming one shows the new page's — two texts inside one 64 px bar — and a `backdrop-filter`
-layer is exactly the thing a compositor is entitled to sample differently while it is being captured.
-Named, the pair is static: two opaque, un-animated layers with the new one painted over the old, so the
-bar switches instantly and invisibly (the only difference between the two is the active-link pill).
-Verified on the deployed build by marking `::view-transition-new(site-header)` with a probe animation —
-the pseudo-element only exists if the name was captured in both snapshots — and by comparing the header
-band pixel-by-pixel in every screencast frame of a `/` → `/about` navigation against the settled shot:
-mean difference ≤0.06, worst pixel 7/255 on 0.7 % of the band, so a separately captured bar still renders
-its own backdrop. `mix-blend-mode: normal` is load-bearing here for the opposite reason than on the root
-pair: two *opaque* layers at the UA default `plus-lighter` add up to a washed-out bar.
+A related trap sits in the *capture* path rather than in the site: at a HiDPI scale the CDP screencast
+(`Page.startScreencast`) hands back an upscaled 1× surface. Dark-theme text is light ink on a dark
+canvas, so upscaling smears ink into the canvas and the frames come out *brighter* where text is, which
+reads as a flash on 10 % of the pixels — and the hard-cut baseline shows it too, which is how to tell
+it is the harness. Use full-resolution `page.screenshot()` frames (or a real window) for any HiDPI
+verdict; the screencast is fine at 1×.
 
-An earlier attempt flattened the bar instead (`backdrop-filter: none` plus an opaque
-`--glass-strong-solid` background while `html:active-view-transition` matched), on the theory that the
-compositor was dropping its backdrop sample. It measured inert and was removed, along with its token — do
-not re-add it; a named snapshot keeps the real bar and needs no per-transition styling.
+The header is **not** a snapshot of its own — and must not become one again.
+`header.site-header { view-transition-name: site-header }` (with a static, normally-blended pseudo pair)
+was added while the root dissolve shipped, because a translucent 0.88-alpha blurred bar inside a fading
+snapshot blends the old page's ink with the new page's and a `backdrop-filter` layer is exactly the
+thing a compositor is entitled to sample differently while it is captured. With a swap there is nothing
+to blend, so the name only buys a second compositor work item and a second place for a UA to render the
+bar differently from the page; the test now fails if it comes back. (An even earlier attempt flattened
+the bar — `backdrop-filter: none` plus an opaque `--glass-strong-solid` background while
+`html:active-view-transition` matched — measured inert and was removed with its token. Do not re-add
+either.)
 
-What the test pins, so none of this is undone by a tidy-up: nothing may animate `-old(root)` or the
-group (a rule that declares *no* animation passes — the group's canvas fallback is one — only an actual
-`animation`/`animation-name` fails), `-new(root)` must carry the `vt-dissolve` fade-in, both must carry
-`mix-blend-mode: normal`, and `@keyframes vt-dissolve` must have been emitted: an `animation` naming
-keyframes that a build dropped is not an error anywhere, it just degrades to the hard cut. It also pins
-the three remedies above against the deployed bytes: the header has `view-transition-name: site-header`
-with a pair that animates nothing and blends normally, `html` carries `scrollbar-gutter: stable` in the
-stylesheet *and* in both inlined critical-CSS rules, and the emitted CSS contains
-`.is-client-nav .animate-fade-up { animation: none }`.
+What the test pins, so none of this is undone by a tidy-up, asserted against the deployed bytes:
+
+- **No snapshot animates**: no rule mentioning `::view-transition-old(root)`, `-new(root)` or
+  `-group(root)` may declare an `animation`/`animation-name` other than `none` (a rule with *no*
+  animation passes — the group's canvas fallback is one), and both snapshot pseudo-elements carry
+  `mix-blend-mode: normal`. This is what keeps a dissolve or a fade-out from being re-introduced.
+- **The motion is the arrival**: the emitted CSS carries `.is-client-nav main { animation: … nav-arrive }`,
+  the `@keyframes nav-arrive` definition (an `animation` naming keyframes a build dropped is not an
+  error anywhere, it just degrades to a bare cut), and the reduced-motion opt-out
+  `.is-client-nav main { animation: none }`.
+- **The header is not split out**: no `view-transition-name: site-header` anywhere.
+- **No reflow, no replay**: `html` carries `scrollbar-gutter: stable` in the stylesheet *and* in both
+  inlined critical-CSS rules, and the emitted CSS contains
+  `.is-client-nav .animate-fade-up { animation: none }`.
 
 `scroll-behavior: smooth` (on `html`) is unrelated to any of this and stays: a navigation is not animated
 by it, because Astro scrolls with an explicit `scrollTo({ behavior: "instant" })` inside the update

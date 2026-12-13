@@ -222,17 +222,15 @@ fi
 #      global.css takes. The document Astro parses for a client-side navigation
 #      does not even run the inline theme script, so it starts at the initial
 #      `color-scheme: normal`, i.e. white, until `astro:before-swap` stamps it;
-#   2. the cross-fade: `::view-transition-group(root)` must carry the canvas
+#   2. the transition tree: `::view-transition-group(root)` must carry the canvas
 #      colour, or the ClientRouter transition composites a snapshot with
 #      transparent areas onto that same UA backdrop;
-#   3. the blend itself: a navigation must dissolve the *incoming* page over an
-#      opaque, un-animated outgoing one, with `mix-blend-mode: normal` on both.
-#      Animating nothing is a hard cut (correct but abrupt); letting the UA's
-#      own cross-fade run fades the old snapshot out with `plus-lighter`, and an
-#      *additive* blend of two half-transparent snapshots is brighter than
-#      either page — the white blip between clicks. Fading in one opaque layer
-#      over another cannot leave the [old, new] envelope; a fade-out as well
-#      puts the canvas back into view.
+#   3. the transition itself: no snapshot may animate and both must blend
+#      normally. The UA default cross-fades with `plus-lighter`, an *additive*
+#      blend of two half-transparent snapshots that is brighter than either
+#      page — the white blip between clicks; a root dissolve is a double
+#      exposure of two different layouts and was rejected by eye after it had
+#      measured clean. The motion lives on `main` instead (asserted below).
 # The inlined rule and the two stylesheet rules are asserted against the deployed
 # bytes (the served HTML and the emitted stylesheet), not the sources, so a
 # refactor that drops any of them fails here.
@@ -277,28 +275,30 @@ else
     else
         log_fail "$site_css_path does not set a background on ::view-transition-group(root) — a page transition can composite onto white"
     fi
-    # 3. navigation must dissolve the incoming page over the *outgoing* one:
-    #    `-old(root)` keeps `animation: none` and `-new(root)` fades in with our
-    #    own keyframes, both with `mix-blend-mode: normal`. The UA default blends
-    #    the two snapshots additively (`plus-lighter`) while both are partly
-    #    transparent, which is the frame that is brighter than either page; a
-    #    fade-out on `-old` re-creates it just as well, because the canvas shows
-    #    through the gap. Asserted on the *emitted* bytes: these are bare
-    #    pseudo-element selectors that an optimizer could drop, and nothing looks
-    #    wrong at rest. No rule that mentions `-old(root)` or the group may
-    #    declare an animation (the reduced-motion copy included), and at least
-    #    one rule for `-new(root)` must carry the dissolve.
+    # 3. the transition itself is a swap: no snapshot animates, on either side.
+    #    Three shapes were measured here. The UA default (nothing declared)
+    #    cross-fades with `plus-lighter`, i.e. *adds* two half-transparent
+    #    snapshots into a frame brighter than either page — the white blip. A
+    #    root dissolve (opaque `-old`, `-new` fading in) stays inside the
+    #    [old, new] envelope and measured 0.00 % off it, and was still rejected
+    #    by eye: a dissolve of two different pages is a double exposure for its
+    #    whole length. The shape that both measured and *looked* clean is the
+    #    swap, and the motion moved onto the real page (checked below). So no
+    #    root pseudo-element may declare an animation, and both keep
+    #    `mix-blend-mode: normal` as the guard for a UA that animates them
+    #    anyway. Asserted on the *emitted* bytes: these are bare pseudo-element
+    #    selectors that an optimizer could drop, and nothing looks wrong at rest.
     site_vt_blocks="$(printf '%s' "$site_css" | tr '}' '\n' | grep 'view-transition-.*(root)')"
     site_vt_animated=""
     while IFS= read -r site_vt_rule; do
         [ -n "$site_vt_rule" ] || continue
         case "$site_vt_rule" in
-            *'view-transition-old(root)'* | *'view-transition-group(root)'*)
+            *'view-transition-old(root)'* | *'view-transition-new(root)'* | *'view-transition-group(root)'*)
                 # A rule that declares *no* animation is fine — the group's
                 # canvas fallback is exactly that, and treating it as a failure
                 # would flag any future split of these rules. Only an actual
-                # animation re-creates the flash, whichever longhand or
-                # shorthand spells it out.
+                # animation re-creates the flash or the ghosting, whichever
+                # longhand or shorthand spells it out.
                 site_vt_anim_decls="$(printf '%s' "$site_vt_rule" \
                     | grep -oE 'animation(-name)?:[^;}]*')"
                 if [ -n "$site_vt_anim_decls" ] \
@@ -310,26 +310,9 @@ else
         esac
     done <<< "$site_vt_blocks"
     if [ -z "$site_vt_animated" ]; then
-        log_pass "The outgoing snapshot and the transition group carry no animation"
+        log_pass "No view-transition snapshot is animated (the navigation is a swap)"
     else
-        log_fail "$site_css_path animates the outgoing snapshot or the group:$site_vt_animated — a fade-out on ::view-transition-old(root) lets the canvas show through mid-navigation (the flash), and animating the group fades both pages at once"
-    fi
-    if printf '%s\n' "$site_vt_blocks" | grep -F 'view-transition-new(root)' \
-        | grep -Eq 'animation:[^;}]*vt-dissolve'; then
-        log_pass "The incoming page dissolves over the outgoing one (::view-transition-new(root))"
-    else
-        log_fail "$site_css_path has no fade-in on ::view-transition-new(root) (expected 'animation: … vt-dissolve') — the navigation is either a hard cut or the UA's additive cross-fade"
-    fi
-    # ...and the keyframes must have survived minification too: an `animation`
-    # that names a missing @keyframes is not an error anywhere, it just does
-    # nothing — the site would look like the hard cut while this suite's
-    # declaration check above stayed green. (Measured on the deployed build:
-    # the minifier keeps `@keyframes fade-up` from the same layer and rewrites
-    # the shorthand to `.45s ease-out both fade-up`, i.e. name last.)
-    if printf '%s' "$site_css" | grep -qF '@keyframes vt-dissolve'; then
-        log_pass "The vt-dissolve keyframes are emitted, so the fade-in has a definition"
-    else
-        log_fail "$site_css_path emits no '@keyframes vt-dissolve' — a fade-in that names missing keyframes resolves to nothing, so an incoming page that should dissolve would just appear (a hard cut)"
+        log_fail "$site_css_path animates a snapshot:$site_vt_animated — a fade on ::view-transition-old(root) lets the canvas through (the flash), a fade-in on ::view-transition-new(root) is the dissolve of two pages that reads as a double exposure, and an animated group fades both at once"
     fi
     site_vt_blend_missing=""
     for site_vt_pseudo in old new; do
@@ -341,50 +324,21 @@ else
     if [ -z "$site_vt_blend_missing" ]; then
         log_pass "Both root snapshots blend normally instead of additively (mix-blend-mode: normal)"
     else
-        log_fail "$site_css_path leaves mix-blend-mode at the UA default (plus-lighter) on$site_vt_blend_missing — the two half-transparent snapshots add up to a frame brighter than either page (the flash)"
+        log_fail "$site_css_path leaves mix-blend-mode at the UA default (plus-lighter) on$site_vt_blend_missing — if either snapshot is ever animated the two half-transparent layers add up to a frame brighter than either page (the flash)"
     fi
-    # 4. the bar: it is translucent and blurred, so leaving it inside the root
-    #    snapshot blends the old page's ink with the new page's *through* it. It
-    #    gets its own snapshot pair, which must be static (`animation: none`) and
-    #    blended normally — with two opaque, un-animated layers the UA default
-    #    `plus-lighter` would add them into a washed-out bar for the length of
-    #    the transition, which is the failure this pair of declarations exists to
-    #    prevent. Both halves are asserted because either one alone is broken.
-    if printf '%s' "$site_css" | tr '}' '\n' | grep -F 'header.site-header' \
-        | grep -qF 'view-transition-name:site-header'; then
-        log_pass "The header is lifted into its own snapshot (header.site-header)"
+    # 4. the bar stays inside the one page snapshot. It got a
+    #    `view-transition-name` of its own while the root dissolve shipped; with
+    #    a swap there is nothing to gain from splitting it out, and a
+    #    translucent, `backdrop-filter`ed element is the one thing a compositor
+    #    may render differently inside a snapshot (that was the "the navbar
+    #    changed" half of the original report), so the name must be gone rather
+    #    than merely un-animated.
+    if printf '%s' "$site_css" | grep -qF 'view-transition-name:site-header'; then
+        log_fail "$site_css_path lifts the header into a snapshot of its own (view-transition-name:site-header) — with a swap there is nothing to animate, and a blurred, translucent bar is the one element whose snapshot can look different from the page"
     else
-        log_fail "$site_css_path gives the header no 'view-transition-name:site-header' — the translucent, blurred bar stays inside the root snapshot, blending the old page's content with the new one during every navigation"
+        log_pass "The header is not split into its own snapshot (one page, one snapshot)"
     fi
-    site_hdr_blocks="$(printf '%s' "$site_css" | tr '}' '\n' | grep -F '(site-header)')"
-    site_hdr_animated=""
-    while IFS= read -r site_hdr_rule; do
-        [ -n "$site_hdr_rule" ] || continue
-        site_hdr_decls="$(printf '%s' "$site_hdr_rule" | grep -oE 'animation(-name)?:[^;}]*')"
-        if [ -n "$site_hdr_decls" ] \
-            && printf '%s\n' "$site_hdr_decls" \
-                | grep -vqE '^animation(-name)?:[[:space:]]*(none|0m?s)([[:space:]]*!important)?$'; then
-            site_hdr_animated="$site_hdr_animated [$site_hdr_rule]"
-        fi
-    done <<< "$site_hdr_blocks"
-    if [ -z "$site_hdr_animated" ]; then
-        log_pass "The header's snapshot pair carries no animation (an instant, invisible swap)"
-    else
-        log_fail "$site_css_path animates the header's snapshots:$site_hdr_animated — the bar is identical on every page, so animating it only lets the two versions bleed into each other"
-    fi
-    site_hdr_blend=""
-    for site_hdr_pseudo in old new; do
-        printf '%s\n' "$site_hdr_blocks" \
-            | grep -F "view-transition-$site_hdr_pseudo(site-header)" \
-            | grep -Eq 'mix-blend-mode:\s*normal' \
-            || site_hdr_blend="$site_hdr_blend [::$site_hdr_pseudo(site-header)]"
-    done
-    if [ -z "$site_hdr_blend" ]; then
-        log_pass "Both header snapshots blend normally (mix-blend-mode: normal)"
-    else
-        log_fail "$site_css_path leaves mix-blend-mode at plus-lighter on$site_hdr_blend — two opaque header snapshots added together are a washed-out bar"
-    fi
-    # 5. the layout must not reflow mid-dissolve: `/` scrolls and `/blog` does
+    # 5. the layout must not reflow mid-arrival: `/` scrolls and `/blog` does
     #    not, so an `auto` gutter changes the content width by 15px between the
     #    two (measured: the header bar 1485 -> 1500px, the centred container
     #    166.5 -> 174px) while the page is fading. The gutter is reserved, and it
@@ -393,7 +347,7 @@ else
     if printf '%s' "$site_css" | grep -Eq 'html\{[^}]*scrollbar-gutter:stable'; then
         log_pass "The stylesheet reserves the scrollbar gutter on <html> (no width change between pages)"
     else
-        log_fail "$site_css_path does not set 'scrollbar-gutter: stable' on html — navigating from a scrolling page to a short one re-widens the layout by the scrollbar's 15px in the middle of the dissolve"
+        log_fail "$site_css_path does not set 'scrollbar-gutter: stable' on html — navigating from a scrolling page to a short one re-widens the layout by the scrollbar's 15px while the arrival runs"
     fi
     site_critical="$(printf '%s' "$homepage_body" | grep -oF 'scrollbar-gutter:stable' | wc -l)"
     if [ "$site_critical" -ge 2 ]; then
@@ -401,17 +355,39 @@ else
     else
         log_fail "The inlined critical CSS carries 'scrollbar-gutter: stable' in $site_critical of 2 palette rules — the gutter (and the 15px reflow) would arrive only when global.css does"
     fi
-    # 6. the hero's entrance animation belongs to a page *load*. Astro re-creates
-    #    the markup on a swap, so without this rule the fade-up replays inside the
-    #    incoming snapshot — measured on the deployed build: the hero is at
-    #    opacity 0 for the first frame after the swap and ramps up over 450ms,
-    #    i.e. the dissolve fades in a page whose hero is missing. `is-client-nav`
-    #    is set by ui.ts in `astro:before-swap`.
+    # 6. the motion a navigation keeps is the *arrival* of the real content, not
+    #    a snapshot pair: `main` settles in on the incoming page (one painted
+    #    layer over the page's own canvas). Two halves, both asserted on the
+    #    emitted bytes because neither is visible at rest: the animation (and
+    #    its keyframes — an `animation` naming a definition the build dropped is
+    #    not an error anywhere, it just resolves to nothing) and the
+    #    reduced-motion opt-out.
+    if printf '%s' "$site_css" | tr '}' '\n' | grep -F '.is-client-nav main' \
+        | grep -Eq 'animation(-name)?:[^;}]*nav-arrive'; then
+        log_pass "A client-side navigation animates the real content, not the snapshots"
+    else
+        log_fail "$site_css_path has no '.is-client-nav main { animation: … nav-arrive }' — the navigation is then a bare cut with no motion at all"
+    fi
+    if printf '%s' "$site_css" | grep -qF '@keyframes nav-arrive'; then
+        log_pass "The nav-arrive keyframes are emitted, so the arrival has a definition"
+    else
+        log_fail "$site_css_path emits no '@keyframes nav-arrive' — the animation resolves to nothing and the navigation is a bare cut while the declaration check above stays green"
+    fi
+    if printf '%s' "$site_css" | grep -qF '.is-client-nav main{animation:none'; then
+        log_pass "A reduced-motion visitor gets the swap without the arrival"
+    else
+        log_fail "$site_css_path does not switch '.is-client-nav main' off under 'prefers-reduced-motion: reduce' — the arrival ignores the visitor's motion preference"
+    fi
+    # ...and the hero's *load* animation must not replay inside the swap: Astro
+    #    re-creates the markup, so without this rule the fade-up starts from
+    #    opacity 0 on the incoming page and the arrival above animates a page
+    #    whose hero is missing, which reads as content flickering in.
+    #    `is-client-nav` is set by ui.ts in `astro:before-swap`.
     if printf '%s' "$site_css" | tr '}' '\n' | grep -F '.is-client-nav .animate-fade-up' \
         | grep -Eq 'animation(-name)?:[^;}]*\b(none|0m?s)\b'; then
         log_pass "Entrance animations are switched off for client-side navigations"
     else
-        log_fail "$site_css_path has no '.is-client-nav .animate-fade-up { animation: none }' — the hero replays from opacity 0 inside the incoming snapshot on every navigation home"
+        log_fail "$site_css_path has no '.is-client-nav .animate-fade-up { animation: none }' — the hero replays from opacity 0 on every navigation home, on top of the arrival"
     fi
 fi
 
