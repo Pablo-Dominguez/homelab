@@ -24,12 +24,24 @@ parse_verbose "$@"
 set_service_name "personal_site"
 log_header "Personal Site (portfolio + contact form)"
 
-# Router host: $PERSONAL_SITE_DOMAIN from _helpers.sh, which mirrors the nested
-# default in docker-compose.services.yml (user.<STREAMING_DOMAIN>). Unlike the
-# admin UIs this one is reachable from the WAN too, and through the same
+# Router hosts: $PERSONAL_SITE_DOMAIN and the optional second name
+# $PERSONAL_SITE_ALT_DOMAIN, both from _helpers.sh, which mirrors the nested
+# defaults in docker-compose.services.yml (user.<STREAMING_DOMAIN>; alt unset, so
+# the rule reads `Host(a) || Host(a)` and requests no extra certificate). Unlike
+# the admin UIs this one is reachable from the WAN too, and through the same
 # letsencrypt resolver, so a hairpin still answers 200 — only the certificate
 # and the allowlists differ.
-PERSONAL_SITE_URL="https://${PERSONAL_SITE_DOMAIN}"
+#
+# SITE_CANONICAL_HOST is the origin the *image* was built to declare
+# (PERSONAL_SITE_URL, i.e. the SITE_URL build arg). Either router host may be
+# canonical — moving it is a PERSONAL_SITE_URL change plus a rebuild, not a
+# migration — so the expectation is read from .env instead of assuming the
+# primary name; the assertion below also checks that it names a host this router
+# actually answers on.
+PERSONAL_SITE_URL="${PERSONAL_SITE_URL:-https://${PERSONAL_SITE_DOMAIN}}"
+PERSONAL_SITE_URL="${PERSONAL_SITE_URL%/}"
+SITE_CANONICAL_HOST="${PERSONAL_SITE_URL#*://}"
+SITE_CANONICAL_HOST="${SITE_CANONICAL_HOST%%/*}"
 
 log_info "--- Containers ---"
 for site_container in personal-site-web personal-site-contact; do
@@ -182,8 +194,16 @@ check_http "$PERSONAL_SITE_URL/rss.xml" "200"
 # The canonical URL comes from the SITE_URL *build arg*, so this asserts what
 # went into the image rather than merely that the page renders: a wrong SITE_URL
 # produces a perfectly healthy site whose canonical/OG/sitemap links point at
-# another origin.
-check_http_body_contains "$PERSONAL_SITE_URL" "rel=\"canonical\" href=\"https://${PERSONAL_SITE_DOMAIN}"
+# another origin. The expectation comes from .env (either router host may be the
+# canonical one), and it must name a host this router answers on — otherwise the
+# page declares an origin nobody can reach, and no runtime check would say so.
+if [ "$SITE_CANONICAL_HOST" = "$PERSONAL_SITE_DOMAIN" ] ||
+   { [ -n "${PERSONAL_SITE_ALT_DOMAIN:-}" ] && [ "$SITE_CANONICAL_HOST" = "$PERSONAL_SITE_ALT_DOMAIN" ]; }; then
+    log_pass "canonical origin $SITE_CANONICAL_HOST is a host of the personal-site router"
+else
+    log_fail "PERSONAL_SITE_URL names '$SITE_CANONICAL_HOST', which is neither $PERSONAL_SITE_DOMAIN nor ${PERSONAL_SITE_ALT_DOMAIN:-<alt unset>} — the page would declare an origin this router does not serve"
+fi
+check_http_body_contains "$PERSONAL_SITE_URL" "rel=\"canonical\" href=\"https://${SITE_CANONICAL_HOST}"
 
 # The CV is not a public download any more: the /about button opens the contact
 # form prefilled (`?topic=cv`, filled in by `site.contactTopics`), so it must
@@ -519,15 +539,17 @@ check_tls_cert "$PERSONAL_SITE_DOMAIN" 443
 # primary (same middlewares) with its own certificate. The router and body
 # probes pin SNI/Host to $HOST_IP (check_router, then --resolve), so they test
 # the label on its own; check_tls_cert resolves the name in public DNS like the
-# primary's does, i.e. it also proves the record is live. The canonical tag
-# stays on SITE_URL, so serving a second name must not move the canonical origin.
+# primary's does, i.e. it also proves the record is live. The canonical tag comes
+# from SITE_URL either way, so the alternate hostname must declare the *same*
+# origin as the primary does — not itself — which is what keeps it a second
+# address for one site instead of two competing origins.
 if [ -n "${PERSONAL_SITE_ALT_DOMAIN:-}" ]; then
     log_info ""
     log_info "--- Alternate hostname: ${PERSONAL_SITE_ALT_DOMAIN} ---"
     check_router "$PERSONAL_SITE_ALT_DOMAIN" "200"
     check_tls_cert "$PERSONAL_SITE_ALT_DOMAIN" 443
     check_http_body_contains "https://${PERSONAL_SITE_ALT_DOMAIN}" \
-        "rel=\"canonical\" href=\"https://${PERSONAL_SITE_DOMAIN}" \
+        "rel=\"canonical\" href=\"https://${SITE_CANONICAL_HOST}" \
         --resolve "${PERSONAL_SITE_ALT_DOMAIN}:443:${HOST_IP}"
     # Same-origin form: Caddy proxies /api/*, so the contact API answers on the
     # alternate name too, without a second Traefik route (a GET on the POST-only

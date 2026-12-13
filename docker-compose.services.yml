@@ -154,9 +154,11 @@ services:
       args:
         # SITE_URL is a *build arg*: canonical tags, Open Graph URLs, the
         # sitemap and the RSS feed are generated from it, so the value must be
-        # the public URL and a change requires a rebuild (not a restart).
-        # PERSONAL_SITE_URL and PERSONAL_SITE_DOMAIN are kept in step by
-        # ./scripts/start-homelab.sh, which warns when they disagree.
+        # an absolute URL naming one of this router's hosts (the primary or the
+        # alternate one) and a change requires a rebuild (not a restart).
+        # ./scripts/start-homelab.sh warns when it carries no scheme (Astro
+        # parses it with new URL(), so a bare hostname fails the build) or names
+        # a host the router does not serve.
         SITE_URL: ${PERSONAL_SITE_URL:-https://${PERSONAL_SITE_DOMAIN:-user.${STREAMING_DOMAIN:?Streaming domain not set}}}
     restart: unless-stopped
     depends_on:
@@ -215,10 +217,11 @@ services:
       # (PERSONAL_SITE_ALT_DOMAIN, e.g. a registered is-a.dev subdomain whose
       # CNAME points at the DuckDNS name): same entrypoint, same certresolver,
       # same middlewares, so both names answer 200. Canonical/OpenGraph/sitemap/
-      # RSS stay on PERSONAL_SITE_URL (the SITE_URL build arg), which makes the
-      # alternate name "also reachable at", not a migration -- moving the
-      # canonical origin means changing PERSONAL_SITE_URL and rebuilding the
-      # image, not this line.
+      # RSS come from PERSONAL_SITE_URL (the SITE_URL build arg) whichever name
+      # serves the page, so the two never compete for an origin: which one is
+      # *declared* is that build arg, and changing it means a rebuild, not this
+      # line -- so the alternate name can be the canonical origin just as well as
+      # a second address for the primary one.
       #
       # While the variable is unset the fallback chain resolves to the primary
       # host, so the rule reads `Host(a) || Host(a)` and requests no extra

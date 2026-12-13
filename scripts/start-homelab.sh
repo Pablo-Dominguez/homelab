@@ -34,9 +34,10 @@ rewrites stay readable by git), the baobab scan anchor (/srv/baobab) exists
 on the home filesystem holding only the bind-mount targets Docker creates, and
 the markets state directory is writable by uid 10001 (warns only: the dashboard
 records its own chart history there because Onvista closed its chart endpoint).
-It also warns when PERSONAL_SITE_URL disagrees with the router host, and when an
-alternate personal-site hostname (PERSONAL_SITE_ALT_DOMAIN) does not resolve to
-the same public address as the primary one -- Traefik would request a
+It also warns when PERSONAL_SITE_URL is not an absolute URL naming one of the
+personal-site router's hosts (the primary or PERSONAL_SITE_ALT_DOMAIN), and when
+an alternate personal-site hostname (PERSONAL_SITE_ALT_DOMAIN) does not resolve
+to the same public address as the primary one -- Traefik would request a
 certificate for it and only collect failed Let's Encrypt validations.
 The script reports permission fixes; it does not chmod files.
 EOF
@@ -157,26 +158,55 @@ for site_file in \
 done
 
 # SITE_URL is a build arg, so it is baked into the canonical tags, Open Graph
-# URLs, the sitemap and the RSS feed at build time, while the router host comes
-# from PERSONAL_SITE_DOMAIN at run time. Compose defaults both to
-# user.<STREAMING_DOMAIN>, so leaving them unset is the normal case; setting
-# only one of them (or the URL to a different origin) yields a site that renders
-# perfectly and links to the wrong place, which nothing at runtime reports.
-# Warn instead of failing: the fix is a rebuild, not a restart.
+# URLs, the sitemap and the RSS feed at build time, while the router hosts come
+# from PERSONAL_SITE_DOMAIN / PERSONAL_SITE_ALT_DOMAIN at run time. Compose
+# defaults both to user.<STREAMING_DOMAIN>, so leaving them unset is the normal
+# case; setting only one of them (or the URL to a different origin) yields a site
+# that renders perfectly and links to the wrong place, which nothing at runtime
+# reports. Warn instead of failing: the fix is a rebuild, not a restart.
+#
+# Either router host is a legitimate canonical origin -- making the alternate
+# name canonical is exactly a PERSONAL_SITE_URL change plus a rebuild, not a
+# migration -- so the URL's host is compared against both. The scheme is checked
+# separately: Astro parses the value with `new URL()`, so a bare hostname (no
+# https://) fails the build with "Invalid URL" instead of emitting a wrong
+# canonical, and nothing else notices until someone reads the page source.
 site_domain="$(env_value PERSONAL_SITE_DOMAIN)"
 site_url="$(env_value PERSONAL_SITE_URL)"
+site_alt_domain="$(env_value PERSONAL_SITE_ALT_DOMAIN)"
 if [ -z "$site_domain" ]; then
   streaming_domain="$(env_value STREAMING_DOMAIN)"
   if [ -n "$streaming_domain" ]; then
     site_domain="user.$streaming_domain"
   fi
 fi
-if [ -n "$site_url" ] && [ -n "$site_domain" ] && [ "$site_url" != "https://$site_domain" ]; then
-  echo "WARNING: PERSONAL_SITE_URL ($site_url) does not match the personal-site" >&2
-  echo "         router host (https://$site_domain). SITE_URL is a build arg baked" >&2
-  echo "         into canonical/OpenGraph/sitemap/RSS URLs, so the site would link" >&2
-  echo "         to the wrong origin. Align them, then rebuild personal-site-web." >&2
-fi
+# Host part of SITE_URL, so a trailing slash or a path compares equal.
+site_url_host="${site_url#*://}"
+site_url_host="${site_url_host%%/*}"
+case "$site_url" in
+  '') ;; # unset: compose falls back to https://$site_domain, which is correct
+  http://*|https://*)
+    case "$site_url_host" in
+      "$site_domain"|"$site_alt_domain") ;; # one of this router's hosts
+      *)
+        echo "WARNING: PERSONAL_SITE_URL ($site_url) does not match either host" >&2
+        echo "         of the personal-site router (https://$site_domain)" >&2
+        if [ -n "$site_alt_domain" ]; then
+          echo "         or its alternate name (https://$site_alt_domain)." >&2
+        fi
+        echo "         SITE_URL is a build arg baked into canonical/OpenGraph/" >&2
+        echo "         sitemap/RSS URLs, so the site would link to the wrong" >&2
+        echo "         origin. Align them, then rebuild personal-site-web." >&2
+        ;;
+    esac
+    ;;
+  *)
+    echo "WARNING: PERSONAL_SITE_URL ($site_url) has no http(s):// scheme." >&2
+    echo "         SITE_URL is a build arg and Astro parses it with new URL(), so" >&2
+    echo "         a bare hostname fails the personal-site build with 'Invalid" >&2
+    echo "         URL'. Use https://$site_url_host (or https://$site_domain)." >&2
+    ;;
+esac
 
 # An alternate hostname on the personal-site router (PERSONAL_SITE_ALT_DOMAIN)
 # makes Traefik ask the same letsencrypt resolver for a certificate for it.
@@ -185,7 +215,7 @@ fi
 # just collects failed validations -- five per hostname per hour -- while the
 # site keeps serving the primary name. Compare the two public A records and
 # warn: the fix is a DNS change or dropping the variable, not a restart.
-site_alt_domain="$(env_value PERSONAL_SITE_ALT_DOMAIN)"
+# site_alt_domain was read above: the SITE_URL check compares against it too.
 if [ -n "$site_alt_domain" ] && [ -n "$site_domain" ] && command -v dig >/dev/null 2>&1; then
   # Only a real IPv4 answer counts: `dig +short` writes resolver errors
   # (";; communications error ...") to stdout too, and comparing those two
