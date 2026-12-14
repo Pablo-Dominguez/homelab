@@ -134,9 +134,9 @@ export const site = {
     },
     {
       label: 'LinkedIn',
-      href: 'https://www.linkedin.com/in/pab-dom-bal/',
+      href: 'https://www.linkedin.com/in/-pablodb/',
       icon: 'linkedin',
-      handle: '/in/pab-dom-bal',
+      handle: '/in/-pablodb',
     },
     // `handle` stays a present-but-empty key (not an omitted one) so the array
     // elements keep one shape under `as const` — an omitted key would make
